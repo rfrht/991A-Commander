@@ -85,6 +85,11 @@ static struct {
     bool                 remote_client_mode;
     cat_remote_ctrl_fn_t remote_ctrl_cb;
     void                *remote_ctrl_ctx;
+    cat_tx_fn_t          remote_cat_tx_cb;
+    void                *remote_cat_tx_ctx;
+    cat_rx_frame_cb_t    rx_frame_cb;
+    void                *rx_frame_ctx;
+    uint32_t             remote_last_poll_ms;
 
     cat_rig_state_t state;
 } s_cat;
@@ -899,6 +904,9 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_DNF_ON;
         }
         sync_active_bank_buttons(frame);
+        if (s_cat.rx_frame_cb) {
+            s_cat.rx_frame_cb(frame, len, s_cat.rx_frame_ctx);
+        }
     }
 
     update_trx_state_machine(now_ms);
@@ -1080,6 +1088,20 @@ static bool try_send_ntp_time_sync(uint32_t now_ms)
     return true;
 }
 
+static void send_remote_btn_poll(const char *cmd)
+{
+    if (!cmd || !cmd[0] || !s_cat.remote_cat_tx_cb) return;
+    char buf[32];
+    size_t len = strlen(cmd);
+    if (len >= sizeof(buf) - 2) return;
+    memcpy(buf, cmd, len);
+    if (buf[len - 1] != ';') {
+        buf[len++] = ';';
+    }
+    buf[len] = '\0';
+    (void)s_cat.remote_cat_tx_cb(buf, len, s_cat.remote_cat_tx_ctx);
+}
+
 void cat_engine_tick(uint32_t now_ms)
 {
     s_cat.last_now_ms = now_ms;
@@ -1179,7 +1201,38 @@ void cat_engine_tick(uint32_t now_ms)
         notify_state();
     }
 
-    if (s_cat.remote_client_mode || !s_cat.poll_enabled || !s_cat.tx_fn) {
+    if (s_cat.remote_client_mode) {
+        if (s_cat.state.online && s_cat.remote_cat_tx_cb && !s_cat.state.analog_meter_mode) {
+            if (s_cat.state.trx_state == CAT_TRX_TX) {
+                if ((now_ms - s_cat.remote_last_poll_ms) >= 250U) {
+                    const char *tx_q = pick_next_due_tx_button_poll(now_ms);
+                    if (tx_q) {
+                        s_cat.remote_last_poll_ms = now_ms;
+                        send_remote_btn_poll(tx_q);
+                    }
+                }
+            } else if (!s_cat.state.qrm_console_mode) {
+                if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
+                    const char *prio_q = pick_priority_unpolled_button(now_ms);
+                    if (prio_q) {
+                        s_cat.remote_last_poll_ms = now_ms;
+                        send_remote_btn_poll(prio_q);
+                        return;
+                    }
+                }
+                if ((now_ms - s_cat.remote_last_poll_ms) >= 350U) {
+                    const char *btn_q = pick_next_due_button_poll(now_ms);
+                    if (btn_q) {
+                        s_cat.remote_last_poll_ms = now_ms;
+                        send_remote_btn_poll(btn_q);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (!s_cat.poll_enabled || !s_cat.tx_fn) {
         return;
     }
 
@@ -1312,6 +1365,36 @@ void cat_engine_set_remote_client_mode(bool enable)
     }
 }
 
+void cat_engine_set_remote_cat_tx_cb(cat_tx_fn_t cb, void *cb_ctx)
+{
+    s_cat.remote_cat_tx_cb  = cb;
+    s_cat.remote_cat_tx_ctx = cb_ctx;
+}
+
+void cat_engine_set_rx_frame_cb(cat_rx_frame_cb_t cb, void *cb_ctx)
+{
+    s_cat.rx_frame_cb  = cb;
+    s_cat.rx_frame_ctx = cb_ctx;
+}
+
+void cat_engine_apply_remote_frame(const char *frame, size_t len, uint32_t now_ms)
+{
+    if (!frame || len == 0 || !s_cat.remote_client_mode) return;
+    char buf[CAT_RX_LINE_MAX];
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1U;
+    memcpy(buf, frame, len);
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == ';' || buf[len - 1] == '\r' || buf[len - 1] == '\n')) {
+        buf[--len] = '\0';
+    }
+    if (len < 2U) return;
+    s_cat.last_now_ms = now_ms;
+    s_cat.state.last_rx_ms = now_ms;
+    sync_active_bank_buttons(buf);
+    s_cat.state.dsp_rx_mask = 0;
+    notify_state();
+}
+
 void cat_engine_set_remote_ctrl_cb(cat_remote_ctrl_fn_t cb, void *cb_ctx)
 {
     s_cat.remote_ctrl_cb  = cb;
@@ -1322,7 +1405,13 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
 {
     if (!remote_st || !s_cat.remote_client_mode) return;
 
+    bool was_online = s_cat.state.online;
     s_cat.last_now_ms = now_ms;
+    if (!was_online && remote_st->online) {
+        btn_store_invalidate_active_polls();
+        invalidate_tx_button_polls();
+        invalidate_scope_button_polls();
+    }
     bool local_am = s_cat.state.analog_meter_mode;
     bool local_sc = s_cat.state.scope_mode;
     bool local_qrm = s_cat.state.qrm_console_mode;

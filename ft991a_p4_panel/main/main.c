@@ -274,6 +274,18 @@ static void on_esp_cat_remote_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t ar
     (void)remote_link_send_ctrl(ctrl_type, arg0, arg1);
 }
 
+static int on_esp_cat_remote_tx(const char *data, size_t len, void *user_ctx)
+{
+    (void)user_ctx;
+    return remote_link_send_cat(data, len);
+}
+
+static void on_esp_cat_rx_frame(const char *frame, size_t len, void *user_ctx)
+{
+    (void)user_ctx;
+    remote_link_on_local_cat_frame(frame, len);
+}
+
 static void on_esp_remote_cfg_changed(void)
 {
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -328,6 +340,8 @@ void app_main(void)
     cat_engine_init(esp_cat_transport_tx, NULL);
     cat_engine_set_state_cb(on_rig_state_changed, NULL);
     cat_engine_set_remote_ctrl_cb(on_esp_cat_remote_ctrl, NULL);
+    cat_engine_set_remote_cat_tx_cb(on_esp_cat_remote_tx, NULL);
+    cat_engine_set_rx_frame_cb(on_esp_cat_rx_frame, NULL);
     cat_engine_set_polling(true, 125);
     remote_link_init(on_esp_remote_cat_rx, NULL);
     remote_link_set_status_cb(on_esp_remote_status, NULL);

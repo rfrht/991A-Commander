@@ -111,9 +111,13 @@ void cat_engine_set_qrm_console_mode(bool enable);
 void cat_engine_request_qrm_sync(void);
 
 typedef void (*cat_remote_ctrl_fn_t)(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx);
+typedef void (*cat_rx_frame_cb_t)(const char *frame, size_t len, void *user_ctx);
 
 void cat_engine_set_remote_client_mode(bool enable);
 void cat_engine_set_remote_ctrl_cb(cat_remote_ctrl_fn_t cb, void *cb_ctx);
+void cat_engine_set_remote_cat_tx_cb(cat_tx_fn_t cb, void *cb_ctx);
+void cat_engine_set_rx_frame_cb(cat_rx_frame_cb_t cb, void *cb_ctx);
+void cat_engine_apply_remote_frame(const char *frame, size_t len, uint32_t now_ms);
 void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t now_ms);
 void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
                                     uint8_t po, uint8_t swr, uint8_t alc,

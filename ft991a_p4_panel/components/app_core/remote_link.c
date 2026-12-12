@@ -60,6 +60,7 @@ typedef int rl_mutex_t;
 #define RL_TCP_RIG_STATE    4U
 #define RL_TCP_CTRL         5U
 #define RL_TCP_DISCONNECT   6U
+#define RL_TCP_CAT_RX       7U
 
 #define RL_UDP_HB_PING      10U
 #define RL_UDP_HB_PONG      11U
@@ -800,6 +801,8 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             cat_rig_state_t st;
             unpack_rig_state(pl, &st);
             cat_engine_apply_remote_state(&st, now_ms);
+        } else if (type == RL_TCP_CAT_RX && plen >= 2U && plen < 128U) {
+            cat_engine_apply_remote_frame((const char *)pl, plen, now_ms);
         } else if (type == RL_TCP_DISCONNECT) {
             drop_active_session(false);
         }
@@ -1350,6 +1353,16 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
         pack_rig_state(st, rbuf);
         tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf));
     }
+}
+
+void remote_link_on_local_cat_frame(const char *frame, size_t len)
+{
+    if (!s_rl.inited || s_rl.cfg.role != REMOTE_ROLE_SERVER ||
+        !s_rl.st.connected || s_rl.tcp_fd < 0 || !frame || len < 2U) {
+        return;
+    }
+    if (len > 120U) len = 120U;
+    tcp_send_frame(s_rl.tcp_fd, RL_TCP_CAT_RX, (const uint8_t *)frame, (uint16_t)len);
 }
 
 const remote_status_t *remote_link_get_status(void)

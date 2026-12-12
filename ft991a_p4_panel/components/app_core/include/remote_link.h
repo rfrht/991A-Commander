@@ -62,6 +62,7 @@ void remote_link_shutdown(void);
 int  remote_link_send_cat(const char *cmd, size_t len);
 bool remote_link_send_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1);
 void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms);
+void remote_link_on_local_cat_frame(const char *frame, size_t len);
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames);
 
 const remote_status_t *remote_link_get_status(void);

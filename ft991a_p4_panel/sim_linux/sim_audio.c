@@ -4,6 +4,7 @@
 
 #include <SDL2/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -101,6 +102,8 @@ static bool try_start_bridge_once(remote_role_t role)
     audio_bridge_reset();
 
     if (!s_sdl_audio_inited) {
+        /* Stabilize PulseAudio USB CODEC capture/playback on RHEL 8 (still overridable via env) */
+        setenv("PULSE_LATENCY_MSEC", "30", 0);
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
             printf("[AUDIO] SDL_INIT_AUDIO failed: %s\n", SDL_GetError());
             fflush(stdout);
