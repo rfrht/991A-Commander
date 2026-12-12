@@ -5,6 +5,7 @@
 #include <SDL2/SDL.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static SDL_AudioDeviceID s_rig_cap  = 0;
 static SDL_AudioDeviceID s_hs_play  = 0;
@@ -63,20 +64,24 @@ static bool find_audio_device(int is_capture, const char *kw1, const char *kw2,
     return false;
 }
 
-static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_AudioCallback cb)
+static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_AudioCallback cb,
+                                     SDL_AudioSpec *out_have)
 {
     SDL_AudioSpec want, have;
     memset(&want, 0, sizeof(want));
     want.freq     = (int)AUDIO_BRIDGE_RATE_HZ;
     want.format   = AUDIO_S16SYS;
     want.channels = (Uint8)AUDIO_BRIDGE_CHANNELS;
-    want.samples  = 240; /* Exact 5 ms @ 48 kHz, evenly divisible by 3 for 16 kHz remote */
+    want.samples  = 240; /* Exact 5 ms @ 48 kHz; allow backend adjustment (e.g. 256 on RHEL 8) */
     want.callback = cb;
 
-    SDL_AudioDeviceID id = SDL_OpenAudioDevice(dev_name, is_capture, &want, &have, 0);
+    SDL_AudioDeviceID id = SDL_OpenAudioDevice(dev_name, is_capture, &want, &have,
+                                               SDL_AUDIO_ALLOW_SAMPLES_CHANGE);
     if (id == 0) {
         printf("[AUDIO] Failed to open %s (%s): %s\n",
                is_capture ? "capture" : "playback", dev_name, SDL_GetError());
+    } else if (out_have) {
+        *out_have = have;
     }
     return id;
 }
@@ -90,7 +95,7 @@ void sim_audio_shutdown(void)
     s_active = false;
 }
 
-static void start_bridge(remote_role_t role)
+static bool try_start_bridge_once(remote_role_t role)
 {
     sim_audio_shutdown();
     audio_bridge_reset();
@@ -99,7 +104,7 @@ static void start_bridge(remote_role_t role)
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
             printf("[AUDIO] SDL_INIT_AUDIO failed: %s\n", SDL_GetError());
             fflush(stdout);
-            return;
+            return false;
         }
         s_sdl_audio_inited = true;
     }
@@ -118,18 +123,27 @@ static void start_bridge(remote_role_t role)
                ok_ri ? "OK" : "NO", ok_ro ? "OK" : "NO",
                ok_hi ? "OK" : "NO", ok_ho ? "OK" : "NO");
         fflush(stdout);
-        return;
+        return false;
     }
 
+    SDL_AudioSpec have_spec;
+    memset(&have_spec, 0, sizeof(have_spec));
     bool ok = true;
+
+    /* Open & wake Rig CODEC first (fixes RHEL 8 PulseAudio/ALSA cold-start in LOCAL mode) */
     if (need_rig) {
-        s_rig_cap  = open_stream(rig_in,  1, cb_rig_cap);
-        s_rig_play = open_stream(rig_out, 0, cb_rig_play);
+        s_rig_cap  = open_stream(rig_in,  1, cb_rig_cap,  &have_spec);
+        s_rig_play = open_stream(rig_out, 0, cb_rig_play, NULL);
         if (!s_rig_cap || !s_rig_play) ok = false;
+        if (ok && role == REMOTE_ROLE_LOCAL) {
+            SDL_PauseAudioDevice(s_rig_cap,  0);
+            SDL_PauseAudioDevice(s_rig_play, 0);
+            usleep(60000); /* 60 ms settle so PulseAudio/ALSA profile activates before opening SC60 */
+        }
     }
-    if (need_hs) {
-        s_hs_play = open_stream(hs_out, 0, cb_hs_play);
-        s_hs_cap  = open_stream(hs_in,  1, cb_hs_cap);
+    if (ok && need_hs) {
+        s_hs_play = open_stream(hs_out, 0, cb_hs_play, need_rig ? NULL : &have_spec);
+        s_hs_cap  = open_stream(hs_in,  1, cb_hs_cap,  NULL);
         if (!s_hs_play || !s_hs_cap) ok = false;
     }
 
@@ -140,16 +154,34 @@ static void start_bridge(remote_role_t role)
         if (s_hs_cap)   SDL_PauseAudioDevice(s_hs_cap,   0);
         s_active = true;
         if (role == REMOTE_ROLE_SERVER) {
-            printf("[AUDIO] SERVER Rig CODEC: [%s] @ 48kHz (Remote Audio Active)\n", rig_in);
+            printf("[AUDIO] SERVER Rig CODEC: [%s] @ %dHz (%u smps)\n",
+                   rig_in, have_spec.freq, (unsigned)have_spec.samples);
         } else if (role == REMOTE_ROLE_CLIENT) {
-            printf("[AUDIO] CLIENT Headset: [%s] @ 48kHz (Remote Audio Active)\n", hs_in);
+            printf("[AUDIO] CLIENT Headset: [%s] @ %dHz (%u smps)\n",
+                   hs_in, have_spec.freq, (unsigned)have_spec.samples);
         } else {
-            printf("[AUDIO] LIVE Bridge: [%s] <-> [%s] @ 48kHz (VOX always-live)\n", hs_in, rig_in);
+            printf("[AUDIO] LIVE Bridge: [%s] <-> [%s] @ %dHz (%u smps, VOX always-live)\n",
+                   hs_in, rig_in, have_spec.freq, (unsigned)have_spec.samples);
         }
-    } else {
-        sim_audio_shutdown();
+        fflush(stdout);
+        return true;
     }
+
+    sim_audio_shutdown();
     fflush(stdout);
+    return false;
+}
+
+static void start_bridge(remote_role_t role)
+{
+    if (try_start_bridge_once(role)) {
+        return;
+    }
+    /* One-time automatic retry after brief settle (handles cold-start USB CODEC wake on RHEL 8) */
+    printf("[AUDIO] Retrying audio bridge open after 150ms settle...\n");
+    fflush(stdout);
+    usleep(150000);
+    (void)try_start_bridge_once(role);
 }
 
 void sim_audio_init(bool enabled, remote_role_t role)
