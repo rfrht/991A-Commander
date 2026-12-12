@@ -106,6 +106,30 @@ typedef struct {
     panel_scope_band_t bands[MAX_SCOPE_BANDS];
 } panel_scope_cfg_t;
 
+typedef enum {
+    REMOTE_ROLE_LOCAL  = 0,
+    REMOTE_ROLE_SERVER = 1,
+    REMOTE_ROLE_CLIENT = 2
+} remote_role_t;
+
+typedef enum {
+    REMOTE_PROF_LAN = 0,
+    REMOTE_PROF_WAN = 1
+} remote_profile_t;
+
+#define REMOTE_DEFAULT_PORT        9911U
+#define REMOTE_DEFAULT_LAN_TMO_SEC 2U
+#define REMOTE_DEFAULT_WAN_TMO_SEC 5U
+
+typedef struct {
+    remote_role_t    role;
+    remote_profile_t profile;
+    char             server_ip[40];
+    uint16_t         port;
+    uint16_t         lan_timeout_sec;
+    uint16_t         wan_timeout_sec;
+} panel_remote_cfg_t;
+
 typedef struct {
     uint32_t           tx_warn_sec;
     int                active_bank;
@@ -119,6 +143,7 @@ typedef struct {
     panel_headset_cfg_t headset;
     panel_qrm_preset_t qrm_presets[MAX_QRM_PRESETS];
     panel_scope_cfg_t  scope;
+    panel_remote_cfg_t remote;
     cat_bank_t        *banks;
     int             bank_count;
     int             bank_cap;
@@ -147,5 +172,6 @@ uint32_t     btn_store_get_tx_warn_sec(void);
 #ifdef __cplusplus
 }
 #endif
+
 
 

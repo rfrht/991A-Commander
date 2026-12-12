@@ -17,6 +17,7 @@
 #include "btn_store.h"
 #include "cat_engine.h"
 #include "panel_json.h"
+#include "remote_link.h"
 #include "ui_panel.h"
 #include "web_ui_html.h"
 
@@ -255,9 +256,42 @@ static int esp_cat_transport_tx(const char *data, size_t len, void *user_ctx)
     return (written == (int)len) ? 0 : -1;
 }
 
+static void on_esp_remote_cat_rx(const char *cat_cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    cat_engine_send_cmd(cat_cmd);
+}
+
+static void on_esp_remote_status(const remote_status_t *st, void *user_ctx)
+{
+    (void)user_ctx;
+    ui_panel_update_remote_state(st);
+}
+
+static void on_esp_cat_remote_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx)
+{
+    (void)user_ctx;
+    (void)remote_link_send_ctrl(ctrl_type, arg0, arg1);
+}
+
+static void on_esp_remote_cfg_changed(void)
+{
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+    if (s_state_lock) {
+        xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+    }
+    panel_json_save_file(CFG_JSON_PATH);
+    if (s_state_lock) {
+        xSemaphoreGiveRecursive(s_state_lock);
+    }
+}
+
 static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    remote_link_on_local_rig_state(st, now_ms);
     ui_panel_update_rig_state(st);
 }
 
@@ -289,10 +323,15 @@ void app_main(void)
     init_spiffs_storage();
     ui_panel_set_http_toggle_cb(on_esp_http_toggle);
     ui_panel_set_standby_cb(on_esp_standby);
+    ui_panel_set_remote_cfg_cb(on_esp_remote_cfg_changed);
 
     cat_engine_init(esp_cat_transport_tx, NULL);
     cat_engine_set_state_cb(on_rig_state_changed, NULL);
+    cat_engine_set_remote_ctrl_cb(on_esp_cat_remote_ctrl, NULL);
     cat_engine_set_polling(true, 125);
+    remote_link_init(on_esp_remote_cat_rx, NULL);
+    remote_link_set_status_cb(on_esp_remote_status, NULL);
+    remote_link_apply_config(&btn_store_get_cfg()->remote, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
 
     amp_client_init(NULL, NULL, on_esp_amp_cat_tx, NULL);
     amp_client_set_state_cb(on_esp_amp_state_changed, NULL);
@@ -313,6 +352,7 @@ void app_main(void)
             cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
         }
 
+        remote_link_tick(now_ms);
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
         ui_panel_tick();
@@ -321,6 +361,7 @@ void app_main(void)
             bool ok = panel_json_apply_config(s_pending_cfg_json);
             if (ok) {
                 panel_json_save_file(CFG_JSON_PATH);
+                remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
                 ui_panel_reload_all();
             }
             s_pending_cfg_ok   = ok;
@@ -336,3 +377,4 @@ void app_main(void)
         }
     }
 }
+

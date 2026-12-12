@@ -106,6 +106,13 @@ void btn_store_init_defaults(void)
     s_cfg.swr_prot_x10 = DEFAULT_SWR_PROT_X10;
     s_cfg.sleep_timeout_min = 0;
 
+    s_cfg.remote.role = REMOTE_ROLE_LOCAL;
+    s_cfg.remote.profile = REMOTE_PROF_LAN;
+    snprintf(s_cfg.remote.server_ip, sizeof(s_cfg.remote.server_ip), "127.0.0.1");
+    s_cfg.remote.port = REMOTE_DEFAULT_PORT;
+    s_cfg.remote.lan_timeout_sec = REMOTE_DEFAULT_LAN_TMO_SEC;
+    s_cfg.remote.wan_timeout_sec = REMOTE_DEFAULT_WAN_TMO_SEC;
+
     s_cfg.pwr.enabled = true;
     snprintf(s_cfg.pwr.cmd_on,  sizeof(s_cfg.pwr.cmd_on),  "PS1;WAIT1200;PS1;");
     snprintf(s_cfg.pwr.cmd_off, sizeof(s_cfg.pwr.cmd_off), "PS0;");
@@ -382,5 +389,6 @@ uint32_t btn_store_get_tx_warn_sec(void)
 {
     return s_cfg.tx_warn_sec;
 }
+
 
 

@@ -110,6 +110,17 @@ void cat_engine_set_tx_meter_sel(uint8_t ms_code);
 void cat_engine_set_qrm_console_mode(bool enable);
 void cat_engine_request_qrm_sync(void);
 
+typedef void (*cat_remote_ctrl_fn_t)(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx);
+
+void cat_engine_set_remote_client_mode(bool enable);
+void cat_engine_set_remote_ctrl_cb(cat_remote_ctrl_fn_t cb, void *cb_ctx);
+void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t now_ms);
+void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
+                                    uint8_t po, uint8_t swr, uint8_t alc,
+                                    uint8_t po_pk, uint8_t alc_pk,
+                                    bool is_tx, bool is_busy, bool online,
+                                    uint32_t now_ms);
+
 const cat_rig_state_t *cat_engine_get_state(void);
 void cat_format_freq_mhz(uint32_t hz, char *out, size_t out_sz);
 void cat_format_state_timer(uint32_t elapsed_sec, char *out, size_t out_sz);
@@ -129,4 +140,5 @@ bool     cat_dsp_is_if_supported(const char *mode_str);
 #ifdef __cplusplus
 }
 #endif
+
 

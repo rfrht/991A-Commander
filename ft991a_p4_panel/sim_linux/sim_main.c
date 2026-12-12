@@ -21,6 +21,7 @@
 #include "sim_hid_sc60.h"
 #include "sim_rtlsdr.h"
 #include "amp_client.h"
+#include "remote_link.h"
 
 #define SIM_JSON_PATH "buttons.json"
 #define SIM_HTTP_PORT 8080
@@ -104,6 +105,12 @@ static int serial_transport_tx(const char *data, size_t len, void *user_ctx)
 
 static void on_ui_btn_cat_tx(const char *cat_cmd)
 {
+    if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
+        printf("[REMOTE CAT TX] %s\n", cat_cmd);
+        fflush(stdout);
+        remote_link_send_cat(cat_cmd, strlen(cat_cmd));
+        return;
+    }
     printf("[CAT TX 38400] %s\n", cat_cmd);
     fflush(stdout);
     cat_engine_send_cmd(cat_cmd);
@@ -118,6 +125,7 @@ static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
         const panel_cfg_t *cfg = btn_store_get_cfg();
         sim_amp_ws_configure(cfg->amp.enabled && rig_on, cfg->amp.ip);
     }
+    remote_link_on_local_rig_state(st, SDL_GetTicks());
     ui_panel_update_rig_state(st);
     sim_hid_sc60_set_tx_led(st && st->is_tx);
 }
@@ -155,6 +163,33 @@ static void on_amp_state_changed(const amp_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
     ui_panel_update_amp_state(st);
+}
+
+static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    printf("[REMOTE CAT RX] %s\n", cat_cmd);
+    fflush(stdout);
+    cat_engine_send_cmd(cat_cmd);
+}
+
+static void on_sim_remote_status(const remote_status_t *st, void *user_ctx)
+{
+    (void)user_ctx;
+    ui_panel_update_remote_state(st);
+}
+
+static void on_sim_cat_remote_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx)
+{
+    (void)user_ctx;
+    (void)remote_link_send_ctrl(ctrl_type, arg0, arg1);
+}
+
+static void on_sim_remote_cfg_changed(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    remote_link_apply_config(&cfg->remote, SDL_GetTicks());
+    panel_json_save_file(SIM_JSON_PATH);
 }
 
 static void on_sim_http_toggle(bool enable)
@@ -202,6 +237,7 @@ int main(int argc, char **argv)
     ui_panel_init(on_ui_btn_cat_tx);
     ui_panel_set_http_toggle_cb(on_sim_http_toggle);
     ui_panel_set_standby_cb(on_sim_standby);
+    ui_panel_set_remote_cfg_cb(on_sim_remote_cfg_changed);
     sim_rtlsdr_init();
     ui_panel_set_scope_cfg_cb(on_sim_scope_cfg);
     s_last_sdr_present = sim_rtlsdr_is_present();
@@ -209,7 +245,11 @@ int main(int argc, char **argv)
 
     cat_engine_init(serial_transport_tx, &s_serial_fd);
     cat_engine_set_state_cb(on_rig_state_changed, NULL);
+    cat_engine_set_remote_ctrl_cb(on_sim_cat_remote_ctrl, NULL);
     cat_engine_set_polling(s_serial_fd >= 0, 125);
+    remote_link_init(on_sim_remote_cat_rx, NULL);
+    remote_link_set_status_cb(on_sim_remote_status, NULL);
+    remote_link_apply_config(&btn_store_get_cfg()->remote, SDL_GetTicks());
 
     sim_amp_ws_init();
     amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
@@ -254,6 +294,7 @@ int main(int argc, char **argv)
             }
         }
         sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
+        remote_link_tick(now_ms);
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
         ui_panel_tick();
@@ -262,6 +303,7 @@ int main(int argc, char **argv)
             const panel_cfg_t *cfg = btn_store_get_cfg();
             sim_amp_ws_configure(cfg->amp.enabled && cat_engine_get_state()->online, cfg->amp.ip);
             sim_audio_set_enabled(cfg->headset.enabled);
+            remote_link_apply_config(&cfg->remote, now_ms);
             ui_panel_reload_all();
         }
 
@@ -272,4 +314,5 @@ int main(int argc, char **argv)
 
     return 0;
 }
+
 

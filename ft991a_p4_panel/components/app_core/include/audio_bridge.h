@@ -32,6 +32,12 @@ uint16_t audio_bridge_get_rx_gain_pct(void);
 void audio_bridge_tx_push(const int16_t *pcm, size_t frames);
 void audio_bridge_tx_pull(int16_t *pcm_out, size_t frames);
 
+/* Optional capture tap for remote audio streaming (48 kHz stereo PCM) */
+typedef void (*audio_bridge_tap_cb_t)(const int16_t *pcm, size_t frames, void *ctx);
+void audio_bridge_set_rx_tap(audio_bridge_tap_cb_t cb, void *ctx);
+void audio_bridge_set_tx_tap(audio_bridge_tap_cb_t cb, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif
+

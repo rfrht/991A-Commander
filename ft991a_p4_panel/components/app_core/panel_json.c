@@ -1,6 +1,7 @@
 #include "panel_json.h"
 #include "btn_store.h"
 #include "cat_engine.h"
+#include "remote_link.h"
 #include "cJSON.h"
 #include <math.h>
 #include <stdio.h>
@@ -190,6 +191,14 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
         cJSON_AddItemToArray(qrm_arr, po);
     }
 
+    cJSON *rem = cJSON_AddObjectToObject(root, "remote");
+    cJSON_AddStringToObject(rem, "role", remote_link_role_str(cfg->remote.role));
+    cJSON_AddStringToObject(rem, "profile", remote_link_profile_str(cfg->remote.profile));
+    cJSON_AddStringToObject(rem, "server_ip", cfg->remote.server_ip);
+    cJSON_AddNumberToObject(rem, "port", (double)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT));
+    cJSON_AddNumberToObject(rem, "lan_timeout_sec", (double)(cfg->remote.lan_timeout_sec ? cfg->remote.lan_timeout_sec : REMOTE_DEFAULT_LAN_TMO_SEC));
+    cJSON_AddNumberToObject(rem, "wan_timeout_sec", (double)(cfg->remote.wan_timeout_sec ? cfg->remote.wan_timeout_sec : REMOTE_DEFAULT_WAN_TMO_SEC));
+
     cJSON *sc = cJSON_AddObjectToObject(root, "scope");
     cJSON_AddNumberToObject(sc, "if_hz", (double)cfg->scope.if_hz);
     cJSON_AddBoolToObject(sc, "invert", cfg->scope.invert_spectrum);
@@ -254,6 +263,21 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
         cJSON_AddStringToObject(rig, "trx_state", sname);
         cJSON_AddStringToObject(rig, "timer", tmr_txt);
         cJSON_AddBoolToObject(rig, "swr_tripped", st->swr_tripped);
+
+        const remote_status_t *rs = remote_link_get_status();
+        if (rs) {
+            cJSON *rlink = cJSON_AddObjectToObject(root, "remote_status");
+            cJSON_AddStringToObject(rlink, "role", remote_link_role_str(rs->role));
+            cJSON_AddStringToObject(rlink, "profile", remote_link_profile_str(rs->profile));
+            cJSON_AddStringToObject(rlink, "codec", remote_link_codec_str(rs->codec));
+            cJSON_AddBoolToObject(rlink, "connected", rs->connected);
+            cJSON_AddNumberToObject(rlink, "quality", (double)rs->quality);
+            cJSON_AddNumberToObject(rlink, "rtt_ms", (double)rs->rtt_ms);
+            cJSON_AddNumberToObject(rlink, "jitter_ms", (double)rs->jitter_ms);
+            cJSON_AddNumberToObject(rlink, "loss_pct", (double)rs->loss_pct_x10 / 10.0);
+            cJSON_AddNumberToObject(rlink, "rx_kbps", (double)rs->rx_kbps);
+            cJSON_AddNumberToObject(rlink, "tx_kbps", (double)rs->tx_kbps);
+        }
     }
 
     char *out = cJSON_PrintUnformatted(root);
@@ -353,6 +377,34 @@ bool panel_json_apply_config(const char *json_str)
             safe_copy_str(cfg->qrm_presets[qi].cmd, sizeof(cfg->qrm_presets[qi].cmd),
                           cJSON_GetObjectItemCaseSensitive(po, "cmd"));
             qi++;
+        }
+    }
+
+    const cJSON *j_rem = cJSON_GetObjectItemCaseSensitive(root, "remote");
+    if (cJSON_IsObject(j_rem)) {
+        const cJSON *rv = cJSON_GetObjectItemCaseSensitive(j_rem, "role");
+        if (cJSON_IsString(rv) && rv->valuestring) {
+            if (strcmp(rv->valuestring, "server") == 0)      cfg->remote.role = REMOTE_ROLE_SERVER;
+            else if (strcmp(rv->valuestring, "client") == 0) cfg->remote.role = REMOTE_ROLE_CLIENT;
+            else                                             cfg->remote.role = REMOTE_ROLE_LOCAL;
+        }
+        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "profile");
+        if (cJSON_IsString(rv) && rv->valuestring) {
+            cfg->remote.profile = (strcmp(rv->valuestring, "wan") == 0) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
+        }
+        safe_copy_str(cfg->remote.server_ip, sizeof(cfg->remote.server_ip),
+                      cJSON_GetObjectItemCaseSensitive(j_rem, "server_ip"));
+        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "port");
+        if (cJSON_IsNumber(rv) && rv->valueint >= 1024 && rv->valueint <= 65535) {
+            cfg->remote.port = (uint16_t)rv->valueint;
+        }
+        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "lan_timeout_sec");
+        if (cJSON_IsNumber(rv) && rv->valueint >= 1 && rv->valueint <= 30) {
+            cfg->remote.lan_timeout_sec = (uint16_t)rv->valueint;
+        }
+        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "wan_timeout_sec");
+        if (cJSON_IsNumber(rv) && rv->valueint >= 1 && rv->valueint <= 60) {
+            cfg->remote.wan_timeout_sec = (uint16_t)rv->valueint;
         }
     }
 
@@ -568,5 +620,6 @@ bool panel_json_save_file(const char *filepath)
     free(json);
     return (wr == len);
 }
+
 
 

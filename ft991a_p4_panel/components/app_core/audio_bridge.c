@@ -44,6 +44,10 @@ static ab_stream_t s_rx;
 static ab_stream_t s_tx;
 static bool s_inited = false;
 static volatile uint16_t s_rx_gain_pct = AUDIO_BRIDGE_RX_GAIN_DEFAULT_PCT;
+static audio_bridge_tap_cb_t s_rx_tap_cb = NULL;
+static void                 *s_rx_tap_ctx = NULL;
+static audio_bridge_tap_cb_t s_tx_tap_cb = NULL;
+static void                 *s_tx_tap_ctx = NULL;
 
 static void stream_reset(ab_stream_t *st)
 {
@@ -152,6 +156,10 @@ void audio_bridge_rx_push(const int16_t *pcm, size_t frames)
 {
     if (!s_inited) audio_bridge_init();
     stream_push(&s_rx, pcm, frames);
+    audio_bridge_tap_cb_t cb = s_rx_tap_cb;
+    if (cb && pcm && frames > 0) {
+        cb(pcm, frames, s_rx_tap_ctx);
+    }
 }
 
 void audio_bridge_rx_pull(int16_t *pcm_out, size_t frames)
@@ -194,6 +202,22 @@ void audio_bridge_tx_push(const int16_t *pcm, size_t frames)
 {
     if (!s_inited) audio_bridge_init();
     stream_push(&s_tx, pcm, frames);
+    audio_bridge_tap_cb_t cb = s_tx_tap_cb;
+    if (cb && pcm && frames > 0) {
+        cb(pcm, frames, s_tx_tap_ctx);
+    }
+}
+
+void audio_bridge_set_rx_tap(audio_bridge_tap_cb_t cb, void *ctx)
+{
+    s_rx_tap_cb  = cb;
+    s_rx_tap_ctx = ctx;
+}
+
+void audio_bridge_set_tx_tap(audio_bridge_tap_cb_t cb, void *ctx)
+{
+    s_tx_tap_cb  = cb;
+    s_tx_tap_ctx = ctx;
 }
 
 void audio_bridge_tx_pull(int16_t *pcm_out, size_t frames)
@@ -201,3 +225,4 @@ void audio_bridge_tx_pull(int16_t *pcm_out, size_t frames)
     if (!s_inited) audio_bridge_init();
     stream_pull(&s_tx, pcm_out, frames);
 }
+

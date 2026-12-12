@@ -82,6 +82,10 @@ static struct {
     uint32_t        rev_saved_hz;
     uint32_t        rev_pending_ms;
 
+    bool                 remote_client_mode;
+    cat_remote_ctrl_fn_t remote_ctrl_cb;
+    void                *remote_ctrl_ctx;
+
     cat_rig_state_t state;
 } s_cat;
 
@@ -437,6 +441,10 @@ static void dvs_fire_channel(uint32_t now_ms)
 
 void cat_engine_dvs_stop(void)
 {
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(7U, 0, 0, s_cat.remote_ctrl_ctx);
+        return;
+    }
     if (!s_cat.state.dvs_active) return;
 
     s_cat.state.dvs_active = false;
@@ -451,6 +459,13 @@ void cat_engine_dvs_stop(void)
 
 void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause_sec)
 {
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        uint32_t packed = (((uint32_t)(bank_idx & 0xFF)) << 16) |
+                          (((uint32_t)(btn_idx & 0xFF)) << 8) |
+                          ((uint32_t)(ch & 0xFF));
+        s_cat.remote_ctrl_cb(6U, packed, (uint32_t)pause_sec, s_cat.remote_ctrl_ctx);
+        return;
+    }
     if (s_cat.state.swr_tripped) return;
     if (ch < 1 || ch > 5) ch = 1;
 
@@ -476,6 +491,9 @@ void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause
 
 void cat_engine_reset_swr_trip(void)
 {
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(5U, 0, 0, s_cat.remote_ctrl_ctx);
+    }
     if (!s_cat.state.swr_tripped) return;
     s_cat.state.swr_tripped = false;
     s_cat.state.swr_trip_x10 = 0;
@@ -519,7 +537,9 @@ void cat_engine_set_analog_meter_mode(bool enable)
     s_cat.rm0_last_by_ms = s_cat.last_now_ms;
     s_cat.rm0_last_if_ms = s_cat.last_now_ms;
 
-    if (enable && s_cat.poll_enabled && s_cat.tx_fn) {
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(1U, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
+    } else if (enable && s_cat.poll_enabled && s_cat.tx_fn) {
         /* Sync current TX meter selection & TX status, then kick off ping-pong */
         send_raw_internal("MS;TX;", false);
     }
@@ -551,9 +571,13 @@ void cat_engine_set_tx_meter_sel(uint8_t ms_code)
     s_cat.state.rm0_peak_raw = 0;
     s_cat.rm0_peak_ms = s_cat.last_now_ms;
     s_cat.rm0_last_tx_ms = s_cat.last_now_ms;
-    char cmd[8];
-    snprintf(cmd, sizeof(cmd), "MS%u;", (unsigned)ms_code);
-    send_raw_internal(cmd, true);
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(2U, (uint32_t)ms_code, 0, s_cat.remote_ctrl_ctx);
+    } else {
+        char cmd[8];
+        snprintf(cmd, sizeof(cmd), "MS%u;", (unsigned)ms_code);
+        send_raw_internal(cmd, true);
+    }
     notify_state();
 }
 
@@ -567,6 +591,9 @@ void cat_engine_set_qrm_console_mode(bool enable)
     } else {
         s_cat.qrm_burst_step = 255;
     }
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(3U, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
+    }
     notify_state();
 }
 
@@ -574,6 +601,9 @@ void cat_engine_request_qrm_sync(void)
 {
     if (!s_cat.state.qrm_console_mode) return;
     s_cat.qrm_burst_step = 0;
+    if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
+        s_cat.remote_ctrl_cb(4U, 0, 0, s_cat.remote_ctrl_ctx);
+    }
 }
 
 static void trigger_high_swr_disarm(uint16_t swr10, uint32_t now_ms)
@@ -1149,7 +1179,7 @@ void cat_engine_tick(uint32_t now_ms)
         notify_state();
     }
 
-    if (!s_cat.poll_enabled || !s_cat.tx_fn) {
+    if (s_cat.remote_client_mode || !s_cat.poll_enabled || !s_cat.tx_fn) {
         return;
     }
 
@@ -1267,6 +1297,113 @@ void cat_engine_tick(uint32_t now_ms)
             }
         }
     }
+}
+
+void cat_engine_set_remote_client_mode(bool enable)
+{
+    if (s_cat.remote_client_mode == enable) return;
+    s_cat.remote_client_mode = enable;
+    if (enable) {
+        s_cat.state.online = false;
+        s_cat.state.is_tx = false;
+        s_cat.state.is_busy = false;
+        s_cat.state.trx_state = CAT_TRX_OFFLINE;
+        notify_state();
+    }
+}
+
+void cat_engine_set_remote_ctrl_cb(cat_remote_ctrl_fn_t cb, void *cb_ctx)
+{
+    s_cat.remote_ctrl_cb  = cb;
+    s_cat.remote_ctrl_ctx = cb_ctx;
+}
+
+void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t now_ms)
+{
+    if (!remote_st || !s_cat.remote_client_mode) return;
+
+    s_cat.last_now_ms = now_ms;
+    bool local_am = s_cat.state.analog_meter_mode;
+    bool local_sc = s_cat.state.scope_mode;
+    bool local_qrm = s_cat.state.qrm_console_mode;
+
+    s_cat.state.vfo_a_hz       = remote_st->vfo_a_hz;
+    snprintf(s_cat.state.mode_str, sizeof(s_cat.state.mode_str), "%s", remote_st->mode_str);
+    s_cat.state.is_tx          = remote_st->is_tx;
+    s_cat.state.is_busy        = remote_st->is_busy;
+    s_cat.state.online         = remote_st->online;
+    s_cat.state.macro_busy     = remote_st->macro_busy;
+    s_cat.state.last_rx_ms     = now_ms;
+
+    s_cat.state.dvs_active     = remote_st->dvs_active;
+    s_cat.state.dvs_bank       = remote_st->dvs_bank;
+    s_cat.state.dvs_btn        = remote_st->dvs_btn;
+    s_cat.state.dvs_ch         = remote_st->dvs_ch;
+    s_cat.state.dvs_in_tx      = remote_st->dvs_in_tx;
+    s_cat.state.dvs_rem_sec    = remote_st->dvs_rem_sec;
+
+    s_cat.state.po_raw         = remote_st->po_raw;
+    s_cat.state.swr_raw        = remote_st->swr_raw;
+    s_cat.state.alc_raw        = remote_st->alc_raw;
+    s_cat.state.po_peak_raw    = remote_st->po_peak_raw;
+    s_cat.state.alc_peak_raw   = remote_st->alc_peak_raw;
+
+    s_cat.state.swr_tripped    = remote_st->swr_tripped;
+    s_cat.state.swr_trip_x10   = remote_st->swr_trip_x10;
+    s_cat.state.swr_flash_on   = remote_st->swr_flash_on;
+
+    snprintf(s_cat.state.op_mode_str, sizeof(s_cat.state.op_mode_str), "%s", remote_st->op_mode_str);
+    s_cat.state.is_mem_mode    = remote_st->is_mem_mode;
+    s_cat.state.mem_ch         = remote_st->mem_ch;
+    snprintf(s_cat.state.mem_name, sizeof(s_cat.state.mem_name), "%s", remote_st->mem_name);
+    s_cat.state.rpt_shift      = remote_st->rpt_shift;
+    s_cat.state.rev_active     = remote_st->rev_active;
+
+    s_cat.state.rm0_raw        = remote_st->rm0_raw;
+    s_cat.state.rm0_peak_raw   = remote_st->rm0_peak_raw;
+    s_cat.state.meter_sel      = remote_st->meter_sel;
+
+    s_cat.state.dsp_rx_mask    = remote_st->dsp_rx_mask;
+    s_cat.state.dsp_shift_hz   = remote_st->dsp_shift_hz;
+    s_cat.state.dsp_width_idx  = remote_st->dsp_width_idx;
+    s_cat.state.dsp_contour_on = remote_st->dsp_contour_on;
+    s_cat.state.dsp_contour_hz = remote_st->dsp_contour_hz;
+    s_cat.state.dsp_notch_on   = remote_st->dsp_notch_on;
+    s_cat.state.dsp_notch_hz   = remote_st->dsp_notch_hz;
+    s_cat.state.dsp_nb_on      = remote_st->dsp_nb_on;
+    s_cat.state.dsp_dnf_on     = remote_st->dsp_dnf_on;
+
+    s_cat.state.analog_meter_mode = local_am;
+    s_cat.state.scope_mode        = local_sc;
+    s_cat.state.qrm_console_mode  = local_qrm;
+
+    update_trx_state_machine(now_ms);
+    notify_state();
+}
+
+void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
+                                    uint8_t po, uint8_t swr, uint8_t alc,
+                                    uint8_t po_pk, uint8_t alc_pk,
+                                    bool is_tx, bool is_busy, bool online,
+                                    uint32_t now_ms)
+{
+    if (!s_cat.remote_client_mode) return;
+    s_cat.last_now_ms = now_ms;
+    s_cat.state.last_rx_ms   = now_ms;
+    s_cat.state.rm0_raw      = rm0;
+    s_cat.state.rm0_peak_raw = rm0_pk;
+    s_cat.state.po_raw       = po;
+    s_cat.state.swr_raw      = swr;
+    s_cat.state.alc_raw      = alc;
+    s_cat.state.po_peak_raw  = po_pk;
+    s_cat.state.alc_peak_raw = alc_pk;
+    s_cat.state.is_tx        = is_tx;
+    s_cat.state.is_busy      = is_busy;
+    s_cat.state.online       = online;
+    s_cat.state.dsp_rx_mask  = 0;
+
+    update_trx_state_machine(now_ms);
+    notify_state();
 }
 
 const cat_rig_state_t *cat_engine_get_state(void)
@@ -1479,4 +1616,5 @@ uint16_t cat_dsp_width_hz(const char *mode_str, uint8_t idx)
     if (idx > 21U) idx = 21U;
     return k_ssb_hz[idx];
 }
+
 
