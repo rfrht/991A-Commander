@@ -50,6 +50,10 @@ static struct {
     uint8_t           flash_steps_rem;
     uint32_t          flash_last_ms;
 
+    bool                 remote_client_mode;
+    amp_remote_ctrl_fn_t remote_ctrl_cb;
+    void                *remote_ctrl_ctx;
+
     amp_status_t      st;
 } s_amp;
 
@@ -350,6 +354,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
 
 void amp_client_tick(uint32_t now_ms)
 {
+    if (s_amp.remote_client_mode) return;
     if (s_amp.st.ws_connected && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
         if (s_amp.ws_close) {
             s_amp.ws_close(s_amp.ws_close_ctx);
@@ -375,6 +380,11 @@ void amp_client_tick(uint32_t now_ms)
 
 bool amp_client_toggle_bypass(void)
 {
+    if (s_amp.remote_client_mode) {
+        if (!s_amp.st.ws_connected || !s_amp.remote_ctrl_cb) return false;
+        s_amp.remote_ctrl_cb(8U, s_amp.remote_ctrl_ctx);
+        return true;
+    }
     if (!s_amp.st.ws_connected) return false;
     if (s_amp.st.state == AMP_STATE_STANDBY) {
         /* Immediately limit rig power (5W / 25W max) upon touching the pill */
@@ -385,8 +395,51 @@ bool amp_client_toggle_bypass(void)
 
 bool amp_client_toggle_power_level(void)
 {
+    if (s_amp.remote_client_mode) {
+        if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE || !s_amp.remote_ctrl_cb) return false;
+        s_amp.remote_ctrl_cb(9U, s_amp.remote_ctrl_ctx);
+        return true;
+    }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
     return send_sl_command(SL_CMD_PWR_LVL_TOGGLE, 0, 0);
+}
+
+void amp_client_set_remote_client_mode(bool enable)
+{
+    if (s_amp.remote_client_mode == enable) return;
+    s_amp.remote_client_mode = enable;
+    if (enable) {
+        memset(&s_amp.st, 0, sizeof(s_amp.st));
+        s_amp.st.state = AMP_STATE_OFFLINE;
+        s_amp.st.swr_x100 = 100U;
+        notify_amp_state();
+    }
+}
+
+void amp_client_set_remote_ctrl_cb(amp_remote_ctrl_fn_t cb, void *ctx)
+{
+    s_amp.remote_ctrl_cb  = cb;
+    s_amp.remote_ctrl_ctx = ctx;
+}
+
+void amp_client_apply_remote_state(const amp_status_t *remote_st)
+{
+    if (!remote_st || !s_amp.remote_client_mode) return;
+    s_amp.st = *remote_st;
+    notify_amp_state();
+}
+
+void amp_client_apply_remote_rf(uint16_t in_fwd_x10, uint16_t out_fwd_x10,
+                                uint16_t out_rev_x10, uint16_t out_fwd_peak_x10,
+                                uint16_t swr_x100)
+{
+    if (!s_amp.remote_client_mode) return;
+    s_amp.st.in_fwd_x10       = in_fwd_x10;
+    s_amp.st.out_fwd_x10      = out_fwd_x10;
+    s_amp.st.out_rev_x10      = out_rev_x10;
+    s_amp.st.out_fwd_peak_x10 = out_fwd_peak_x10;
+    s_amp.st.swr_x100         = swr_x100;
+    notify_amp_state();
 }
 
 const amp_status_t *amp_client_get_status(void)
@@ -400,4 +453,5 @@ bool amp_client_is_standby_allowed(void)
     if (!cfg->amp.enabled) return true;
     return (s_amp.st.state == AMP_STATE_STANDBY);
 }
+
 

@@ -419,6 +419,13 @@ static lv_obj_t *s_scope_lbl_floor = NULL;
 static lv_obj_t *s_scope_btn_wf = NULL;
 static lv_obj_t *s_scope_lbl_wf = NULL;
 static lv_obj_t *s_scope_cfg_modal = NULL;
+static lv_obj_t *s_scope_btn_hires = NULL;
+static lv_obj_t *s_scope_lbl_hires = NULL;
+static bool      s_scope_hi_res = true;
+static bool      s_scope_hi_res_inited = false;
+static uint32_t  s_scope_rem_last_seq = 0;
+static remote_scope_frame_t s_scope_rem_frame;
+static bool      s_scope_rem_avail = false;
 static lv_obj_t *s_scope_btn_row = NULL;
 static lv_obj_t *s_scope_btn_objs[MAX_SCOPE_BUTTONS];
 static lv_obj_t *s_scope_btn_state_lbls[MAX_SCOPE_BUTTONS];
@@ -481,7 +488,9 @@ static void realign_footer_pills(void)
     lv_obj_t *prev = s_btn_ameter;
 
     if (s_btn_scope) {
-        if (s_scope_available && cfg->remote.role != REMOTE_ROLE_SERVER) {
+        bool sc_ok = (cfg->remote.role == REMOTE_ROLE_LOCAL)  ? s_scope_available :
+                     (cfg->remote.role == REMOTE_ROLE_CLIENT) ? s_scope_rem_avail : false;
+        if (sc_ok) {
             lv_obj_remove_flag(s_btn_scope, LV_OBJ_FLAG_HIDDEN);
             lv_obj_align_to(s_btn_scope, prev, LV_ALIGN_OUT_LEFT_MID, -8, 0);
             prev = s_btn_scope;
@@ -3201,6 +3210,8 @@ static int scope_find_band_for_hz(uint32_t hz)
     return -1;
 }
 
+static void scope_notify_cfg(void);
+
 static void scope_update_window_and_rate(bool force_notify)
 {
     const panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
@@ -3277,8 +3288,9 @@ static void scope_update_window_and_rate(bool force_notify)
         }
     }
 
-    if ((force_notify || rate_changed) && s_scope_cfg_cb) {
-        s_scope_cfg_cb(s_in_scope_view, sc->if_hz, s_scope_active_rate, sc->gain_db10, sc->ppm);
+    bool is_cli = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);
+    if (force_notify || rate_changed || (is_cli && win_changed)) {
+        scope_notify_cfg();
     }
 }
 
@@ -3295,6 +3307,59 @@ static int32_t scope_mode_if_offset_hz(const char *mode_str)
         return (int32_t)sc->usb_off_hz;
     }
     return 0;
+}
+
+static void scope_refresh_hires_btn(void)
+{
+    if (!s_scope_btn_hires || !s_scope_lbl_hires) return;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (cfg->remote.role == REMOTE_ROLE_CLIENT) {
+        lv_obj_remove_flag(s_scope_btn_hires, LV_OBJ_FLAG_HIDDEN);
+        uint32_t col = s_scope_hi_res ? 0x00E676 : 0x78909C;
+        uint32_t bg  = s_scope_hi_res ? 0x0B291B : 0x171D28;
+        lv_obj_set_style_bg_color(s_scope_btn_hires, lv_color_hex(bg), 0);
+        lv_obj_set_style_bg_opa(s_scope_btn_hires, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(s_scope_btn_hires, lv_color_hex(col), 0);
+        lv_obj_set_style_text_color(s_scope_lbl_hires, lv_color_hex(col), 0);
+    } else {
+        lv_obj_add_flag(s_scope_btn_hires, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void scope_notify_cfg(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    const panel_scope_cfg_t *sc = &cfg->scope;
+    if (cfg->remote.role == REMOTE_ROLE_CLIENT) {
+        const cat_rig_state_t *st = cat_engine_get_state();
+        remote_scope_cfg_t rsc;
+        memset(&rsc, 0, sizeof(rsc));
+        rsc.active            = s_in_scope_view;
+        rsc.hi_res            = s_scope_hi_res;
+        rsc.invert_spectrum   = sc->invert_spectrum;
+        rsc.if_hz             = sc->if_hz;
+        rsc.sample_rate_hz    = s_scope_active_rate;
+        rsc.disp_min_hz       = s_scope_disp_min_hz;
+        rsc.disp_max_hz       = s_scope_disp_max_hz;
+        rsc.mode_if_offset_hz = scope_mode_if_offset_hz(st ? st->mode_str : NULL);
+        rsc.gain_db10         = sc->gain_db10;
+        rsc.ppm               = sc->ppm;
+        rsc.floor_db          = sc->floor_db;
+        rsc.span_db           = sc->span_db ? sc->span_db : 60U;
+        (void)remote_link_send_scope_cfg(&rsc);
+    } else if (s_scope_cfg_cb) {
+        s_scope_cfg_cb(s_in_scope_view, sc->if_hz, s_scope_active_rate, sc->gain_db10, sc->ppm);
+    }
+}
+
+static void scope_hires_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    if (btn_store_get_cfg()->remote.role != REMOTE_ROLE_CLIENT) return;
+    s_scope_hi_res = !s_scope_hi_res;
+    s_scope_hi_res_inited = true;
+    scope_refresh_hires_btn();
+    scope_notify_cfg();
 }
 
 static void scope_refresh_bezel(void)
@@ -3316,22 +3381,37 @@ static void scope_refresh_bezel(void)
 static void scope_render_tick(void)
 {
     if (!s_scope_spec_buf || !s_scope_wf_buf) return;
-    if (!scope_dsp_get_snapshot(&s_scope_snap, &s_scope_last_seq)) return;
 
-    const panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    const panel_scope_cfg_t *sc = &cfg->scope;
     const cat_rig_state_t *st = cat_engine_get_state();
     uint32_t vfo_hz = (st && st->vfo_a_hz > 0U) ? st->vfo_a_hz : 14200000U;
-
-    scope_update_window_and_rate(false);
+    bool is_cli = (cfg->remote.role == REMOTE_ROLE_CLIENT);
 
     static uint8_t levels[SCOPE_DISP_W];
     static uint8_t valid[SCOPE_DISP_W];
-    int32_t mode_off = scope_mode_if_offset_hz(st ? st->mode_str : NULL);
-    scope_dsp_map_to_display(&s_scope_snap, vfo_hz, mode_off,
-                             s_scope_disp_min_hz, s_scope_disp_max_hz,
-                             sc->invert_spectrum,
-                             (float)sc->floor_db, (float)sc->span_db,
-                             levels, valid);
+    bool     src_live_hw = false;
+    uint32_t src_rate_hz = 0U;
+
+    if (is_cli) {
+        scope_update_window_and_rate(false);
+        if (!remote_link_get_scope_frame(&s_scope_rem_frame, &s_scope_rem_last_seq)) return;
+        memcpy(levels, s_scope_rem_frame.levels, SCOPE_DISP_W);
+        memcpy(valid,  s_scope_rem_frame.valid,  SCOPE_DISP_W);
+        src_live_hw = s_scope_rem_frame.live_hw;
+        src_rate_hz = s_scope_rem_frame.sample_rate_hz;
+    } else {
+        if (!scope_dsp_get_snapshot(&s_scope_snap, &s_scope_last_seq)) return;
+        scope_update_window_and_rate(false);
+        int32_t mode_off = scope_mode_if_offset_hz(st ? st->mode_str : NULL);
+        scope_dsp_map_to_display(&s_scope_snap, vfo_hz, mode_off,
+                                 s_scope_disp_min_hz, s_scope_disp_max_hz,
+                                 sc->invert_spectrum,
+                                 (float)sc->floor_db, (float)sc->span_db,
+                                 levels, valid);
+        src_live_hw = s_scope_snap.live_hw;
+        src_rate_hz = s_scope_snap.sample_rate_hz;
+    }
 
     /* 1. Draw Spectrum RGB565 Frame */
     const uint16_t col_bg      = scope_rgb565(7, 11, 18);
@@ -3431,11 +3511,17 @@ static void scope_render_tick(void)
     }
 
     if (s_scope_lbl_src) {
-        lv_label_set_text_fmt(s_scope_lbl_src, "%s  |  %u ksps  |  4096-pt",
-                              s_scope_snap.live_hw ? "RTL-SDR LIVE" : "SIM RF",
-                              (unsigned)(s_scope_snap.sample_rate_hz / 1000U));
+        if (is_cli) {
+            lv_label_set_text_fmt(s_scope_lbl_src, "REM %s  |  %u ksps",
+                                  s_scope_rem_frame.hi_res ? "HI" : "ECO",
+                                  (unsigned)(src_rate_hz / 1000U));
+        } else {
+            lv_label_set_text_fmt(s_scope_lbl_src, "%s  |  %u ksps  |  4096-pt",
+                                  src_live_hw ? "RTL-SDR LIVE" : "SIM RF",
+                                  (unsigned)(src_rate_hz / 1000U));
+        }
         lv_obj_set_style_text_color(s_scope_lbl_src,
-            lv_color_hex(s_scope_snap.live_hw ? 0x00E676 : 0xFFB300), 0);
+            lv_color_hex(src_live_hw ? 0x00E676 : 0xFFB300), 0);
     }
 
     if (s_scope_spec_img) lv_obj_invalidate(s_scope_spec_img);
@@ -3502,9 +3588,7 @@ static void scope_gain_btn_cb(lv_event_t *e)
     }
     sc->gain_db10 = k_gains[idx];
     scope_refresh_bezel();
-    if (s_scope_cfg_cb) {
-        s_scope_cfg_cb(s_in_scope_view, sc->if_hz, s_scope_active_rate, sc->gain_db10, sc->ppm);
-    }
+    scope_notify_cfg();
 }
 
 static void scope_floor_btn_cb(lv_event_t *e)
@@ -3518,6 +3602,9 @@ static void scope_floor_btn_cb(lv_event_t *e)
     }
     sc->floor_db = k_floors[idx];
     scope_refresh_bezel();
+    if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
+        scope_notify_cfg();
+    }
 }
 
 static void scope_wf_btn_cb(lv_event_t *e)
@@ -3555,7 +3642,10 @@ static void scope_refresh_pill_style(void)
 static void scope_toggle_overlay_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_rig_locked_offline || !s_scope_available) return;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    bool sc_ok = (cfg->remote.role == REMOTE_ROLE_LOCAL)  ? s_scope_available :
+                 (cfg->remote.role == REMOTE_ROLE_CLIENT) ? s_scope_rem_avail : false;
+    if (s_rig_locked_offline || !sc_ok) return;
     if (s_in_scope_view) {
         set_scope_overlay(false);
         return;
@@ -3640,7 +3730,12 @@ static void set_scope_overlay(bool open)
         s_scope_sm_last_tick_ms = s_scope_wf_last_ms;
         scope_smeter_update_geom();
         cat_engine_set_scope_mode(true);
+        if (!s_scope_hi_res_inited) {
+            s_scope_hi_res = (btn_store_get_cfg()->remote.profile == REMOTE_PROF_LAN);
+            s_scope_hi_res_inited = true;
+        }
         scope_dsp_init();
+        scope_refresh_hires_btn();
         scope_refresh_bezel();
         scope_update_window_and_rate(true);
     } else {
@@ -3649,10 +3744,7 @@ static void set_scope_overlay(bool open)
         }
         cat_engine_set_scope_mode(false);
         lv_obj_add_flag(s_scope_cont, LV_OBJ_FLAG_HIDDEN);
-        const panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
-        if (s_scope_cfg_cb) {
-            s_scope_cfg_cb(false, sc->if_hz, s_scope_active_rate, sc->gain_db10, sc->ppm);
-        }
+        scope_notify_cfg();
         if (!s_in_tx_view && !s_in_ameter_view && !s_in_qrm_view && !s_in_mode_view && !s_in_freq_view) {
             lv_obj_remove_flag(s_tab_cont, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(s_grid_cont, LV_OBJ_FLAG_HIDDEN);
@@ -3899,7 +3991,26 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_label_set_text(s_scope_lbl_src, "SIM RF");
     lv_obj_set_style_text_color(s_scope_lbl_src, lv_color_hex(0xFFB300), 0);
     lv_obj_set_style_text_font(s_scope_lbl_src, UI_FONT_14, 0);
-    lv_obj_align(s_scope_lbl_src, LV_ALIGN_TOP_RIGHT, -46, 5);
+    lv_obj_align(s_scope_lbl_src, LV_ALIGN_TOP_RIGHT, -96, 5);
+
+    /* Remote Scope Resolution Toggle (LV_SYMBOL_CHARGE: HI 960px@15fps vs ECO 480px@10fps) */
+    s_scope_btn_hires = lv_button_create(frame);
+    lv_obj_set_size(s_scope_btn_hires, 32, 22);
+    lv_obj_align(s_scope_btn_hires, LV_ALIGN_TOP_RIGHT, -54, 1);
+    lv_obj_set_style_bg_color(s_scope_btn_hires, lv_color_hex(0x0B291B), 0);
+    lv_obj_set_style_border_width(s_scope_btn_hires, 1, 0);
+    lv_obj_set_style_border_color(s_scope_btn_hires, lv_color_hex(0x00E676), 0);
+    lv_obj_set_style_radius(s_scope_btn_hires, 6, 0);
+    lv_obj_set_style_pad_all(s_scope_btn_hires, 0, 0);
+    lv_obj_set_ext_click_area(s_scope_btn_hires, 6);
+    lv_obj_add_event_cb(s_scope_btn_hires, scope_hires_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_scope_btn_hires, LV_OBJ_FLAG_HIDDEN);
+
+    s_scope_lbl_hires = lv_label_create(s_scope_btn_hires);
+    lv_label_set_text(s_scope_lbl_hires, LV_SYMBOL_CHARGE);
+    lv_obj_set_style_text_color(s_scope_lbl_hires, lv_color_hex(0x00E676), 0);
+    lv_obj_set_style_text_font(s_scope_lbl_hires, UI_FONT_14, 0);
+    lv_obj_center(s_scope_lbl_hires);
 
     lv_obj_t *btn_sc_gear = lv_button_create(frame);
     lv_obj_set_size(btn_sc_gear, 32, 22);
@@ -4222,6 +4333,20 @@ void ui_panel_update_remote_state(const remote_status_t *st)
         lv_obj_set_style_bg_color(s_btn_wifi, lv_color_hex(bg), 0);
         lv_obj_set_style_border_color(s_btn_wifi, lv_color_hex(fg), 0);
         lv_obj_set_style_text_color(s_lbl_wifi, lv_color_hex(fg), 0);
+    }
+
+    if (st->role == REMOTE_ROLE_CLIENT) {
+        bool avail = st->connected && st->remote_sdr_present;
+        if (avail != s_scope_rem_avail) {
+            s_scope_rem_avail = avail;
+            if (!avail && (s_in_scope_view || s_scope_open_pending || s_scope_ack_yellow)) {
+                set_scope_overlay(false);
+            }
+            realign_footer_pills();
+        }
+    } else if (s_scope_rem_avail) {
+        s_scope_rem_avail = false;
+        realign_footer_pills();
     }
 
     if (s_rem_lbl_stats1 && s_rem_lbl_stats2) {

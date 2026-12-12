@@ -61,6 +61,8 @@ typedef int rl_mutex_t;
 #define RL_TCP_CTRL         5U
 #define RL_TCP_DISCONNECT   6U
 #define RL_TCP_CAT_RX       7U
+#define RL_TCP_AMP_STATE    8U
+#define RL_TCP_SCOPE_CFG    9U
 
 #define RL_UDP_HB_PING      10U
 #define RL_UDP_HB_PONG      11U
@@ -68,6 +70,8 @@ typedef int rl_mutex_t;
 #define RL_UDP_AUDIO_OPUS   13U
 #define RL_UDP_AUDIO_ADPCM  14U
 #define RL_UDP_FAST_METER   15U
+#define RL_UDP_AMP_RF       16U
+#define RL_UDP_SCOPE_ROW    17U
 
 #define RL_CAP_PCM16        (1U << 0)
 #define RL_CAP_OPUS         (1U << 1)
@@ -86,6 +90,10 @@ typedef int rl_mutex_t;
 #define RL_METER_WAN_MS     80U
 #define RL_STATE_MIN_MS     60U
 #define RL_RIG_WIRE_SZ      104U
+#define RL_AMP_WIRE_SZ      28U
+#define RL_SCOPE_CFG_WIRE_SZ 32U
+#define RL_SCOPE_HI_MS      66U   /* ~15 fps */
+#define RL_SCOPE_ECO_MS     100U  /* ~10 fps */
 
 static uint16_t rd_u16(const uint8_t *p)
 {
@@ -211,6 +219,22 @@ static struct {
     void              *ctrl_ctx;
     remote_status_cb_t status_cb;
     void              *status_ctx;
+    remote_scope_hw_cb_t scope_hw_cb;
+    void              *scope_hw_ctx;
+    bool               local_sdr_present;
+
+    /* Amp proxy rate limiting */
+    uint32_t           last_amp_rf_tx_ms;
+    uint32_t           last_amp_state_tx_ms;
+
+    /* Server-side remote scope streaming state */
+    remote_scope_cfg_t srv_scope_cfg;
+    scope_spectrum_t   srv_scope_snap;
+    uint32_t           srv_scope_seq;
+    uint32_t           last_scope_tx_ms;
+
+    /* Client-side received remote scope frame */
+    remote_scope_frame_t cli_scope_frame;
 
     int                tcp_listen_fd;
     int                tcp_fd;
@@ -449,8 +473,20 @@ static void server_safety_disarm_if_tx(void)
 
 static void drop_active_session(bool disarm_if_server)
 {
-    if (disarm_if_server && s_rl.cfg.role == REMOTE_ROLE_SERVER && s_rl.st.connected) {
-        server_safety_disarm_if_tx();
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        if (disarm_if_server && s_rl.st.connected) {
+            server_safety_disarm_if_tx();
+        }
+        if (s_rl.srv_scope_cfg.active) {
+            s_rl.srv_scope_cfg.active = false;
+            if (s_rl.scope_hw_cb) {
+                s_rl.scope_hw_cb(false, s_rl.srv_scope_cfg.if_hz,
+                                 s_rl.srv_scope_cfg.sample_rate_hz,
+                                 s_rl.srv_scope_cfg.gain_db10,
+                                 s_rl.srv_scope_cfg.ppm,
+                                 s_rl.scope_hw_ctx);
+            }
+        }
     }
     if (s_rl.tcp_fd >= 0) {
         close(s_rl.tcp_fd);
@@ -460,6 +496,7 @@ static void drop_active_session(bool disarm_if_server)
     s_rl.tcp_rx_len = 0;
     s_rl.peer_udp_valid = false;
     s_rl.st.connected = false;
+    s_rl.st.remote_sdr_present = false;
     s_rl.st.peer_ip[0] = '\0';
     s_rl.st.rtt_ms = 0;
     s_rl.st.jitter_ms = 0;
@@ -481,6 +518,11 @@ static void drop_active_session(bool disarm_if_server)
         snprintf(off.mode_str, sizeof(off.mode_str), "---");
         snprintf(off.op_mode_str, sizeof(off.op_mode_str), "VFO");
         cat_engine_apply_remote_state(&off, s_rl.last_rx_ms);
+        amp_status_t aoff;
+        memset(&aoff, 0, sizeof(aoff));
+        aoff.state = AMP_STATE_OFFLINE;
+        aoff.swr_x100 = 100U;
+        amp_client_apply_remote_state(&aoff);
         audio_bridge_reset();
     }
 
@@ -599,6 +641,140 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
     st->op_mode_str[11] = '\0';
     memcpy(st->mem_name, in + 60, 15);
     st->mem_name[15] = '\0';
+}
+
+static void pack_amp_state(const amp_status_t *st, uint8_t out[RL_AMP_WIRE_SZ])
+{
+    memset(out, 0, RL_AMP_WIRE_SZ);
+    out[0] = (uint8_t)st->state;
+    out[1] = (uint8_t)((st->ws_connected ? 1U : 0U) |
+                       (st->disconnect_flash_active ? 2U : 0U) |
+                       (st->disconnect_flash_on ? 4U : 0U));
+    out[2] = st->power_level;
+    out[3] = st->fan_pct;
+    wr_u16(out + 4,  (uint16_t)st->temp_c_x10);
+    wr_u16(out + 6,  st->psu_volts_x10);
+    wr_u16(out + 8,  st->psu_amps_x10);
+    wr_u16(out + 10, st->in_fwd_x10);
+    wr_u16(out + 12, st->out_fwd_x10);
+    wr_u16(out + 14, st->out_rev_x10);
+    wr_u16(out + 16, st->out_fwd_peak_x10);
+    wr_u16(out + 18, st->swr_x100);
+}
+
+static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->state                   = (amp_op_state_t)in[0];
+    st->ws_connected            = (in[1] & 1U) != 0U;
+    st->disconnect_flash_active = (in[1] & 2U) != 0U;
+    st->disconnect_flash_on     = (in[1] & 4U) != 0U;
+    st->power_level             = in[2];
+    st->fan_pct                 = in[3];
+    st->temp_c_x10              = rd_i16(in + 4);
+    st->psu_volts_x10           = rd_u16(in + 6);
+    st->psu_amps_x10            = rd_u16(in + 8);
+    st->in_fwd_x10              = rd_u16(in + 10);
+    st->out_fwd_x10             = rd_u16(in + 12);
+    st->out_rev_x10             = rd_u16(in + 14);
+    st->out_fwd_peak_x10        = rd_u16(in + 16);
+    st->swr_x100                = rd_u16(in + 18);
+}
+
+static void pack_scope_cfg(const remote_scope_cfg_t *c, uint8_t out[RL_SCOPE_CFG_WIRE_SZ])
+{
+    memset(out, 0, RL_SCOPE_CFG_WIRE_SZ);
+    out[0] = (uint8_t)((c->active ? 1U : 0U) |
+                       (c->hi_res ? 2U : 0U) |
+                       (c->invert_spectrum ? 4U : 0U));
+    out[1] = (uint8_t)c->floor_db;
+    out[2] = c->span_db;
+    out[3] = 0U;
+    wr_u32(out + 4,  c->if_hz);
+    wr_u32(out + 8,  c->sample_rate_hz);
+    wr_u32(out + 12, c->disp_min_hz);
+    wr_u32(out + 16, c->disp_max_hz);
+    wr_u32(out + 20, (uint32_t)c->mode_if_offset_hz);
+    wr_u16(out + 24, (uint16_t)c->gain_db10);
+    wr_u16(out + 26, (uint16_t)c->ppm);
+}
+
+static void unpack_scope_cfg(const uint8_t in[RL_SCOPE_CFG_WIRE_SZ], remote_scope_cfg_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->active            = (in[0] & 1U) != 0U;
+    c->hi_res            = (in[0] & 2U) != 0U;
+    c->invert_spectrum   = (in[0] & 4U) != 0U;
+    c->floor_db          = (int8_t)in[1];
+    c->span_db           = in[2];
+    c->if_hz             = rd_u32(in + 4);
+    c->sample_rate_hz    = rd_u32(in + 8);
+    c->disp_min_hz       = rd_u32(in + 12);
+    c->disp_max_hz       = rd_u32(in + 16);
+    c->mode_if_offset_hz = (int32_t)rd_u32(in + 20);
+    c->gain_db10         = rd_i16(in + 24);
+    c->ppm               = rd_i16(in + 26);
+}
+
+static void pump_server_scope(uint32_t now_ms)
+{
+    if (s_rl.cfg.role != REMOTE_ROLE_SERVER || !s_rl.st.connected ||
+        !s_rl.peer_udp_valid || !s_rl.srv_scope_cfg.active) {
+        return;
+    }
+
+    uint32_t min_ms = s_rl.srv_scope_cfg.hi_res ? RL_SCOPE_HI_MS : RL_SCOPE_ECO_MS;
+    if ((now_ms - s_rl.last_scope_tx_ms) < min_ms) return;
+
+    if (!scope_dsp_get_snapshot(&s_rl.srv_scope_snap, &s_rl.srv_scope_seq)) return;
+    s_rl.last_scope_tx_ms = now_ms;
+
+    const cat_rig_state_t *rig = cat_engine_get_state();
+    uint32_t vfo_hz = (rig && rig->vfo_a_hz > 0U) ? rig->vfo_a_hz : 14200000U;
+
+    uint8_t levels[SCOPE_DISP_W];
+    uint8_t valid[SCOPE_DISP_W];
+    scope_dsp_map_to_display(&s_rl.srv_scope_snap,
+                             vfo_hz,
+                             s_rl.srv_scope_cfg.mode_if_offset_hz,
+                             s_rl.srv_scope_cfg.disp_min_hz,
+                             s_rl.srv_scope_cfg.disp_max_hz,
+                             s_rl.srv_scope_cfg.invert_spectrum,
+                             (float)s_rl.srv_scope_cfg.floor_db,
+                             (float)(s_rl.srv_scope_cfg.span_db ? s_rl.srv_scope_cfg.span_db : 60U),
+                             levels, valid);
+
+    uint16_t vx0 = SCOPE_DISP_W;
+    uint16_t vx1 = 0U;
+    for (uint16_t x = 0; x < SCOPE_DISP_W; x++) {
+        if (valid[x]) {
+            if (vx0 == SCOPE_DISP_W) vx0 = x;
+            vx1 = x;
+        }
+    }
+
+    uint8_t pl[12U + SCOPE_DISP_W];
+    wr_u32(pl + 0, s_rl.srv_scope_snap.sample_rate_hz);
+    wr_u16(pl + 4, vx0);
+    wr_u16(pl + 6, vx1);
+    pl[8] = (uint8_t)((s_rl.srv_scope_snap.live_hw ? 1U : 0U) |
+                      (s_rl.srv_scope_cfg.hi_res ? 2U : 0U));
+    pl[9] = 0U;
+
+    uint16_t n_cols;
+    if (s_rl.srv_scope_cfg.hi_res) {
+        n_cols = SCOPE_DISP_W;
+        memcpy(pl + 12U, levels, SCOPE_DISP_W);
+    } else {
+        n_cols = SCOPE_DISP_W / 2U;
+        for (uint16_t i = 0; i < n_cols; i++) {
+            uint8_t a = levels[i * 2U];
+            uint8_t b = levels[i * 2U + 1U];
+            pl[12U + i] = (a > b) ? a : b; /* peak-hold decimation keeps narrow carriers bright */
+        }
+    }
+    wr_u16(pl + 10, n_cols);
+    udp_send_dgram(RL_UDP_SCOPE_ROW, pl, (uint16_t)(12U + n_cols));
 }
 
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
@@ -721,7 +897,7 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             w[0] = 1U;
             w[1] = (uint8_t)eff_prof;
             w[2] = (uint8_t)s_rl.st.codec;
-            w[3] = 0U;
+            w[3] = s_rl.local_sdr_present ? 1U : 0U;
             wr_u16(w + 4, (uint16_t)(active_timeout_ms() / 1000U));
             wr_u32(w + 6, s_rl.session_id);
             tcp_send_frame(s_rl.tcp_fd, RL_TCP_WELCOME, w, sizeof(w));
@@ -729,6 +905,10 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             uint8_t rbuf[RL_RIG_WIRE_SZ];
             pack_rig_state(cat_engine_get_state(), rbuf);
             tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf));
+
+            uint8_t abuf[RL_AMP_WIRE_SZ];
+            pack_amp_state(amp_client_get_status(), abuf);
+            tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf));
 
             recompute_quality();
             notify_status();
@@ -760,7 +940,24 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                     cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1);
                 } else if (ctype == REMOTE_CTRL_DVS_STOP) {
                     cat_engine_dvs_stop();
+                } else if (ctype == REMOTE_CTRL_AMP_BYPASS) {
+                    (void)amp_client_toggle_bypass();
+                } else if (ctype == REMOTE_CTRL_AMP_PWR_LVL) {
+                    (void)amp_client_toggle_power_level();
                 }
+            }
+        } else if (type == RL_TCP_SCOPE_CFG && plen >= RL_SCOPE_CFG_WIRE_SZ) {
+            remote_scope_cfg_t nc;
+            unpack_scope_cfg(pl, &nc);
+            bool hw_changed = (nc.active != s_rl.srv_scope_cfg.active) ||
+                              (nc.if_hz != s_rl.srv_scope_cfg.if_hz) ||
+                              (nc.sample_rate_hz != s_rl.srv_scope_cfg.sample_rate_hz) ||
+                              (nc.gain_db10 != s_rl.srv_scope_cfg.gain_db10) ||
+                              (nc.ppm != s_rl.srv_scope_cfg.ppm);
+            s_rl.srv_scope_cfg = nc;
+            if (hw_changed && s_rl.scope_hw_cb) {
+                s_rl.scope_hw_cb(nc.active, nc.if_hz, nc.sample_rate_hz,
+                                 nc.gain_db10, nc.ppm, s_rl.scope_hw_ctx);
             }
         } else if (type == RL_TCP_DISCONNECT) {
             drop_active_session(true);
@@ -771,9 +968,10 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                 drop_active_session(false);
                 return;
             }
-            s_rl.st.profile   = (pl[1] == 1U) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
-            s_rl.st.codec     = (remote_codec_t)pl[2];
-            s_rl.session_id   = rd_u32(pl + 6);
+            s_rl.st.profile            = (pl[1] == 1U) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
+            s_rl.st.codec              = (remote_codec_t)pl[2];
+            s_rl.st.remote_sdr_present = (pl[3] != 0U);
+            s_rl.session_id            = rd_u32(pl + 6);
             s_rl.st.connected = true;
             s_rl.connected_since_ms = now_ms;
             s_rl.udp_rx_seq_valid = false;
@@ -803,6 +1001,10 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             cat_engine_apply_remote_state(&st, now_ms);
         } else if (type == RL_TCP_CAT_RX && plen >= 2U && plen < 128U) {
             cat_engine_apply_remote_frame((const char *)pl, plen, now_ms);
+        } else if (type == RL_TCP_AMP_STATE && plen >= RL_AMP_WIRE_SZ) {
+            amp_status_t ast;
+            unpack_amp_state(pl, &ast);
+            amp_client_apply_remote_state(&ast);
         } else if (type == RL_TCP_DISCONNECT) {
             drop_active_session(false);
         }
@@ -1012,6 +1214,38 @@ static void poll_udp_rx(uint32_t now_ms)
             cat_engine_apply_remote_meters(pl[0], pl[1], pl[2], pl[3], pl[4], pl[5], pl[6],
                                            (flags & 1U) != 0, (flags & 2U) != 0, (flags & 4U) != 0,
                                            now_ms);
+        } else if (type == RL_UDP_AMP_RF && s_rl.cfg.role == REMOTE_ROLE_CLIENT && plen >= 10U) {
+            amp_client_apply_remote_rf(rd_u16(pl + 0), rd_u16(pl + 2),
+                                       rd_u16(pl + 4), rd_u16(pl + 6),
+                                       rd_u16(pl + 8));
+        } else if (type == RL_UDP_SCOPE_ROW && s_rl.cfg.role == REMOTE_ROLE_CLIENT && plen >= 12U) {
+            uint32_t srate  = rd_u32(pl + 0);
+            uint16_t vx0    = rd_u16(pl + 4);
+            uint16_t vx1    = rd_u16(pl + 6);
+            uint8_t  sflags = pl[8];
+            uint16_t n_cols = rd_u16(pl + 10);
+            if ((size_t)plen >= 12U + (size_t)n_cols &&
+                (n_cols == SCOPE_DISP_W || n_cols == SCOPE_DISP_W / 2U)) {
+                const uint8_t *cols = pl + 12U;
+                if (n_cols == SCOPE_DISP_W) {
+                    memcpy(s_rl.cli_scope_frame.levels, cols, SCOPE_DISP_W);
+                } else {
+                    /* Linear 2x horizontal upscale from 480 -> 960 */
+                    for (uint16_t i = 0; i < n_cols; i++) {
+                        uint8_t c0 = cols[i];
+                        uint8_t c1 = (i + 1U < n_cols) ? cols[i + 1U] : c0;
+                        s_rl.cli_scope_frame.levels[i * 2U]      = c0;
+                        s_rl.cli_scope_frame.levels[i * 2U + 1U] = (uint8_t)(((uint16_t)c0 + (uint16_t)c1) >> 1);
+                    }
+                }
+                for (uint16_t x = 0; x < SCOPE_DISP_W; x++) {
+                    s_rl.cli_scope_frame.valid[x] = (vx0 < SCOPE_DISP_W && x >= vx0 && x <= vx1) ? 1U : 0U;
+                }
+                s_rl.cli_scope_frame.sample_rate_hz = srate;
+                s_rl.cli_scope_frame.live_hw        = (sflags & 1U) != 0U;
+                s_rl.cli_scope_frame.hi_res         = (sflags & 2U) != 0U;
+                s_rl.cli_scope_frame.seq++;
+            }
         }
     }
 }
@@ -1186,16 +1420,19 @@ void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms)
         audio_bridge_set_rx_tap(audio_tap_adapter, NULL);
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
+        amp_client_set_remote_client_mode(false);
         (void)open_server_sockets(s_rl.cfg.port);
     } else if (s_rl.cfg.role == REMOTE_ROLE_CLIENT) {
         audio_bridge_set_rx_tap(NULL, NULL);
         audio_bridge_set_tx_tap(audio_tap_adapter, NULL);
         cat_engine_set_remote_client_mode(true);
+        amp_client_set_remote_client_mode(true);
         start_client_connect(now_ms);
     } else {
         audio_bridge_set_rx_tap(NULL, NULL);
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
+        amp_client_set_remote_client_mode(false);
     }
 
     recompute_quality();
@@ -1259,6 +1496,7 @@ void remote_link_tick(uint32_t now_ms)
     }
 
     pump_outgoing_audio();
+    pump_server_scope(now_ms);
 
     if ((now_ms - s_rl.last_stats_ms) >= 1000U) {
         s_rl.last_stats_ms = now_ms;
@@ -1363,6 +1601,79 @@ void remote_link_on_local_cat_frame(const char *frame, size_t len)
     }
     if (len > 120U) len = 120U;
     tcp_send_frame(s_rl.tcp_fd, RL_TCP_CAT_RX, (const uint8_t *)frame, (uint16_t)len);
+}
+
+void remote_link_set_scope_hw_cb(remote_scope_hw_cb_t cb, void *ctx)
+{
+    s_rl.scope_hw_cb  = cb;
+    s_rl.scope_hw_ctx = ctx;
+}
+
+void remote_link_set_local_sdr_present(bool present)
+{
+    s_rl.local_sdr_present = present;
+}
+
+bool remote_link_send_scope_cfg(const remote_scope_cfg_t *cfg)
+{
+    if (!s_rl.inited || !cfg || s_rl.cfg.role != REMOTE_ROLE_CLIENT ||
+        !s_rl.st.connected || s_rl.tcp_fd < 0) {
+        return false;
+    }
+    uint8_t pl[RL_SCOPE_CFG_WIRE_SZ];
+    pack_scope_cfg(cfg, pl);
+    tcp_send_frame(s_rl.tcp_fd, RL_TCP_SCOPE_CFG, pl, sizeof(pl));
+    return true;
+}
+
+bool remote_link_get_scope_frame(remote_scope_frame_t *out, uint32_t *last_seq)
+{
+    if (!out || !last_seq) return false;
+    if (s_rl.cli_scope_frame.seq == *last_seq || s_rl.cli_scope_frame.sample_rate_hz == 0U) {
+        return false;
+    }
+    *out = s_rl.cli_scope_frame;
+    *last_seq = s_rl.cli_scope_frame.seq;
+    return true;
+}
+
+void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
+{
+    if (!s_rl.inited || s_rl.cfg.role != REMOTE_ROLE_SERVER || !s_rl.st.connected || !st) {
+        return;
+    }
+
+    /* Fast RF watts/SWR stream over UDP during OPERATE */
+    if (s_rl.peer_udp_valid && st->state == AMP_STATE_OPERATE) {
+        uint32_t min_m = (s_rl.st.profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
+        if ((now_ms - s_rl.last_amp_rf_tx_ms) >= min_m) {
+            s_rl.last_amp_rf_tx_ms = now_ms;
+            uint8_t rf[10];
+            wr_u16(rf + 0, st->in_fwd_x10);
+            wr_u16(rf + 2, st->out_fwd_x10);
+            wr_u16(rf + 4, st->out_rev_x10);
+            wr_u16(rf + 6, st->out_fwd_peak_x10);
+            wr_u16(rf + 8, st->swr_x100);
+            udp_send_dgram(RL_UDP_AMP_RF, rf, sizeof(rf));
+        }
+    }
+
+    /* Full amp status over reliable TCP (rate-limited, immediate on state/flash change) */
+    static int s_last_sent_state = -1;
+    static uint8_t s_last_sent_pwr = 255U;
+    static bool s_last_sent_flash = false;
+    bool urgent = ((int)st->state != s_last_sent_state) ||
+                  (st->power_level != s_last_sent_pwr) ||
+                  (st->disconnect_flash_on != s_last_sent_flash);
+    if (urgent || (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
+        s_rl.last_amp_state_tx_ms = now_ms;
+        s_last_sent_state = (int)st->state;
+        s_last_sent_pwr   = st->power_level;
+        s_last_sent_flash = st->disconnect_flash_on;
+        uint8_t abuf[RL_AMP_WIRE_SZ];
+        pack_amp_state(st, abuf);
+        tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf));
+    }
 }
 
 const remote_status_t *remote_link_get_status(void)

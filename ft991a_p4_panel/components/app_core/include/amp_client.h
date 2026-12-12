@@ -36,6 +36,7 @@ typedef int  (*amp_ws_send_fn_t)(const uint8_t *data, size_t len, void *ctx);
 typedef void (*amp_ws_close_fn_t)(void *ctx);
 typedef void (*amp_cat_tx_fn_t)(const char *cat_cmd, void *ctx);
 typedef void (*amp_state_cb_t)(const amp_status_t *st, void *ctx);
+typedef void (*amp_remote_ctrl_fn_t)(uint8_t ctrl_type, void *ctx);
 
 void amp_client_init(amp_ws_send_fn_t ws_send, void *ws_ctx,
                      amp_cat_tx_fn_t cat_tx, void *cat_ctx);
@@ -55,10 +56,18 @@ void amp_client_tick(uint32_t now_ms);
 bool amp_client_toggle_bypass(void);
 bool amp_client_toggle_power_level(void);
 
+void amp_client_set_remote_client_mode(bool enable);
+void amp_client_set_remote_ctrl_cb(amp_remote_ctrl_fn_t cb, void *ctx);
+void amp_client_apply_remote_state(const amp_status_t *remote_st);
+void amp_client_apply_remote_rf(uint16_t in_fwd_x10, uint16_t out_fwd_x10,
+                                uint16_t out_rev_x10, uint16_t out_fwd_peak_x10,
+                                uint16_t swr_x100);
+
 const amp_status_t *amp_client_get_status(void);
 bool amp_client_is_standby_allowed(void);
 
 #ifdef __cplusplus
 }
 #endif
+
 

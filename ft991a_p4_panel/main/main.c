@@ -313,9 +313,17 @@ static void on_esp_amp_cat_tx(const char *cat_cmd, void *user_ctx)
     cat_engine_send_cmd(cat_cmd);
 }
 
+static void on_esp_amp_remote_ctrl(uint8_t ctrl_type, void *user_ctx)
+{
+    (void)user_ctx;
+    (void)remote_link_send_ctrl(ctrl_type, 0, 0);
+}
+
 static void on_esp_amp_state_changed(const amp_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    remote_link_on_local_amp_state(st, now_ms);
     ui_panel_update_amp_state(st);
 }
 
@@ -343,12 +351,13 @@ void app_main(void)
     cat_engine_set_remote_cat_tx_cb(on_esp_cat_remote_tx, NULL);
     cat_engine_set_rx_frame_cb(on_esp_cat_rx_frame, NULL);
     cat_engine_set_polling(true, 125);
+    amp_client_init(NULL, NULL, on_esp_amp_cat_tx, NULL);
+    amp_client_set_remote_ctrl_cb(on_esp_amp_remote_ctrl, NULL);
+    amp_client_set_state_cb(on_esp_amp_state_changed, NULL);
+
     remote_link_init(on_esp_remote_cat_rx, NULL);
     remote_link_set_status_cb(on_esp_remote_status, NULL);
     remote_link_apply_config(&btn_store_get_cfg()->remote, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
-
-    amp_client_init(NULL, NULL, on_esp_amp_cat_tx, NULL);
-    amp_client_set_state_cb(on_esp_amp_state_changed, NULL);
 
     /* Call ft991a_init_sntp() and (if cfg->http_enabled) ft991a_start_http_server()
      * once your Ethernet / Wi-Fi netif obtains an IP address. */

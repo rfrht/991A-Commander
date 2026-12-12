@@ -143,7 +143,8 @@ static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
     if (rig_on != s_last_rig_online) {
         s_last_rig_online = rig_on;
         const panel_cfg_t *cfg = btn_store_get_cfg();
-        sim_amp_ws_configure(cfg->amp.enabled && rig_on, cfg->amp.ip);
+        bool local_amp = cfg->amp.enabled && rig_on && (cfg->remote.role != REMOTE_ROLE_CLIENT);
+        sim_amp_ws_configure(local_amp, cfg->amp.ip);
     }
     remote_link_on_local_rig_state(st, sim_now_ms());
     if (!s_headless) {
@@ -190,9 +191,23 @@ static void on_amp_cat_tx(const char *cat_cmd, void *user_ctx)
 static void on_amp_state_changed(const amp_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    remote_link_on_local_amp_state(st, sim_now_ms());
     if (!s_headless) {
         ui_panel_update_amp_state(st);
     }
+}
+
+static void on_sim_amp_remote_ctrl(uint8_t ctrl_type, void *user_ctx)
+{
+    (void)user_ctx;
+    (void)remote_link_send_ctrl(ctrl_type, 0, 0);
+}
+
+static void on_sim_remote_scope_hw(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
+                                   int16_t gain_db10, int16_t ppm, void *user_ctx)
+{
+    (void)user_ctx;
+    sim_rtlsdr_configure(active, if_hz, sample_rate_hz, gain_db10, ppm);
 }
 
 static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
@@ -232,6 +247,9 @@ static void on_sim_cat_rx_frame(const char *frame, size_t len, void *user_ctx)
 static void on_sim_remote_cfg_changed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
+    bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
+                     (cfg->remote.role != REMOTE_ROLE_CLIENT);
+    sim_amp_ws_configure(local_amp, cfg->amp.ip);
     remote_link_apply_config(&cfg->remote, sim_now_ms());
     sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
     panel_json_save_file(SIM_JSON_PATH);
@@ -312,9 +330,12 @@ int main(int argc, char **argv)
         ui_panel_set_http_toggle_cb(on_sim_http_toggle);
         ui_panel_set_standby_cb(on_sim_standby);
         ui_panel_set_remote_cfg_cb(on_sim_remote_cfg_changed);
-        sim_rtlsdr_init();
         ui_panel_set_scope_cfg_cb(on_sim_scope_cfg);
-        s_last_sdr_present = sim_rtlsdr_is_present();
+    }
+
+    sim_rtlsdr_init();
+    s_last_sdr_present = sim_rtlsdr_is_present();
+    if (!s_headless) {
         ui_panel_set_scope_available(s_last_sdr_present);
     }
 
@@ -324,14 +345,17 @@ int main(int argc, char **argv)
     cat_engine_set_remote_cat_tx_cb(on_sim_cat_remote_tx, NULL);
     cat_engine_set_rx_frame_cb(on_sim_cat_rx_frame, NULL);
     cat_engine_set_polling(s_serial_fd >= 0, 125);
-    remote_link_init(on_sim_remote_cat_rx, NULL);
-    remote_link_set_status_cb(on_sim_remote_status, NULL);
-    remote_link_apply_config(&btn_store_get_cfg()->remote, sim_now_ms());
-
     sim_amp_ws_init();
     amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
     amp_client_set_ws_close_cb(sim_amp_ws_force_close, NULL);
+    amp_client_set_remote_ctrl_cb(on_sim_amp_remote_ctrl, NULL);
     amp_client_set_state_cb(on_amp_state_changed, NULL);
+
+    remote_link_init(on_sim_remote_cat_rx, NULL);
+    remote_link_set_status_cb(on_sim_remote_status, NULL);
+    remote_link_set_scope_hw_cb(on_sim_remote_scope_hw, NULL);
+    remote_link_set_local_sdr_present(s_last_sdr_present);
+    remote_link_apply_config(&btn_store_get_cfg()->remote, sim_now_ms());
     {
         const panel_cfg_t *cfg = btn_store_get_cfg();
         sim_amp_ws_configure(false, cfg->amp.ip);
@@ -370,16 +394,19 @@ int main(int argc, char **argv)
         sim_amp_ws_poll(now_ms);
         if (!s_headless) {
             sim_hid_sc60_poll(now_ms);
-            if (!sim_rtlsdr_is_live_hw() && (now_ms - s_last_sdr_probe_ms) >= 3000U) {
-                s_last_sdr_probe_ms = now_ms;
-                bool present = sim_rtlsdr_is_present();
-                if (present != s_last_sdr_present) {
-                    s_last_sdr_present = present;
+        }
+        if (!sim_rtlsdr_is_live_hw() && (now_ms - s_last_sdr_probe_ms) >= 3000U) {
+            s_last_sdr_probe_ms = now_ms;
+            bool present = sim_rtlsdr_is_present();
+            if (present != s_last_sdr_present) {
+                s_last_sdr_present = present;
+                remote_link_set_local_sdr_present(present);
+                if (!s_headless) {
                     ui_panel_set_scope_available(present);
                 }
             }
-            sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
         }
+        sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
         remote_link_tick(now_ms);
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
@@ -393,7 +420,8 @@ int main(int argc, char **argv)
                 /* Headless CLI stays strictly in SERVER mode */
                 cfg->remote.role = REMOTE_ROLE_SERVER;
             }
-            sim_amp_ws_configure(cfg->amp.enabled && cat_engine_get_state()->online, cfg->amp.ip);
+            bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online && (cfg->remote.role != REMOTE_ROLE_CLIENT);
+            sim_amp_ws_configure(local_amp, cfg->amp.ip);
             remote_link_apply_config(&cfg->remote, now_ms);
             sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
             if (!s_headless) {
