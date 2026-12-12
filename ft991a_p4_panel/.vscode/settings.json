@@ -1,0 +1,11 @@
+{
+  "idf.espIdfTarget": "esp32p4",
+  "idf.adapterTargetName": "esp32p4",
+  "idf.customExtraVars": {
+    "IDF_TARGET": "esp32p4",
+    "IDF_PATH": "/home/rfreire/.espressif/esp/esp-idf",
+    "IDF_TOOLS_PATH": "/home/rfreire/.espressif",
+    "IDF_PYTHON_ENV_PATH": "/home/rfreire/.espressif/python_env/idf6.1_py3.13_env"
+  },
+  "idf.currentSetup": "/home/rfreire/.espressif/esp/esp-idf"
+}

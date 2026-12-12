@@ -1,0 +1,22 @@
+{
+  "configurations": [
+    {
+      "name": "ESP32-P4",
+      "compilerPath": "/home/rfreire/.espressif/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin/riscv32-esp-elf-gcc",
+      "cStandard": "gnu23",
+      "cppStandard": "gnu++17",
+      "intelliSenseMode": "linux-gcc-x64",
+      "includePath": [
+        "${workspaceFolder}/**",
+        "/home/rfreire/.espressif/esp/esp-idf/components/**"
+      ],
+      "forcedInclude": [
+        "${workspaceFolder}/build/config/sdkconfig.h"
+      ],
+      "defines": [
+        "ESP_PLATFORM"
+      ]
+    }
+  ],
+  "version": 4
+}

@@ -1,0 +1,403 @@
+#include "amp_client.h"
+#include "btn_store.h"
+#include <string.h>
+
+#define SL_MAGIC0            0x53U /* 'S' */
+#define SL_MAGIC1            0x4CU /* 'L' */
+#define SL_VERSION           0x02U
+#define SL_HDR_SIZE          8U
+#define SL_CRC_SIZE          2U
+
+#define SL_MSG_COMMAND       1U
+#define SL_MSG_ACK           2U
+#define SL_MSG_KEEP_ALIVE    3U
+#define SL_MSG_SETUP         4U
+#define SL_MSG_SETTINGS      5U
+#define SL_MSG_BACKEND_RF    10U
+#define SL_MSG_BACKEND_STATE 11U
+#define SL_MSG_BACKEND_EVENT 12U
+
+#define SL_CMD_SNAPSHOT_REQ  1U
+#define SL_CMD_SETTINGS_REQ  2U
+#define SL_CMD_STREAM_CFG    4U
+#define SL_CMD_BYPASS_TOGGLE 6U
+#define SL_CMD_PWR_LVL_TOGGLE 7U
+
+#define AMP_SILENCE_TIMEOUT_MS 10000U
+#define AMP_FLASH_PERIOD_MS    250U
+#define AMP_FLASH_HALF_CYCLES  4U  /* 2 full red/white flashes */
+
+static struct {
+    amp_ws_send_fn_t  ws_send;
+    void             *ws_ctx;
+    amp_ws_close_fn_t ws_close;
+    void             *ws_close_ctx;
+    amp_cat_tx_fn_t   cat_tx;
+    void             *cat_ctx;
+    amp_state_cb_t    state_cb;
+    void             *cb_ctx;
+
+    uint16_t          tx_seq;
+    uint32_t          cmd_id;
+    uint32_t          last_rx_ms;
+
+    bool              settings_requested;
+    bool              stream_configured;
+    bool              op_cat_sent;
+    bool              tx_enabled_known;
+    bool              last_tx_enabled;
+
+    uint8_t           flash_steps_rem;
+    uint32_t          flash_last_ms;
+
+    amp_status_t      st;
+} s_amp;
+
+static uint16_t sl_crc16(const uint8_t *buf, size_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1U) ? (uint16_t)((crc >> 1) ^ 0xA001U) : (uint16_t)(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+static uint16_t rd_u16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static int16_t rd_i16(const uint8_t *p)
+{
+    return (int16_t)rd_u16(p);
+}
+
+static void wr_u16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void wr_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void notify_amp_state(void)
+{
+    if (s_amp.state_cb) {
+        s_amp.state_cb(&s_amp.st, s_amp.cb_ctx);
+    }
+}
+
+static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
+{
+    if (!s_amp.ws_send || !s_amp.st.ws_connected) return false;
+
+    uint8_t frame[SL_HDR_SIZE + 8U + SL_CRC_SIZE];
+    frame[0] = SL_MAGIC0;
+    frame[1] = SL_MAGIC1;
+    frame[2] = SL_VERSION;
+    frame[3] = SL_MSG_COMMAND;
+    wr_u16(frame + 4, ++s_amp.tx_seq);
+    wr_u16(frame + 6, 8U);
+
+    wr_u32(frame + 8, ++s_amp.cmd_id);
+    frame[12] = cmd;
+    frame[13] = flags;
+    wr_u16(frame + 14, val);
+
+    uint16_t crc = sl_crc16(frame, SL_HDR_SIZE + 8U);
+    wr_u16(frame + 16, crc);
+
+    return (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0);
+}
+
+static void fire_operate_cat_once(void)
+{
+    if (s_amp.op_cat_sent) return;
+    s_amp.op_cat_sent = true;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (cfg->amp.enabled && s_amp.cat_tx && cfg->amp.cmd_on_operate[0] != '\0') {
+        s_amp.cat_tx(cfg->amp.cmd_on_operate, s_amp.cat_ctx);
+    }
+}
+
+static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
+{
+    amp_op_state_t prev = s_amp.st.state;
+    if (next == prev) return;
+
+    s_amp.st.state = next;
+
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_STANDBY) {
+        s_amp.st.in_fwd_x10 = 0;
+        s_amp.st.out_fwd_x10 = 0;
+        s_amp.st.out_rev_x10 = 0;
+        s_amp.st.out_fwd_peak_x10 = 0;
+        s_amp.st.swr_x100 = 100;
+    }
+
+    if (next == AMP_STATE_OFFLINE) {
+        /* On disconnect/loss: NEVER modify CAT commands; flash pill twice */
+        s_amp.op_cat_sent = false;
+        if (prev != AMP_STATE_OFFLINE) {
+            s_amp.flash_steps_rem = AMP_FLASH_HALF_CYCLES;
+            s_amp.flash_last_ms = now_ms;
+            s_amp.st.disconnect_flash_active = true;
+            s_amp.st.disconnect_flash_on = true;
+        }
+    } else {
+        s_amp.flash_steps_rem = 0;
+        s_amp.st.disconnect_flash_active = false;
+        s_amp.st.disconnect_flash_on = false;
+
+        if (next == AMP_STATE_STANDBY) {
+            s_amp.op_cat_sent = false;
+            if ((prev == AMP_STATE_OPERATE || prev == AMP_STATE_WAIT) &&
+                cfg->amp.enabled && s_amp.cat_tx && cfg->amp.cmd_on_standby[0] != '\0') {
+                s_amp.cat_tx(cfg->amp.cmd_on_standby, s_amp.cat_ctx);
+            }
+        } else {
+            /* Entering WAIT or OPERATE: ensure 25W/5W limiter CAT was sent */
+            fire_operate_cat_once();
+        }
+    }
+
+    notify_amp_state();
+}
+
+void amp_client_init(amp_ws_send_fn_t ws_send, void *ws_ctx,
+                     amp_cat_tx_fn_t cat_tx, void *cat_ctx)
+{
+    memset(&s_amp, 0, sizeof(s_amp));
+    s_amp.ws_send = ws_send;
+    s_amp.ws_ctx = ws_ctx;
+    s_amp.cat_tx = cat_tx;
+    s_amp.cat_ctx = cat_ctx;
+    s_amp.st.state = AMP_STATE_OFFLINE;
+}
+
+void amp_client_set_ws_close_cb(amp_ws_close_fn_t ws_close, void *ctx)
+{
+    s_amp.ws_close = ws_close;
+    s_amp.ws_close_ctx = ctx;
+}
+
+void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
+{
+    s_amp.state_cb = cb;
+    s_amp.cb_ctx = cb_ctx;
+}
+
+void amp_client_on_ws_open(uint32_t now_ms)
+{
+    s_amp.st.ws_connected = true;
+    s_amp.last_rx_ms = now_ms;
+    s_amp.tx_seq = 0;
+    s_amp.cmd_id = 0;
+    s_amp.settings_requested = false;
+    s_amp.stream_configured = false;
+    s_amp.op_cat_sent = false;
+    s_amp.tx_enabled_known = false;
+    s_amp.last_tx_enabled = false;
+
+    /* Staged Web UI bootstrap: snapshot -> (on SETUP) settings -> (on SETTINGS) stream */
+    send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
+    notify_amp_state();
+}
+
+void amp_client_on_ws_close(uint32_t now_ms)
+{
+    bool was_conn = s_amp.st.ws_connected;
+    s_amp.st.ws_connected = false;
+    if (s_amp.st.state != AMP_STATE_OFFLINE) {
+        apply_op_state(AMP_STATE_OFFLINE, now_ms);
+    } else if (was_conn) {
+        notify_amp_state();
+    }
+}
+
+void amp_client_on_ws_close_quiet(uint32_t now_ms)
+{
+    (void)now_ms;
+    bool changed = s_amp.st.ws_connected ||
+                   (s_amp.st.state != AMP_STATE_OFFLINE) ||
+                   s_amp.st.disconnect_flash_active;
+    s_amp.st.ws_connected = false;
+    s_amp.op_cat_sent = false;
+    s_amp.flash_steps_rem = 0;
+    s_amp.st.disconnect_flash_active = false;
+    s_amp.st.disconnect_flash_on = false;
+    s_amp.st.state = AMP_STATE_OFFLINE;
+    s_amp.st.in_fwd_x10 = 0;
+    s_amp.st.out_fwd_x10 = 0;
+    s_amp.st.out_rev_x10 = 0;
+    s_amp.st.out_fwd_peak_x10 = 0;
+    s_amp.st.swr_x100 = 100;
+    if (changed) {
+        notify_amp_state();
+    }
+}
+
+static bool is_tail_nul_recoverable(uint8_t type)
+{
+    return (type == SL_MSG_KEEP_ALIVE || type == SL_MSG_ACK ||
+            type == SL_MSG_BACKEND_RF || type == SL_MSG_BACKEND_STATE ||
+            type == SL_MSG_BACKEND_EVENT);
+}
+
+void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
+{
+    if (!data || len < SL_HDR_SIZE + SL_CRC_SIZE) return;
+    if (data[0] != SL_MAGIC0 || data[1] != SL_MAGIC1 || data[2] != SL_VERSION) return;
+
+    uint8_t  type = data[3];
+    uint16_t plen = rd_u16(data + 6);
+    if (len != (size_t)(SL_HDR_SIZE + plen + SL_CRC_SIZE)) return;
+
+    uint16_t exp_crc = rd_u16(data + SL_HDR_SIZE + plen);
+    uint16_t act_crc = sl_crc16(data, SL_HDR_SIZE + plen);
+    if (act_crc != exp_crc) {
+        if (!(is_tail_nul_recoverable(type) &&
+              data[SL_HDR_SIZE + plen] == (uint8_t)(act_crc & 0xFFU) &&
+              data[SL_HDR_SIZE + plen + 1U] == 0U)) {
+            return;
+        }
+    }
+
+    s_amp.st.ws_connected = true;
+    s_amp.last_rx_ms = now_ms;
+    const uint8_t *pl = data + SL_HDR_SIZE;
+
+    if (type == SL_MSG_SETUP) {
+        if (!s_amp.settings_requested) {
+            s_amp.settings_requested = true;
+            send_sl_command(SL_CMD_SETTINGS_REQ, 0, 0);
+        }
+    } else if (type == SL_MSG_SETTINGS && (plen == 218U || plen == 217U)) {
+        if (!s_amp.stream_configured) {
+            s_amp.stream_configured = true;
+            send_sl_command(SL_CMD_STREAM_CFG, 1, 80);
+        }
+        uint16_t flags = rd_u16(pl);
+        bool bypass = ((flags & 0x0001U) != 0U);
+        s_amp.st.power_level = pl[2];
+        amp_op_state_t next = bypass ? AMP_STATE_STANDBY
+                                     : ((s_amp.tx_enabled_known && s_amp.last_tx_enabled)
+                                            ? AMP_STATE_OPERATE : AMP_STATE_WAIT);
+        apply_op_state(next, now_ms);
+    } else if (type == SL_MSG_BACKEND_RF && plen == 22U) {
+        s_amp.st.in_fwd_x10       = rd_u16(pl + 0);
+        s_amp.st.out_fwd_x10      = rd_u16(pl + 2);
+        s_amp.st.out_rev_x10      = rd_u16(pl + 4);
+        s_amp.st.out_fwd_peak_x10 = rd_u16(pl + 8);
+        uint16_t gamma_10k        = rd_u16(pl + 20);
+        if (s_amp.st.out_fwd_x10 == 0U) {
+            s_amp.st.swr_x100 = 100U;
+        } else if (gamma_10k >= 8000U) {
+            s_amp.st.swr_x100 = 999U;
+        } else {
+            uint32_t swr = ((10000U + (uint32_t)gamma_10k) * 100U) / (10000U - (uint32_t)gamma_10k);
+            if (swr < 100U) swr = 100U;
+            if (swr > 999U) swr = 999U;
+            s_amp.st.swr_x100 = (uint16_t)swr;
+        }
+        notify_amp_state();
+    } else if (type == SL_MSG_BACKEND_STATE && plen == 26U) {
+        uint16_t flags = rd_u16(pl);
+        bool changed = false;
+        if (flags & 0x0001U) {
+            s_amp.st.psu_amps_x10  = rd_u16(pl + 3);
+            s_amp.st.psu_volts_x10 = rd_u16(pl + 5);
+            changed = true;
+        }
+        if (flags & 0x0004U) {
+            s_amp.st.temp_c_x10 = rd_i16(pl + 13);
+            changed = true;
+        }
+        if (flags & 0x0008U) {
+            s_amp.st.fan_pct = pl[15];
+            changed = true;
+        }
+        if (flags & 0x0020U) {
+            s_amp.st.power_level = pl[19];
+            changed = true;
+        }
+        if (flags & 0x0002U) {
+            uint8_t tx_flags = pl[11];
+            bool bypass = ((tx_flags & 0x08U) != 0U);
+            bool tx_en  = ((tx_flags & 0x02U) != 0U);
+            s_amp.tx_enabled_known = true;
+            s_amp.last_tx_enabled = tx_en;
+            amp_op_state_t next = bypass ? AMP_STATE_STANDBY
+                                         : (tx_en ? AMP_STATE_OPERATE : AMP_STATE_WAIT);
+            if (next != s_amp.st.state) {
+                apply_op_state(next, now_ms);
+                return;
+            }
+        }
+        if (changed) notify_amp_state();
+    }
+}
+
+void amp_client_tick(uint32_t now_ms)
+{
+    if (s_amp.st.ws_connected && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
+        if (s_amp.ws_close) {
+            s_amp.ws_close(s_amp.ws_close_ctx);
+        } else {
+            amp_client_on_ws_close(now_ms);
+        }
+    }
+
+    if (s_amp.st.disconnect_flash_active &&
+        (now_ms - s_amp.flash_last_ms) >= AMP_FLASH_PERIOD_MS) {
+        s_amp.flash_last_ms = now_ms;
+        if (s_amp.flash_steps_rem > 1U) {
+            s_amp.flash_steps_rem--;
+            s_amp.st.disconnect_flash_on = !s_amp.st.disconnect_flash_on;
+        } else {
+            s_amp.flash_steps_rem = 0;
+            s_amp.st.disconnect_flash_active = false;
+            s_amp.st.disconnect_flash_on = false;
+        }
+        notify_amp_state();
+    }
+}
+
+bool amp_client_toggle_bypass(void)
+{
+    if (!s_amp.st.ws_connected) return false;
+    if (s_amp.st.state == AMP_STATE_STANDBY) {
+        /* Immediately limit rig power (5W / 25W max) upon touching the pill */
+        fire_operate_cat_once();
+    }
+    return send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0);
+}
+
+bool amp_client_toggle_power_level(void)
+{
+    if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
+    return send_sl_command(SL_CMD_PWR_LVL_TOGGLE, 0, 0);
+}
+
+const amp_status_t *amp_client_get_status(void)
+{
+    return &s_amp.st;
+}
+
+bool amp_client_is_standby_allowed(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (!cfg->amp.enabled) return true;
+    return (s_amp.st.state == AMP_STATE_STANDBY);
+}
+
