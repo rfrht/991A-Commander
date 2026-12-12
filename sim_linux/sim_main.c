@@ -1,0 +1,318 @@
+#define _DEFAULT_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <SDL2/SDL.h>
+#include "lvgl.h"
+#include "btn_store.h"
+#include "cat_engine.h"
+#include "panel_json.h"
+#include "ui_panel.h"
+#include "sim_http.h"
+#include "sim_amp_ws.h"
+#include "sim_audio.h"
+#include "sim_hid_sc60.h"
+#include "sim_rtlsdr.h"
+#include "amp_client.h"
+#include "remote_link.h"
+
+#define SIM_JSON_PATH "buttons.json"
+#define SIM_HTTP_PORT 8080
+
+static int s_serial_fd = -1;
+static bool s_last_rig_online = false;
+static bool s_last_sdr_present = false;
+static uint32_t s_last_sdr_probe_ms = 0;
+
+static void get_lan_ipv4_url(char *out, size_t out_sz, uint16_t port)
+{
+    struct ifaddrs *ifaddr = NULL;
+    char best[INET_ADDRSTRLEN] = "";
+    if (getifaddrs(&ifaddr) == 0) {
+        for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_UP)) continue;
+            char ip[INET_ADDRSTRLEN];
+            struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+            if (!inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip))) continue;
+            if (strncmp(ip, "169.254.", 8) == 0) {
+                if (best[0] == '\0') snprintf(best, sizeof(best), "%s", ip);
+                continue;
+            }
+            snprintf(best, sizeof(best), "%s", ip);
+            break;
+        }
+        freeifaddrs(ifaddr);
+    }
+    if (best[0] != '\0') {
+        snprintf(out, out_sz, "%s:%u", best, (unsigned)port);
+    } else {
+        snprintf(out, out_sz, "localhost:%u", (unsigned)port);
+    }
+}
+
+static int open_serial_38400(const char *dev)
+{
+    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        perror("open serial");
+        return -1;
+    }
+
+    struct termios tty;
+    memset(&tty, 0, sizeof(tty));
+    if (tcgetattr(fd, &tty) != 0) {
+        perror("tcgetattr");
+        close(fd);
+        return -1;
+    }
+
+    cfsetospeed(&tty, B38400);
+    cfsetispeed(&tty, B38400);
+
+    tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8 | CLOCAL | CREAD;
+    tty.c_cflag &= ~(PARENB | PARODD | CSTOPB | CRTSCTS);
+    tty.c_iflag = 0;
+    tty.c_lflag = 0;
+    tty.c_oflag = 0;
+    tty.c_cc[VMIN]  = 0;
+    tty.c_cc[VTIME] = 0;
+
+    if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+        perror("tcsetattr");
+        close(fd);
+        return -1;
+    }
+
+    tcflush(fd, TCIOFLUSH);
+    return fd;
+}
+
+static int serial_transport_tx(const char *data, size_t len, void *user_ctx)
+{
+    int fd = *(int *)user_ctx;
+    if (fd < 0) return 0;
+    ssize_t n = write(fd, data, len);
+    return (n == (ssize_t)len) ? 0 : -1;
+}
+
+static void on_ui_btn_cat_tx(const char *cat_cmd)
+{
+    if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
+        printf("[REMOTE CAT TX] %s\n", cat_cmd);
+        fflush(stdout);
+        remote_link_send_cat(cat_cmd, strlen(cat_cmd));
+        return;
+    }
+    printf("[CAT TX 38400] %s\n", cat_cmd);
+    fflush(stdout);
+    cat_engine_send_cmd(cat_cmd);
+}
+
+static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
+{
+    (void)user_ctx;
+    bool rig_on = (st && st->online);
+    if (rig_on != s_last_rig_online) {
+        s_last_rig_online = rig_on;
+        const panel_cfg_t *cfg = btn_store_get_cfg();
+        sim_amp_ws_configure(cfg->amp.enabled && rig_on, cfg->amp.ip);
+    }
+    remote_link_on_local_rig_state(st, SDL_GetTicks());
+    ui_panel_update_rig_state(st);
+    sim_hid_sc60_set_tx_led(st && st->is_tx);
+}
+
+static void on_sc60_phone_toggle(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    const cat_rig_state_t *st = cat_engine_get_state();
+    if (!cfg->headset.enabled || (st && st->swr_tripped)) return;
+
+    const char *cmd = (st && st->is_tx) ? cfg->headset.cmd_mox_off : cfg->headset.cmd_mox_on;
+    if (cmd && cmd[0] != '\0') {
+        char full_cmd[80];
+        size_t clen = strlen(cmd);
+        if (clen > 0 && cmd[clen - 1] == ';') {
+            snprintf(full_cmd, sizeof(full_cmd), "%sTX;", cmd);
+        } else {
+            snprintf(full_cmd, sizeof(full_cmd), "%s;TX;", cmd);
+        }
+        printf("[SC60 MOX CAT TX] %s\n", full_cmd);
+        fflush(stdout);
+        cat_engine_send_cmd(full_cmd);
+    }
+}
+
+static void on_amp_cat_tx(const char *cat_cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    printf("[AMP INTERLOCK CAT TX] %s\n", cat_cmd);
+    fflush(stdout);
+    cat_engine_send_cmd(cat_cmd);
+}
+
+static void on_amp_state_changed(const amp_status_t *st, void *user_ctx)
+{
+    (void)user_ctx;
+    ui_panel_update_amp_state(st);
+}
+
+static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
+{
+    (void)user_ctx;
+    printf("[REMOTE CAT RX] %s\n", cat_cmd);
+    fflush(stdout);
+    cat_engine_send_cmd(cat_cmd);
+}
+
+static void on_sim_remote_status(const remote_status_t *st, void *user_ctx)
+{
+    (void)user_ctx;
+    ui_panel_update_remote_state(st);
+}
+
+static void on_sim_cat_remote_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx)
+{
+    (void)user_ctx;
+    (void)remote_link_send_ctrl(ctrl_type, arg0, arg1);
+}
+
+static void on_sim_remote_cfg_changed(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    remote_link_apply_config(&cfg->remote, SDL_GetTicks());
+    panel_json_save_file(SIM_JSON_PATH);
+}
+
+static void on_sim_http_toggle(bool enable)
+{
+    sim_http_set_enabled(enable);
+    panel_json_save_file(SIM_JSON_PATH);
+}
+
+static void on_sim_standby(bool sleeping)
+{
+    printf("[STANDBY] Display %s\n", sleeping ? "SLEEPING (tap/swipe to wake)" : "AWAKE");
+    fflush(stdout);
+}
+
+static void on_sim_scope_cfg(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
+                             int16_t gain_db10, int16_t ppm)
+{
+    sim_rtlsdr_configure(active, if_hz, sample_rate_hz, gain_db10, ppm);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        s_serial_fd = open_serial_38400(argv[1]);
+        if (s_serial_fd >= 0) {
+            printf("Connected to serial port %s @ 38400 8N1\n", argv[1]);
+        }
+    }
+
+    lv_init();
+    lv_tick_set_cb(SDL_GetTicks);
+
+    lv_display_t *disp = lv_sdl_window_create(1024, 600);
+    lv_sdl_window_set_title(disp, "JC1060P470C (1024x600) - FT-991A CAT Controller Simulator");
+    lv_sdl_mouse_create();
+
+    btn_store_init_defaults();
+    if (!panel_json_load_file(SIM_JSON_PATH)) {
+        panel_json_save_file(SIM_JSON_PATH);
+        printf("Created default %s\n", SIM_JSON_PATH);
+    } else {
+        printf("Loaded button banks from %s\n", SIM_JSON_PATH);
+    }
+
+    ui_panel_init(on_ui_btn_cat_tx);
+    ui_panel_set_http_toggle_cb(on_sim_http_toggle);
+    ui_panel_set_standby_cb(on_sim_standby);
+    ui_panel_set_remote_cfg_cb(on_sim_remote_cfg_changed);
+    sim_rtlsdr_init();
+    ui_panel_set_scope_cfg_cb(on_sim_scope_cfg);
+    s_last_sdr_present = sim_rtlsdr_is_present();
+    ui_panel_set_scope_available(s_last_sdr_present);
+
+    cat_engine_init(serial_transport_tx, &s_serial_fd);
+    cat_engine_set_state_cb(on_rig_state_changed, NULL);
+    cat_engine_set_remote_ctrl_cb(on_sim_cat_remote_ctrl, NULL);
+    cat_engine_set_polling(s_serial_fd >= 0, 125);
+    remote_link_init(on_sim_remote_cat_rx, NULL);
+    remote_link_set_status_cb(on_sim_remote_status, NULL);
+    remote_link_apply_config(&btn_store_get_cfg()->remote, SDL_GetTicks());
+
+    sim_amp_ws_init();
+    amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
+    amp_client_set_ws_close_cb(sim_amp_ws_force_close, NULL);
+    amp_client_set_state_cb(on_amp_state_changed, NULL);
+    {
+        const panel_cfg_t *cfg = btn_store_get_cfg();
+        sim_amp_ws_configure(false, cfg->amp.ip);
+        sim_audio_init(cfg->headset.enabled);
+        sim_hid_sc60_init(on_sc60_phone_toggle);
+    }
+
+    if (btn_store_get_cfg()->http_enabled) {
+        sim_http_init(SIM_HTTP_PORT, SIM_JSON_PATH);
+    }
+
+    {
+        char lan_addr[64];
+        get_lan_ipv4_url(lan_addr, sizeof(lan_addr), SIM_HTTP_PORT);
+        ui_panel_set_net_status(lan_addr);
+    }
+
+    while (1) {
+        uint32_t now_ms = SDL_GetTicks();
+
+        if (s_serial_fd >= 0) {
+            uint8_t rx_buf[128];
+            ssize_t n = read(s_serial_fd, rx_buf, sizeof(rx_buf));
+            if (n > 0) {
+                cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
+            }
+        }
+
+        sim_amp_ws_poll(now_ms);
+        sim_hid_sc60_poll(now_ms);
+        if (!sim_rtlsdr_is_live_hw() && (now_ms - s_last_sdr_probe_ms) >= 3000U) {
+            s_last_sdr_probe_ms = now_ms;
+            bool present = sim_rtlsdr_is_present();
+            if (present != s_last_sdr_present) {
+                s_last_sdr_present = present;
+                ui_panel_set_scope_available(present);
+            }
+        }
+        sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
+        remote_link_tick(now_ms);
+        amp_client_tick(now_ms);
+        cat_engine_tick(now_ms);
+        ui_panel_tick();
+
+        if (sim_http_poll()) {
+            const panel_cfg_t *cfg = btn_store_get_cfg();
+            sim_amp_ws_configure(cfg->amp.enabled && cat_engine_get_state()->online, cfg->amp.ip);
+            sim_audio_set_enabled(cfg->headset.enabled);
+            remote_link_apply_config(&cfg->remote, now_ms);
+            ui_panel_reload_all();
+        }
+
+        uint32_t sleep_ms = lv_timer_handler();
+        if (sleep_ms > 10) sleep_ms = 10;
+        usleep(sleep_ms * 1000);
+    }
+
+    return 0;
+}
+
+
