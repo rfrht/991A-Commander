@@ -479,6 +479,7 @@ static void drop_active_session(bool disarm_if_server)
         }
         if (s_rl.srv_scope_cfg.active) {
             s_rl.srv_scope_cfg.active = false;
+            cat_engine_set_scope_mode(false);
             if (s_rl.scope_hw_cb) {
                 s_rl.scope_hw_cb(false, s_rl.srv_scope_cfg.if_hz,
                                  s_rl.srv_scope_cfg.sample_rate_hz,
@@ -949,12 +950,16 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
         } else if (type == RL_TCP_SCOPE_CFG && plen >= RL_SCOPE_CFG_WIRE_SZ) {
             remote_scope_cfg_t nc;
             unpack_scope_cfg(pl, &nc);
-            bool hw_changed = (nc.active != s_rl.srv_scope_cfg.active) ||
+            bool act_changed = (nc.active != s_rl.srv_scope_cfg.active);
+            bool hw_changed = act_changed ||
                               (nc.if_hz != s_rl.srv_scope_cfg.if_hz) ||
                               (nc.sample_rate_hz != s_rl.srv_scope_cfg.sample_rate_hz) ||
                               (nc.gain_db10 != s_rl.srv_scope_cfg.gain_db10) ||
                               (nc.ppm != s_rl.srv_scope_cfg.ppm);
             s_rl.srv_scope_cfg = nc;
+            if (act_changed) {
+                cat_engine_set_scope_mode(nc.active);
+            }
             if (hw_changed && s_rl.scope_hw_cb) {
                 s_rl.scope_hw_cb(nc.active, nc.if_hz, nc.sample_rate_hz,
                                  nc.gain_db10, nc.ppm, s_rl.scope_hw_ctx);
@@ -1568,7 +1573,7 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
         return;
     }
 
-    if (s_rl.peer_udp_valid && (st->is_tx || st->analog_meter_mode)) {
+    if (s_rl.peer_udp_valid && (st->is_tx || st->analog_meter_mode || st->scope_mode)) {
         uint32_t min_m = (s_rl.st.profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
         if ((now_ms - s_rl.last_meter_tx_ms) >= min_m) {
             s_rl.last_meter_tx_ms = now_ms;
