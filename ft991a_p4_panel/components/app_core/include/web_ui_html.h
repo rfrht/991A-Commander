@@ -73,7 +73,7 @@ static const char k_web_ui_html[] =
 "<strong style='color:#90caf9'>Remote Operation (TCP/UDP :9911)</strong>"
 "<label>Role: <select id='remRole'><option value='local'>LOCAL</option><option value='server'>SERVER (Shack)</option><option value='client'>CLIENT (Remote)</option></select></label>"
 "<label>Profile: <select id='remProf'><option value='lan'>LAN (PCM16)</option><option value='wan'>WAN (Opus)</option></select></label>"
-"<label>Server IP: <input type='text' id='remIp' maxlength='39' style='width:130px'></label>"
+"<label>Server Host/IP: <input type='text' id='remIp' maxlength='63' style='width:165px'></label>"
 "<label>Port: <input type='number' id='remPort' min='1024' max='65535' style='width:68px'></label>"
 "<label>LAN Tmo (s): <input type='number' id='remLanTmo' min='1' max='30' style='width:52px'></label>"
 "<label>WAN Tmo (s): <input type='number' id='remWanTmo' min='1' max='60' style='width:52px'></label>"

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -216,6 +217,8 @@ static struct {
     int                udp_fd;
     struct sockaddr_in peer_udp;
     bool               peer_udp_valid;
+    struct in_addr     resolved_addr;
+    bool               resolved_valid;
 
     uint32_t           session_id;
     uint16_t           tcp_tx_seq;
@@ -246,6 +249,8 @@ static struct {
     int16_t            aud_ring[RL_AUDIO_RING_SMPS];
     uint32_t           aud_wr;
     uint32_t           aud_rd;
+    int32_t            decim_acc;
+    uint8_t            decim_cnt;
     int16_t            upsample_prev;
     ima_state_t        ima_enc;
 #if defined(HAVE_OPUS)
@@ -281,6 +286,8 @@ static void audio_ring_reset(void)
     RL_LOCK(s_rl.aud_lock);
     s_rl.aud_wr = 0;
     s_rl.aud_rd = 0;
+    s_rl.decim_acc = 0;
+    s_rl.decim_cnt = 0;
     s_rl.upsample_prev = 0;
     s_rl.ima_enc.pred = 0;
     s_rl.ima_enc.idx  = 0;
@@ -595,21 +602,25 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
 
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
 {
-    if (!s_rl.inited || !s_rl.st.connected || !pcm || frames < 3U) return;
+    if (!s_rl.inited || !s_rl.st.connected || !pcm || frames == 0U) return;
 
     RL_LOCK(s_rl.aud_lock);
-    for (size_t i = 0; i + 2U < frames; i += 3U) {
-        int32_t s0 = ((int32_t)pcm[i * 2U] + (int32_t)pcm[i * 2U + 1U]) >> 1;
-        int32_t s1 = ((int32_t)pcm[(i + 1U) * 2U] + (int32_t)pcm[(i + 1U) * 2U + 1U]) >> 1;
-        int32_t s2 = ((int32_t)pcm[(i + 2U) * 2U] + (int32_t)pcm[(i + 2U) * 2U + 1U]) >> 1;
-        int16_t mono = (int16_t)((s0 + s1 + s2) / 3);
+    for (size_t i = 0; i < frames; i++) {
+        int32_t m = ((int32_t)pcm[i * 2U] + (int32_t)pcm[i * 2U + 1U]) >> 1;
+        s_rl.decim_acc += m;
+        s_rl.decim_cnt++;
+        if (s_rl.decim_cnt == 3U) {
+            int16_t mono = (int16_t)(s_rl.decim_acc / 3);
+            s_rl.decim_acc = 0;
+            s_rl.decim_cnt = 0;
 
-        uint32_t used = s_rl.aud_wr - s_rl.aud_rd;
-        if (used >= RL_AUDIO_RING_SMPS - 1U) {
-            s_rl.aud_rd += RL_WAN_FRAME_SMPS;
+            uint32_t used = s_rl.aud_wr - s_rl.aud_rd;
+            if (used >= RL_AUDIO_RING_SMPS - 1U) {
+                s_rl.aud_rd += RL_WAN_FRAME_SMPS;
+            }
+            s_rl.aud_ring[s_rl.aud_wr & RL_AUDIO_RING_MASK] = mono;
+            s_rl.aud_wr++;
         }
-        s_rl.aud_ring[s_rl.aud_wr & RL_AUDIO_RING_MASK] = mono;
-        s_rl.aud_wr++;
     }
     RL_UNLOCK(s_rl.aud_lock);
 }
@@ -649,7 +660,7 @@ static void pump_outgoing_audio(void)
                             : RL_WAN_FRAME_SMPS;
     int16_t pcm[RL_WAN_FRAME_SMPS];
 
-    for (int burst = 0; burst < 3; burst++) {
+    for (int burst = 0; burst < 6; burst++) {
         bool have = false;
         RL_LOCK(s_rl.aud_lock);
         if ((s_rl.aud_wr - s_rl.aud_rd) >= frame_smps) {
@@ -771,9 +782,17 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             memset(&s_rl.peer_udp, 0, sizeof(s_rl.peer_udp));
             s_rl.peer_udp.sin_family = AF_INET;
             s_rl.peer_udp.sin_port   = htons(s_rl.cfg.port);
-            if (inet_pton(AF_INET, s_rl.cfg.server_ip, &s_rl.peer_udp.sin_addr) == 1) {
+            if (s_rl.resolved_valid) {
+                s_rl.peer_udp.sin_addr = s_rl.resolved_addr;
+                s_rl.peer_udp_valid = true;
+            } else if (inet_pton(AF_INET, s_rl.cfg.server_ip, &s_rl.peer_udp.sin_addr) == 1) {
                 s_rl.peer_udp_valid = true;
             }
+            printf("[REMOTE] CLIENT connected to %s:%u (%s / %s)\n",
+                   s_rl.st.peer_ip, (unsigned)s_rl.cfg.port,
+                   remote_link_profile_str(s_rl.st.profile),
+                   remote_link_codec_str(s_rl.st.codec));
+            fflush(stdout);
             s_rl.last_hb_tx_ms = 0;
             recompute_quality();
             notify_status();
@@ -865,7 +884,7 @@ static void poll_udp_rx(uint32_t now_ms)
     if (s_rl.udp_fd < 0) return;
 
     uint8_t buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
-    for (int iter = 0; iter < 16; iter++) {
+    for (int iter = 0; iter < 32; iter++) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
         ssize_t n = recvfrom(s_rl.udp_fd, buf, sizeof(buf), 0,
@@ -1028,6 +1047,27 @@ static bool open_server_sockets(uint16_t port)
 
     s_rl.tcp_listen_fd = lfd;
     s_rl.udp_fd        = ufd;
+    printf("[REMOTE] SERVER listening on 0.0.0.0:%u (TCP + UDP)\n", (unsigned)port);
+    fflush(stdout);
+    return true;
+}
+
+static bool resolve_ipv4_host(const char *host, struct in_addr *out_addr)
+{
+    if (!host || !host[0] || !out_addr) return false;
+    if (inet_pton(AF_INET, host, out_addr) == 1) {
+        return true;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    *out_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
     return true;
 }
 
@@ -1048,9 +1088,13 @@ static void start_client_connect(uint32_t now_ms)
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port   = htons(s_rl.cfg.port);
-    if (inet_pton(AF_INET, s_rl.cfg.server_ip, &dst.sin_addr) != 1) {
+    if (!resolve_ipv4_host(s_rl.cfg.server_ip, &dst.sin_addr)) {
+        printf("[REMOTE] Failed to resolve host '%s'\n", s_rl.cfg.server_ip);
+        fflush(stdout);
         return;
     }
+    s_rl.resolved_addr  = dst.sin_addr;
+    s_rl.resolved_valid = true;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return;
@@ -1065,7 +1109,7 @@ static void start_client_connect(uint32_t now_ms)
     s_rl.tcp_fd = fd;
     s_rl.tcp_connecting = (rc != 0);
     s_rl.last_rx_ms = now_ms;
-    snprintf(s_rl.st.peer_ip, sizeof(s_rl.st.peer_ip), "%s", s_rl.cfg.server_ip);
+    inet_ntop(AF_INET, &dst.sin_addr, s_rl.st.peer_ip, sizeof(s_rl.st.peer_ip));
 
     if (!s_rl.tcp_connecting) {
         set_tcp_opts(s_rl.tcp_fd);
@@ -1193,6 +1237,8 @@ void remote_link_tick(uint32_t now_ms)
     if (s_rl.tcp_fd >= 0) {
         uint32_t tmo = active_timeout_ms();
         if ((now_ms - s_rl.last_rx_ms) > tmo) {
+            printf("[REMOTE] Session timeout (>%us) - dropping link\n", (unsigned)(tmo / 1000U));
+            fflush(stdout);
             drop_active_session(true);
         }
     }

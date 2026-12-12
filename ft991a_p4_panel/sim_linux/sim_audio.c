@@ -11,6 +11,8 @@ static SDL_AudioDeviceID s_hs_play  = 0;
 static SDL_AudioDeviceID s_hs_cap   = 0;
 static SDL_AudioDeviceID s_rig_play = 0;
 static bool s_active = false;
+static bool s_enabled = false;
+static remote_role_t s_role = REMOTE_ROLE_LOCAL;
 static bool s_sdl_audio_inited = false;
 
 static void cb_rig_cap(void *ud, Uint8 *stream, int len)
@@ -68,7 +70,7 @@ static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_A
     want.freq     = (int)AUDIO_BRIDGE_RATE_HZ;
     want.format   = AUDIO_S16SYS;
     want.channels = (Uint8)AUDIO_BRIDGE_CHANNELS;
-    want.samples  = 256;
+    want.samples  = 240; /* Exact 5 ms @ 48 kHz, evenly divisible by 3 for 16 kHz remote */
     want.callback = cb;
 
     SDL_AudioDeviceID id = SDL_OpenAudioDevice(dev_name, is_capture, &want, &have, 0);
@@ -88,7 +90,7 @@ void sim_audio_shutdown(void)
     s_active = false;
 }
 
-static void start_bridge(void)
+static void start_bridge(remote_role_t role)
 {
     sim_audio_shutdown();
     audio_bridge_reset();
@@ -103,10 +105,13 @@ static void start_bridge(void)
     }
 
     char rig_in[256], rig_out[256], hs_in[256], hs_out[256];
-    bool ok_ri = find_audio_device(1, "USB Audio CODEC", "PCM2903", rig_in, sizeof(rig_in));
-    bool ok_ro = find_audio_device(0, "USB Audio CODEC", "PCM2903", rig_out, sizeof(rig_out));
-    bool ok_hi = find_audio_device(1, "SC60", "Sennheiser", hs_in, sizeof(hs_in));
-    bool ok_ho = find_audio_device(0, "SC60", "Sennheiser", hs_out, sizeof(hs_out));
+    bool need_rig = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_SERVER);
+    bool need_hs  = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_CLIENT);
+
+    bool ok_ri = need_rig ? find_audio_device(1, "USB Audio CODEC", "PCM2903", rig_in, sizeof(rig_in)) : true;
+    bool ok_ro = need_rig ? find_audio_device(0, "USB Audio CODEC", "PCM2903", rig_out, sizeof(rig_out)) : true;
+    bool ok_hi = need_hs  ? find_audio_device(1, "SC60", "Sennheiser", hs_in, sizeof(hs_in)) : true;
+    bool ok_ho = need_hs  ? find_audio_device(0, "SC60", "Sennheiser", hs_out, sizeof(hs_out)) : true;
 
     if (!ok_ri || !ok_ro || !ok_hi || !ok_ho) {
         printf("[AUDIO] Bridge standby (missing device): rig_in=%s rig_out=%s hs_in=%s hs_out=%s\n",
@@ -116,41 +121,70 @@ static void start_bridge(void)
         return;
     }
 
-    s_rig_cap  = open_stream(rig_in,  1, cb_rig_cap);
-    s_hs_play  = open_stream(hs_out,  0, cb_hs_play);
-    s_hs_cap   = open_stream(hs_in,   1, cb_hs_cap);
-    s_rig_play = open_stream(rig_out, 0, cb_rig_play);
+    bool ok = true;
+    if (need_rig) {
+        s_rig_cap  = open_stream(rig_in,  1, cb_rig_cap);
+        s_rig_play = open_stream(rig_out, 0, cb_rig_play);
+        if (!s_rig_cap || !s_rig_play) ok = false;
+    }
+    if (need_hs) {
+        s_hs_play = open_stream(hs_out, 0, cb_hs_play);
+        s_hs_cap  = open_stream(hs_in,  1, cb_hs_cap);
+        if (!s_hs_play || !s_hs_cap) ok = false;
+    }
 
-    if (s_rig_cap && s_hs_play && s_hs_cap && s_rig_play) {
-        SDL_PauseAudioDevice(s_rig_cap,  0);
-        SDL_PauseAudioDevice(s_hs_play,  0);
-        SDL_PauseAudioDevice(s_hs_cap,   0);
-        SDL_PauseAudioDevice(s_rig_play, 0);
+    if (ok) {
+        if (s_rig_cap)  SDL_PauseAudioDevice(s_rig_cap,  0);
+        if (s_rig_play) SDL_PauseAudioDevice(s_rig_play, 0);
+        if (s_hs_play)  SDL_PauseAudioDevice(s_hs_play,  0);
+        if (s_hs_cap)   SDL_PauseAudioDevice(s_hs_cap,   0);
         s_active = true;
-        printf("[AUDIO] LIVE Bridge: [%s] <-> [%s] @ 48kHz (VOX always-live)\n", hs_in, rig_in);
+        if (role == REMOTE_ROLE_SERVER) {
+            printf("[AUDIO] SERVER Rig CODEC: [%s] @ 48kHz (Remote Audio Active)\n", rig_in);
+        } else if (role == REMOTE_ROLE_CLIENT) {
+            printf("[AUDIO] CLIENT Headset: [%s] @ 48kHz (Remote Audio Active)\n", hs_in);
+        } else {
+            printf("[AUDIO] LIVE Bridge: [%s] <-> [%s] @ 48kHz (VOX always-live)\n", hs_in, rig_in);
+        }
     } else {
         sim_audio_shutdown();
     }
     fflush(stdout);
 }
 
-void sim_audio_init(bool enabled)
+void sim_audio_init(bool enabled, remote_role_t role)
 {
     audio_bridge_init();
+    s_enabled = enabled;
+    s_role    = role;
     if (enabled) {
-        start_bridge();
+        start_bridge(role);
+    }
+}
+
+void sim_audio_configure(bool enabled, remote_role_t role)
+{
+    if (!enabled) {
+        s_enabled = false;
+        s_role    = role;
+        if (s_active) {
+            sim_audio_shutdown();
+            printf("[AUDIO] Bridge stopped\n");
+            fflush(stdout);
+        }
+        return;
+    }
+
+    if (!s_active || !s_enabled || role != s_role) {
+        s_enabled = true;
+        s_role    = role;
+        start_bridge(role);
     }
 }
 
 void sim_audio_set_enabled(bool enabled)
 {
-    if (enabled && !s_active) {
-        start_bridge();
-    } else if (!enabled && s_active) {
-        sim_audio_shutdown();
-        printf("[AUDIO] Bridge stopped\n");
-        fflush(stdout);
-    }
+    sim_audio_configure(enabled, s_role);
 }
 
 bool sim_audio_is_active(void)

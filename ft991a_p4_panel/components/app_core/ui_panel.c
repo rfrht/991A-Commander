@@ -4190,10 +4190,17 @@ static void refresh_rem_modal_draft(void)
         uint16_t tmo = (s_rem_draft_prof == REMOTE_PROF_WAN)
                            ? cfg->remote.wan_timeout_sec
                            : cfg->remote.lan_timeout_sec;
-        lv_label_set_text_fmt(s_rem_lbl_target, "Host: %s:%u  |  Timeout: %us",
-                              cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1",
-                              (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT),
-                              (unsigned)(tmo ? tmo : 2U));
+        unsigned port = (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT);
+        if (s_rem_draft_role == REMOTE_ROLE_SERVER) {
+            lv_label_set_text_fmt(s_rem_lbl_target, "Listen: 0.0.0.0:%u  |  Timeout: %us",
+                                  port, (unsigned)(tmo ? tmo : 2U));
+        } else if (s_rem_draft_role == REMOTE_ROLE_CLIENT) {
+            lv_label_set_text_fmt(s_rem_lbl_target, "Host: %s:%u  |  Timeout: %us",
+                                  cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1",
+                                  port, (unsigned)(tmo ? tmo : 2U));
+        } else {
+            lv_label_set_text(s_rem_lbl_target, "Mode: Local USB (Remote Disabled)");
+        }
     }
 }
 

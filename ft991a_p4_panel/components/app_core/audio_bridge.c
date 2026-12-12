@@ -24,10 +24,10 @@ typedef int ab_mutex_t;
 #define AB_UNLOCK(m)       ((void)(m))
 #endif
 
-/* 4096 stereo frames (~85 ms @ 48 kHz); target fill = 1024 frames (~21 ms) */
-#define AB_RING_FRAMES     4096U
+/* 16384 stereo frames (~341 ms @ 48 kHz); target fill = 2048 frames (~42.6 ms) */
+#define AB_RING_FRAMES     16384U
 #define AB_RING_MASK       (AB_RING_FRAMES - 1U)
-#define AB_TARGET_FILL     1024U
+#define AB_TARGET_FILL     2048U
 
 typedef struct {
     ab_mutex_t lock;

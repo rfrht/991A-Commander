@@ -189,6 +189,7 @@ static void on_sim_remote_cfg_changed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
     remote_link_apply_config(&cfg->remote, SDL_GetTicks());
+    sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
     panel_json_save_file(SIM_JSON_PATH);
 }
 
@@ -258,7 +259,7 @@ int main(int argc, char **argv)
     {
         const panel_cfg_t *cfg = btn_store_get_cfg();
         sim_amp_ws_configure(false, cfg->amp.ip);
-        sim_audio_init(cfg->headset.enabled);
+        sim_audio_init(cfg->headset.enabled, cfg->remote.role);
         sim_hid_sc60_init(on_sc60_phone_toggle);
     }
 
@@ -302,8 +303,8 @@ int main(int argc, char **argv)
         if (sim_http_poll()) {
             const panel_cfg_t *cfg = btn_store_get_cfg();
             sim_amp_ws_configure(cfg->amp.enabled && cat_engine_get_state()->online, cfg->amp.ip);
-            sim_audio_set_enabled(cfg->headset.enabled);
             remote_link_apply_config(&cfg->remote, now_ms);
+            sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
             ui_panel_reload_all();
         }
 
