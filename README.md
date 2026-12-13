@@ -1,4 +1,4 @@
-# FT-991A Control Panel & Remote Transceiver System (`ft991a_p4_panel`)
+# FT-991A Control Panel & Remote Transceiver System
 
 ![Programmable buttons](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png)
 
@@ -16,7 +16,7 @@ Schematic:
 
 | [Large text for improved readability](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png) | [Large buttons for frequency entry and band selection](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/b-sel.png) |
 | :--- | :--- |
-| [CLAR/RIT controls](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/clar.png) | [On roadmap: Use a ESP32-P4 screen to remotely control the radio.](https://pt.aliexpress.com/item/1005010023056143.html) |
+| [CLAR/RIT controls](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/clar.png) | [On roadmap: Use an ESP32-P4 screen to remotely control the radio.](https://pt.aliexpress.com/item/1005010023056143.html) |
 | Configurable buttons and activities | Polls transceiver status, updating button statuses |
 | Configurable poll interval | Supports CAT macros |
 | [Internal web server for configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/configurable-buttons-own-http-server.png) | TX, RX and Squelch timers |
@@ -38,13 +38,13 @@ Schematic:
   * `SERVER`: station-side host bridging the FT-991A, USB Audio CODEC, Venture 500/H amp, and RTL-SDR. Supports a **headless CLI mode (`--server`)** for launching over SSH without a GUI.
   * `CLIENT`: Remote operator console (desktop or ESP32-P4) connecting over TCP/UDP port `9911` via IP or hostname.
 * **Full-Duplex Audio Bridging:**
-  * Role-aware SDL2 audio routing between the FT-991A Burr-Brown **PCM2903B** USB Audio CODEC and the operator's headset (**SC-60**).
+  * Role-aware SDL2 audio routing between the FT-991A Burr-Brown **PCM2903B** USB Audio CODEC and the operator's headset (**Sennheiser SC-60 supports MOX and tx status in its buttons**).
   * **LAN Profile:** Uncompressed `PCM16` audio.
   * **WAN Profile:** Low-bitrate **Opus** (`libopus`, with automatic `IMA-ADPCM` fallback) for crisp, low-latency TX/RX across cellular/ISP links.
 * **Client-Side Bank Sync:** Non-telemetry CAT replies are forwarded over TCP so multi-state buttons (`NB`, `DNR`, `PREAMP`, `AGC`, `POWER`, etc.) populate automatically on the remote client as you switch banks.
 
 ### Venture 500/H Linear Amplifier Integration & Proxy
-* **station-Side Safety Interlocks:** Automatic CAT power-limiting commands (`cmd_on_operate` / `cmd_on_standby`) and `amp_stby_only` button lockouts remain strictly enforced on the station `SERVER`.
+* **Station-Side Safety Interlocks:** Automatic CAT power-limiting commands (`cmd_on_operate` / `cmd_on_standby`) and `amp_stby_only` button lockouts remain strictly enforced on the station `SERVER`.
 * **Remote Proxy:** In `CLIENT` mode, the server streams amp state/vitals (`OFFLINE`/`STANDBY`/`WAIT`/`OPERATE`, `LOW`/`HIGH`, temp, fan, PSU V/A) over TCP and real-time forward/reflected watts and SWR over UDP.
 
 ### On-Demand RTL-SDR Panadapter & Waterfall Scope
@@ -71,7 +71,7 @@ Built with **LVGL** and **C11**, the same core application runs on embedded ESP3
 ## Prerequisites & Dependencies
 
 ### Linux (`sim_linux`)
-* CMake >= 3.16$, GCC/Clang (`C11`), `pkg-config`
+* CMake >= 3.20, GCC/Clang (`C11`), `pkg-config`
 * `SDL2` (`SDL2-devel`)
 * **Optional (Recommended):**
   * `libopus` (`opus-devel`) - enables Opus codec for WAN audio.
@@ -90,7 +90,7 @@ sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-d
 ```
 
 ### ESP32-P4
-* ESP-IDF (configured for `esp32p4` target), using SDK IDF 6.1.1
+* ESP-IDF (configured for `esp32p4` target), using SDK IDF >= 5.3
 
 ---
 
@@ -145,7 +145,7 @@ Launch without a serial port, open the Wi-Fi/Remote modal (or Web Configurator a
   ```
 * **WAN Port Forwarding:** Forward **TCP `9911`** and **UDP `9911`** on your station gateway to the `SERVER` host (ideally restricted to your remote client's public IP via dynamic DNAT/firewall rules).
 
-* Prefer using cabled network instead wi-fi for the sake of stability.
+* Prefer a wired Ethernet connection over Wi-Fi for link stability.
 
 ---
 
