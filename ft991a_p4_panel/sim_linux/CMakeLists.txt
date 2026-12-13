@@ -56,7 +56,12 @@ if(RTLSDR_FOUND)
     message(STATUS "RTL-SDR support ENABLED (librtlsdr found)")
     target_compile_definitions(ft991a_sim PRIVATE HAVE_LIBRTLSDR=1)
     target_include_directories(ft991a_sim PRIVATE ${RTLSDR_INCLUDE_DIRS})
-    if(OPUS_FOUND)
+    target_link_libraries(ft991a_sim PRIVATE ${RTLSDR_LIBRARIES})
+else()
+    message(STATUS "librtlsdr not found - building with synthetic RF test generator")
+endif()
+
+if(OPUS_FOUND)
     message(STATUS "Opus WAN audio codec ENABLED (libopus found)")
     target_compile_definitions(ft991a_sim PRIVATE HAVE_OPUS=1)
     target_include_directories(ft991a_sim PRIVATE ${OPUS_INCLUDE_DIRS})
@@ -65,15 +70,11 @@ else()
     message(STATUS "libopus not found - WAN audio will use built-in IMA-ADPCM fallback")
 endif()
 
-target_link_libraries(ft991a_sim PRIVATE ${RTLSDR_LIBRARIES})
-else()
-    message(STATUS "librtlsdr not found - building with synthetic RF test generator")
-endif()
-
 target_link_libraries(ft991a_sim PRIVATE
     lvgl
     ${SDL2_LIBRARIES}
     pthread
     m
 )
+
 

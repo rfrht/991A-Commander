@@ -215,13 +215,5 @@ void sim_audio_configure(bool enabled, remote_role_t role)
     }
 }
 
-void sim_audio_set_enabled(bool enabled)
-{
-    sim_audio_configure(enabled, s_role);
-}
 
-bool sim_audio_is_active(void)
-{
-    return s_active;
-}
 

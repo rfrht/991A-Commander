@@ -280,12 +280,12 @@ static const char k_web_ui_html[] =
 " const tb=getDeckArr()[i];tb.type=val;"
 " if(val==='multistate'){"
 "  if(!tb.states||tb.states.length<2){"
-"   const c0=(tb.states&&tb.states[0])?tb.states[0].cmd:(tb.cmd||'');"
+"   const c0=(tb.states&&tb.states[0])?tb.states[0].cmd:'';"
 "   tb.states=[{label:'5W',cmd:c0||'PC005;',match:''},{label:'25W',cmd:'PC025;',match:''}];"
 "  }"
 " }else{"
-"  const c0=(tb.states&&tb.states[0])?tb.states[0].cmd:(tb.cmd||'');"
-"  tb.states=[{label:'',cmd:c0,match:''}];tb.cmd=c0;tb.poll_cmd='';tb.poll_sec=0;"
+"  const c0=(tb.states&&tb.states[0])?tb.states[0].cmd:'';"
+"  tb.states=[{label:'',cmd:c0,match:''}];tb.poll_cmd='';tb.poll_sec=0;"
 " }"
 " renderAll();"
 "}"
@@ -320,7 +320,7 @@ static const char k_web_ui_html[] =
 "  bm.style.display='none';"
 "  const isTx=(curBank===-1);const dk=isTx?'tx_buttons':'scope_buttons';const pfx=isTx?'TX':'SCOPE';"
 "  cfg[dk].forEach((tb,i)=>{"
-"   if(!tb.states||!tb.states.length) tb.states=[{label:'',cmd:tb.cmd||''}];"
+"   if(!tb.states||!tb.states.length) tb.states=[{label:'',cmd:''}];"
 "   const tp=(tb.type==='multistate'||tb.states.length>=2)?'multistate':'momentary';"
 "   const c=document.createElement('div');c.className='card';"
 "   c.style.borderTopColor=tb.color;c.style.opacity=tb.enabled?'1':'0.55';"
@@ -338,7 +338,7 @@ static const char k_web_ui_html[] =
 "     <option value='momentary' ${tp==='momentary'?'selected':''}>Momentary</option>"
 "     <option value='multistate' ${tp==='multistate'?'selected':''}>Multi-State / Radio Sync</option></select></div>`;"
 "   if(tp==='momentary'){"
-"    body+=`<div class='row'><label>CAT Cmd</label><input style='flex:1' type='text' maxlength='47' value=\"${esc(tb.states[0].cmd)}\" oninput='cfg.${dk}[${i}].states[0].cmd=this.value;cfg.${dk}[${i}].cmd=this.value'></div>`;"
+"    body+=`<div class='row'><label>CAT Cmd</label><input style='flex:1' type='text' maxlength='47' value=\"${esc(tb.states[0].cmd)}\" oninput='cfg.${dk}[${i}].states[0].cmd=this.value'></div>`;"
 "   }else{"
 "    body+=`<div class='row'><label>Poll</label><input style='width:68px' type='text' maxlength='15' placeholder='PC;' value=\"${esc(tb.poll_cmd)}\" oninput='cfg.${dk}[${i}].poll_cmd=this.value'>"
 "     <label>Sec</label><input style='width:48px' type='number' min='0' max='3600' step='1' value='${tb.poll_sec||0}' oninput='cfg.${dk}[${i}].poll_sec=parseInt(this.value)||0'></div>`;"
@@ -456,6 +456,7 @@ static const char k_web_ui_html[] =
 "}"
 "initGmtSelect();fetchState(false);setInterval(()=>fetchState(true),1000);"
 "</script></body></html>";
+
 
 
 

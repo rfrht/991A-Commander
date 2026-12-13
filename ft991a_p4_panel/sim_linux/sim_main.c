@@ -441,9 +441,14 @@ int main(int argc, char **argv)
     printf("\n[SIM] Shutting down cleanly...\n");
     fflush(stdout);
     remote_link_shutdown();
+    sim_rtlsdr_shutdown();
+    if (!s_headless) {
+        sim_hid_sc60_shutdown();
+    }
     sim_audio_shutdown();
     if (s_serial_fd >= 0) {
         close(s_serial_fd);
     }
     return 0;
 }
+

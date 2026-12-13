@@ -9,6 +9,5 @@
  * - CLIENT: SC60 headset only (2 streams <-> remote_link) */
 void sim_audio_init(bool enabled, remote_role_t role);
 void sim_audio_configure(bool enabled, remote_role_t role);
-void sim_audio_set_enabled(bool enabled);
 void sim_audio_shutdown(void);
-bool sim_audio_is_active(void);
+
