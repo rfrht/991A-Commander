@@ -1,16 +1,22 @@
 # FT-991A Control Panel & Remote Transceiver System (`ft991a_p4_panel`)
 
+![Programmable buttons](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png)
+
+![Real-Time DSP configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/real-time-dsp.png)
+
 A dual-target (ESP32-P4 touchscreen & Linux desktop/headless) control panel, panadapter, amplifier controller, and low-latency LAN/WAN remote station system for the **Yaesu FT-991A**.
 
-Built with **LVGL** and **C11**, the same core application runs on embedded ESP32-P4 hardware (via ESP-IDF) and on Linux (`sim_linux` via SDL2), allowing you to operate your station locally or remotely over the internet with full-duplex audio, live spectrum/waterfall, and linear amplifier control.
+Schematic:
+
+![Station diagram](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/diagram.jpg)
 
 ---
 
 ## Features
 
-| Features at | a glance  |
-| :--- | :--- |
 | [Large text for improved readability](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png) | [Large buttons for frequency entry and band selection](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/b-sel.png) |
+| :--- | :--- |
+| [CLAR/RIT controls](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/clar.png) | [On roadmap: Use a ESP32-P4 screen to remotely control the radio.](https://pt.aliexpress.com/item/1005010023056143.html) |
 | Configurable buttons and activities | Polls transceiver status, updating button statuses |
 | Configurable poll interval | Supports CAT macros |
 | [Internal web server for configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/configurable-buttons-own-http-server.png) | TX, RX and Squelch timers |
@@ -50,6 +56,10 @@ Built with **LVGL** and **C11**, the same core application runs on embedded ESP3
 
 ## Architecture Overview
 
+Built with **LVGL** and **C11**, the same core application runs on embedded ESP32-P4 hardware (via ESP-IDF) and on Linux (`sim_linux` via SDL2), allowing you to operate your station locally or remotely over the internet with full-duplex audio, live spectrum/waterfall, and linear amplifier control.
+
+### Network
+
 | Transport | Port | Purpose |
 | :--- | :--- | :--- |
 | **TCP** | `9911` | Handshake (`WELCOME` + SDR/codec caps), CAT commands & replies, rig state snapshots, Amp state/control, Scope config |
@@ -61,7 +71,7 @@ Built with **LVGL** and **C11**, the same core application runs on embedded ESP3
 ## Prerequisites & Dependencies
 
 ### Linux (`sim_linux`)
-* CMake ($\ge 3.16$), GCC/Clang (`C11`), `pkg-config`
+* CMake >= 3.16$, GCC/Clang (`C11`), `pkg-config`
 * `SDL2` (`SDL2-devel`)
 * **Optional (Recommended):**
   * `libopus` (`opus-devel`) - enables Opus codec for WAN audio.
@@ -80,7 +90,7 @@ sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-d
 ```
 
 ### ESP32-P4
-* ESP-IDF (configured for `esp32p4` target).
+* ESP-IDF (configured for `esp32p4` target), using SDK IDF 6.1.1
 
 ---
 
@@ -135,11 +145,14 @@ Launch without a serial port, open the Wi-Fi/Remote modal (or Web Configurator a
   ```
 * **WAN Port Forwarding:** Forward **TCP `9911`** and **UDP `9911`** on your station gateway to the `SERVER` host (ideally restricted to your remote client's public IP via dynamic DNAT/firewall rules).
 
+* Prefer using cabled network instead wi-fi for the sake of stability.
+
 ---
 
 ## Credits
 
 Coded with the help of Google Gemini "Neon" model.
+
 ---
 
 ## License
