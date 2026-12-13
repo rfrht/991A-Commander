@@ -80,7 +80,7 @@ static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_A
                                                SDL_AUDIO_ALLOW_SAMPLES_CHANGE);
     if (id == 0) {
         printf("[AUDIO] Failed to open %s (%s): %s\n",
-               is_capture ? "capture" : "playback", dev_name, SDL_GetError());
+               is_capture ? "capture" : "playback", dev_name ? dev_name : "System Default", SDL_GetError());
     } else if (out_have) {
         *out_have = have;
     }
@@ -112,19 +112,16 @@ static bool try_start_bridge_once(remote_role_t role)
         s_sdl_audio_inited = true;
     }
 
-    char rig_in[256], rig_out[256], hs_in[256], hs_out[256];
+    char rig_in[256], rig_out[256];
     bool need_rig = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_SERVER);
     bool need_hs  = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_CLIENT);
 
     bool ok_ri = need_rig ? find_audio_device(1, "USB Audio CODEC", "PCM2903", rig_in, sizeof(rig_in)) : true;
     bool ok_ro = need_rig ? find_audio_device(0, "USB Audio CODEC", "PCM2903", rig_out, sizeof(rig_out)) : true;
-    bool ok_hi = need_hs  ? find_audio_device(1, "SC60", "Sennheiser", hs_in, sizeof(hs_in)) : true;
-    bool ok_ho = need_hs  ? find_audio_device(0, "SC60", "Sennheiser", hs_out, sizeof(hs_out)) : true;
 
-    if (!ok_ri || !ok_ro || !ok_hi || !ok_ho) {
-        printf("[AUDIO] Bridge standby (missing device): rig_in=%s rig_out=%s hs_in=%s hs_out=%s\n",
-               ok_ri ? "OK" : "NO", ok_ro ? "OK" : "NO",
-               ok_hi ? "OK" : "NO", ok_ho ? "OK" : "NO");
+    if (!ok_ri || !ok_ro) {
+        printf("[AUDIO] Bridge standby (missing rig CODEC): rig_in=%s rig_out=%s\n",
+               ok_ri ? "OK" : "NO", ok_ro ? "OK" : "NO");
         fflush(stdout);
         return false;
     }
@@ -145,8 +142,9 @@ static bool try_start_bridge_once(remote_role_t role)
         }
     }
     if (ok && need_hs) {
-        s_hs_play = open_stream(hs_out, 0, cb_hs_play, need_rig ? NULL : &have_spec);
-        s_hs_cap  = open_stream(hs_in,  1, cb_hs_cap,  NULL);
+        /* Use system default audio chain (PipeWire/PulseAudio) for operator playback/capture */
+        s_hs_play = open_stream(NULL, 0, cb_hs_play, need_rig ? NULL : &have_spec);
+        s_hs_cap  = open_stream(NULL, 1, cb_hs_cap,  NULL);
         if (!s_hs_play || !s_hs_cap) ok = false;
     }
 
@@ -160,11 +158,11 @@ static bool try_start_bridge_once(remote_role_t role)
             printf("[AUDIO] SERVER Rig CODEC: [%s] @ %dHz (%u smps)\n",
                    rig_in, have_spec.freq, (unsigned)have_spec.samples);
         } else if (role == REMOTE_ROLE_CLIENT) {
-            printf("[AUDIO] CLIENT Headset: [%s] @ %dHz (%u smps)\n",
-                   hs_in, have_spec.freq, (unsigned)have_spec.samples);
+            printf("[AUDIO] CLIENT Audio: [System Default] @ %dHz (%u smps)\n",
+                   have_spec.freq, (unsigned)have_spec.samples);
         } else {
-            printf("[AUDIO] LIVE Bridge: [%s] <-> [%s] @ %dHz (%u smps, VOX always-live)\n",
-                   hs_in, rig_in, have_spec.freq, (unsigned)have_spec.samples);
+            printf("[AUDIO] LIVE Bridge: [System Default] <-> [%s] @ %dHz (%u smps, VOX always-live)\n",
+                   rig_in, have_spec.freq, (unsigned)have_spec.samples);
         }
         fflush(stdout);
         return true;
@@ -226,3 +224,4 @@ bool sim_audio_is_active(void)
 {
     return s_active;
 }
+

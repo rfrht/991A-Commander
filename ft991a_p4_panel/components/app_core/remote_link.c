@@ -563,6 +563,7 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
     if (st->dsp_notch_on)    flags |= (1U << 11);
     if (st->dsp_nb_on)       flags |= (1U << 12);
     if (st->dsp_dnf_on)      flags |= (1U << 13);
+    if (st->clar_rx_on)      flags |= (1U << 14);
     wr_u16(out + 4, flags);
 
     out[6]  = st->po_raw;
@@ -587,6 +588,7 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
     out[28] = st->dsp_width_idx;
     wr_u16(out + 30, st->dsp_contour_hz);
     wr_u16(out + 32, st->dsp_notch_hz);
+    wr_u16(out + 34, (uint16_t)st->clar_offset_hz);
 
     memcpy(out + 36, st->mode_str, 12);
     memcpy(out + 48, st->op_mode_str, 12);
@@ -612,6 +614,7 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
     st->dsp_notch_on  = (flags & (1U << 11)) != 0;
     st->dsp_nb_on     = (flags & (1U << 12)) != 0;
     st->dsp_dnf_on    = (flags & (1U << 13)) != 0;
+    st->clar_rx_on    = (flags & (1U << 14)) != 0;
 
     st->po_raw        = in[6];
     st->swr_raw       = in[7];
@@ -635,6 +638,7 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
     st->dsp_width_idx = in[28];
     st->dsp_contour_hz= rd_u16(in + 30);
     st->dsp_notch_hz  = rd_u16(in + 32);
+    st->clar_offset_hz= rd_i16(in + 34);
 
     memcpy(st->mode_str, in + 36, 11);
     st->mode_str[11] = '\0';
@@ -1709,3 +1713,4 @@ const char *remote_link_codec_str(remote_codec_t codec)
         default:                 return "---";
     }
 }
+

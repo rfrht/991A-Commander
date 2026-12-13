@@ -793,6 +793,11 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         uint16_t ch = (uint16_t)parse_n_digits(frame + 2, 3);
         uint32_t hz = parse_n_digits(frame + 5, 9);
         if (hz > 0) s_cat.state.vfo_a_hz = hz;
+        int clar_sign = (frame[14] == '-') ? -1 : 1;
+        int clar_abs  = (int)parse_n_digits(frame + 15, 4);
+        if (clar_abs > 9999) clar_abs = 9999;
+        s_cat.state.clar_offset_hz = (int16_t)(clar_sign * clar_abs);
+        s_cat.state.clar_rx_on     = (frame[19] == '1');
         const char *m = decode_yaesu_mode(frame[21]);
         if (strcmp(m, "---") != 0) {
             snprintf(s_cat.state.mode_str, sizeof(s_cat.state.mode_str), "%s", m);
@@ -902,6 +907,8 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         } else if (strncmp(frame, "BC0", 3) == 0 && len >= 4) {
             s_cat.state.dsp_dnf_on = (frame[3] == '1');
             s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_DNF_ON;
+        } else if (strncmp(frame, "RT", 2) == 0 && len >= 3) {
+            s_cat.state.clar_rx_on = (frame[2] == '1');
         }
         sync_active_bank_buttons(frame);
         if (s_cat.rx_frame_cb) {
@@ -1447,6 +1454,8 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     snprintf(s_cat.state.mem_name, sizeof(s_cat.state.mem_name), "%s", remote_st->mem_name);
     s_cat.state.rpt_shift      = remote_st->rpt_shift;
     s_cat.state.rev_active     = remote_st->rev_active;
+    s_cat.state.clar_rx_on     = remote_st->clar_rx_on;
+    s_cat.state.clar_offset_hz = remote_st->clar_offset_hz;
 
     s_cat.state.rm0_raw        = remote_st->rm0_raw;
     s_cat.state.rm0_peak_raw   = remote_st->rm0_peak_raw;
@@ -1705,5 +1714,6 @@ uint16_t cat_dsp_width_hz(const char *mode_str, uint8_t idx)
     if (idx > 21U) idx = 21U;
     return k_ssb_hz[idx];
 }
+
 
 

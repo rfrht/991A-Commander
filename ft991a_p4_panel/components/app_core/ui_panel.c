@@ -209,6 +209,16 @@ static ui_remote_cfg_cb_t s_remote_cfg_cb = NULL;
 static remote_role_t    s_rem_draft_role = REMOTE_ROLE_LOCAL;
 static remote_profile_t s_rem_draft_prof = REMOTE_PROF_LAN;
 
+
+/* RX Clarifier (RIT) VFO Indicator & Long-Press Modal */
+static lv_obj_t   *s_lbl_vfo_clar = NULL;
+static lv_obj_t   *s_clar_modal = NULL;
+static lv_obj_t   *s_clar_lbl_val = NULL;
+static lv_obj_t   *s_clar_btn_toggle = NULL;
+static lv_obj_t   *s_clar_lbl_toggle = NULL;
+static lv_timer_t *s_clar_rep_timer = NULL;
+static int8_t      s_clar_step_dir = 0;
+
 /* Selectable HTTP server declarations & read-only IP modal */
 static lv_obj_t *s_btn_ip = NULL;
 static lv_obj_t *s_cfg_ip_modal = NULL;
@@ -4543,6 +4553,241 @@ static void build_remote_modal(lv_obj_t *scr)
     lv_obj_center(lbl_cl);
 }
 
+
+static void clar_stop_repeat(void)
+{
+    s_clar_step_dir = 0;
+    if (s_clar_rep_timer) {
+        lv_timer_pause(s_clar_rep_timer);
+    }
+}
+
+static void clar_send_step(int8_t dir)
+{
+    if (dir == 0 || s_rig_locked_offline) return;
+    const char *cmd = (dir > 0) ? "RU0010;IF;" : "RD0010;IF;";
+    if (s_tx_cb) s_tx_cb(cmd);
+    else cat_engine_send_cmd(cmd);
+}
+
+static void clar_rep_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_clar_step_dir == 0 || !s_clar_modal || lv_obj_has_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN)) {
+        clar_stop_repeat();
+        return;
+    }
+    clar_send_step(s_clar_step_dir);
+}
+
+static void refresh_clar_modal(const cat_rig_state_t *st)
+{
+    if (!st) return;
+    if (s_clar_lbl_val) {
+        lv_label_set_text_fmt(s_clar_lbl_val, "%+d Hz", (int)st->clar_offset_hz);
+        lv_obj_set_style_text_color(s_clar_lbl_val,
+            lv_color_hex(st->clar_rx_on ? 0xFFB300 : 0x90A4AE), 0);
+    }
+    if (s_clar_btn_toggle && s_clar_lbl_toggle) {
+        if (st->clar_rx_on) {
+            lv_obj_set_style_bg_color(s_clar_btn_toggle, lv_color_hex(0x0B291B), 0);
+            lv_obj_set_style_border_color(s_clar_btn_toggle, lv_color_hex(0x00E676), 0);
+            lv_obj_set_style_border_width(s_clar_btn_toggle, 2, 0);
+            lv_obj_set_style_text_color(s_clar_lbl_toggle, lv_color_hex(0x00E676), 0);
+            lv_label_set_text(s_clar_lbl_toggle, "CLAR: ON");
+        } else {
+            lv_obj_set_style_bg_color(s_clar_btn_toggle, lv_color_hex(0x1B2333), 0);
+            lv_obj_set_style_border_color(s_clar_btn_toggle, lv_color_hex(0x455A64), 0);
+            lv_obj_set_style_border_width(s_clar_btn_toggle, 1, 0);
+            lv_obj_set_style_text_color(s_clar_lbl_toggle, lv_color_hex(0xCFD8DC), 0);
+            lv_label_set_text(s_clar_lbl_toggle, "CLAR: OFF");
+        }
+    }
+}
+
+static void clar_modal_close_cb(lv_event_t *e)
+{
+    (void)e;
+    clar_stop_repeat();
+    if (s_clar_modal) lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void clar_modal_backdrop_cb(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_clar_modal) {
+        clar_stop_repeat();
+        lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void vfo_clar_long_press_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rig_locked_offline || s_in_tx_view || s_in_swr_alarm || !s_clar_modal) return;
+    refresh_clar_modal(cat_engine_get_state());
+    lv_obj_remove_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_clar_modal);
+}
+
+static void clar_step_btn_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    int8_t dir = (int8_t)(intptr_t)lv_event_get_user_data(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_clar_step_dir = dir;
+        clar_send_step(dir);
+        if (!s_clar_rep_timer) {
+            s_clar_rep_timer = lv_timer_create(clar_rep_timer_cb, 250U, NULL);
+        } else {
+            lv_timer_reset(s_clar_rep_timer);
+            lv_timer_resume(s_clar_rep_timer);
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        clar_stop_repeat();
+    }
+}
+
+static void clar_toggle_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rig_locked_offline) return;
+    const cat_rig_state_t *st = cat_engine_get_state();
+    const char *cmd = (st && st->clar_rx_on) ? "RT0;IF;" : "RT1;IF;";
+    if (s_tx_cb) s_tx_cb(cmd);
+    else cat_engine_send_cmd(cmd);
+}
+
+static void clar_clear_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rig_locked_offline) return;
+    const char *cmd = "RC;IF;";
+    if (s_tx_cb) s_tx_cb(cmd);
+    else cat_engine_send_cmd(cmd);
+}
+
+static void build_clar_modal(lv_obj_t *scr)
+{
+    s_clar_modal = lv_obj_create(scr);
+    lv_obj_set_size(s_clar_modal, 1024, 600);
+    lv_obj_center(s_clar_modal);
+    lv_obj_set_style_bg_opa(s_clar_modal, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_clar_modal, 0, 0);
+    lv_obj_set_style_radius(s_clar_modal, 0, 0);
+    lv_obj_set_style_pad_all(s_clar_modal, 0, 0);
+    lv_obj_remove_flag(s_clar_modal, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_clar_modal, clar_modal_backdrop_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *card = lv_obj_create(s_clar_modal);
+    lv_obj_set_size(card, 440, 250);
+    lv_obj_center(card);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x161D29), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_pad_all(card, 16, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *ttl = lv_label_create(card);
+    lv_label_set_text(ttl, "RX CLARIFIER (RIT)");
+    lv_obj_set_style_text_color(ttl, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(ttl, UI_FONT_18, 0);
+    lv_obj_align(ttl, LV_ALIGN_TOP_LEFT, 4, 4);
+
+    lv_obj_t *btn_x = lv_button_create(card);
+    lv_obj_set_size(btn_x, 34, 34);
+    lv_obj_align(btn_x, LV_ALIGN_TOP_RIGHT, 0, -2);
+    lv_obj_set_style_radius(btn_x, 17, 0);
+    lv_obj_set_style_bg_color(btn_x, lv_color_hex(0x263238), 0);
+    lv_obj_set_style_border_width(btn_x, 1, 0);
+    lv_obj_set_style_border_color(btn_x, lv_color_hex(0x546E7A), 0);
+    lv_obj_set_style_pad_all(btn_x, 0, 0);
+    lv_obj_add_event_cb(btn_x, clar_modal_close_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_x = lv_label_create(btn_x);
+    lv_label_set_text(lbl_x, LV_SYMBOL_CLOSE);
+    lv_obj_set_style_text_color(lbl_x, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl_x, UI_FONT_14, 0);
+    lv_obj_center(lbl_x);
+
+    /* Center row: Round (-) button, live offset readout, Round (+) button */
+    lv_obj_t *btn_dn = lv_button_create(card);
+    lv_obj_set_size(btn_dn, 68, 68);
+    lv_obj_align(btn_dn, LV_ALIGN_LEFT_MID, 14, -4);
+    lv_obj_set_style_radius(btn_dn, 34, 0);
+    lv_obj_set_style_bg_color(btn_dn, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_bg_color(btn_dn, lv_color_hex(0x334155), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(btn_dn, 2, 0);
+    lv_obj_set_style_border_color(btn_dn, lv_color_hex(0x42A5F5), 0);
+    lv_obj_add_event_cb(btn_dn, clar_step_btn_cb, LV_EVENT_PRESSED, (void *)(intptr_t)-1);
+    lv_obj_add_event_cb(btn_dn, clar_step_btn_cb, LV_EVENT_RELEASED, (void *)(intptr_t)-1);
+    lv_obj_add_event_cb(btn_dn, clar_step_btn_cb, LV_EVENT_PRESS_LOST, (void *)(intptr_t)-1);
+
+    lv_obj_t *lbl_dn = lv_label_create(btn_dn);
+    lv_label_set_text(lbl_dn, "-");
+    lv_obj_set_style_text_color(lbl_dn, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl_dn, UI_FONT_36, 0);
+    lv_obj_center(lbl_dn);
+
+    s_clar_lbl_val = lv_label_create(card);
+    lv_label_set_text(s_clar_lbl_val, "+0 Hz");
+    lv_obj_set_style_text_color(s_clar_lbl_val, lv_color_hex(0x90A4AE), 0);
+    lv_obj_set_style_text_font(s_clar_lbl_val, UI_FONT_36, 0);
+    lv_obj_align(s_clar_lbl_val, LV_ALIGN_CENTER, 0, -4);
+
+    lv_obj_t *btn_up = lv_button_create(card);
+    lv_obj_set_size(btn_up, 68, 68);
+    lv_obj_align(btn_up, LV_ALIGN_RIGHT_MID, -14, -4);
+    lv_obj_set_style_radius(btn_up, 34, 0);
+    lv_obj_set_style_bg_color(btn_up, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_bg_color(btn_up, lv_color_hex(0x334155), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(btn_up, 2, 0);
+    lv_obj_set_style_border_color(btn_up, lv_color_hex(0x42A5F5), 0);
+    lv_obj_add_event_cb(btn_up, clar_step_btn_cb, LV_EVENT_PRESSED, (void *)(intptr_t)1);
+    lv_obj_add_event_cb(btn_up, clar_step_btn_cb, LV_EVENT_RELEASED, (void *)(intptr_t)1);
+    lv_obj_add_event_cb(btn_up, clar_step_btn_cb, LV_EVENT_PRESS_LOST, (void *)(intptr_t)1);
+
+    lv_obj_t *lbl_up = lv_label_create(btn_up);
+    lv_label_set_text(lbl_up, "+");
+    lv_obj_set_style_text_color(lbl_up, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl_up, UI_FONT_36, 0);
+    lv_obj_center(lbl_up);
+
+    /* Bottom row: CLAR ON/OFF toggle + CLEAR */
+    s_clar_btn_toggle = lv_button_create(card);
+    lv_obj_set_size(s_clar_btn_toggle, 184, 46);
+    lv_obj_align(s_clar_btn_toggle, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+    lv_obj_set_style_radius(s_clar_btn_toggle, 8, 0);
+    lv_obj_set_style_bg_color(s_clar_btn_toggle, lv_color_hex(0x1B2333), 0);
+    lv_obj_set_style_border_width(s_clar_btn_toggle, 1, 0);
+    lv_obj_set_style_border_color(s_clar_btn_toggle, lv_color_hex(0x455A64), 0);
+    lv_obj_add_event_cb(s_clar_btn_toggle, clar_toggle_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    s_clar_lbl_toggle = lv_label_create(s_clar_btn_toggle);
+    lv_label_set_text(s_clar_lbl_toggle, "CLAR: OFF");
+    lv_obj_set_style_text_color(s_clar_lbl_toggle, lv_color_hex(0xCFD8DC), 0);
+    lv_obj_set_style_text_font(s_clar_lbl_toggle, UI_FONT_18, 0);
+    lv_obj_center(s_clar_lbl_toggle);
+
+    lv_obj_t *btn_clr = lv_button_create(card);
+    lv_obj_set_size(btn_clr, 184, 46);
+    lv_obj_align(btn_clr, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
+    lv_obj_set_style_radius(btn_clr, 8, 0);
+    lv_obj_set_style_bg_color(btn_clr, lv_color_hex(0x263238), 0);
+    lv_obj_set_style_border_width(btn_clr, 1, 0);
+    lv_obj_set_style_border_color(btn_clr, lv_color_hex(0xFFB300), 0);
+    lv_obj_add_event_cb(btn_clr, clar_clear_btn_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl_clr = lv_label_create(btn_clr);
+    lv_label_set_text(lbl_clr, "CLEAR");
+    lv_obj_set_style_text_color(lbl_clr, lv_color_hex(0xFFB300), 0);
+    lv_obj_set_style_text_font(lbl_clr, UI_FONT_18, 0);
+    lv_obj_center(lbl_clr);
+}
+
 static void build_cfg_ip_modal(lv_obj_t *scr)
 {
     s_cfg_ip_modal = lv_obj_create(scr);
@@ -5293,7 +5538,8 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_style_text_font(s_lbl_vfo, UI_FONT_24, 0);
     lv_obj_align(s_lbl_vfo, LV_ALIGN_LEFT_MID, 162, 0);
     lv_obj_add_flag(s_lbl_vfo, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_lbl_vfo, vfo_touch_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_lbl_vfo, vfo_touch_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_lbl_vfo, vfo_clar_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     s_vfo_odo_cont = lv_obj_create(hdr);
     lv_obj_set_size(s_vfo_odo_cont, LV_SIZE_CONTENT, VFO_SLOT_H);
@@ -5306,7 +5552,8 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_flex_align(s_vfo_odo_cont, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(s_vfo_odo_cont, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_vfo_odo_cont, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_vfo_odo_cont, vfo_touch_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_vfo_odo_cont, vfo_touch_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_vfo_odo_cont, vfo_clar_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
     lv_obj_add_flag(s_vfo_odo_cont, LV_OBJ_FLAG_HIDDEN);
 
     for (int i = 0; i < VFO_ODO_SLOTS; i++) {
@@ -5336,6 +5583,14 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_style_text_font(s_vfo_suffix, VFO_FONT, 0);
     lv_obj_set_style_text_color(s_vfo_suffix, lv_color_hex(0x00E676), 0);
     lv_obj_add_flag(s_vfo_suffix, LV_OBJ_FLAG_EVENT_BUBBLE);
+
+    s_lbl_vfo_clar = lv_label_create(s_vfo_odo_cont);
+    lv_label_set_text(s_lbl_vfo_clar, "");
+    lv_obj_set_style_text_font(s_lbl_vfo_clar, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(s_lbl_vfo_clar, lv_color_hex(0xFFB300), 0);
+    lv_obj_set_style_pad_left(s_lbl_vfo_clar, 6, 0);
+    lv_obj_add_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_add_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
 
     /* Remote Operation Wi-Fi Status Pill (44x44, same size as Power button) */
     s_btn_wifi = lv_button_create(hdr);
@@ -5593,9 +5848,10 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_center(s_lbl_ameter_btn);
     realign_footer_pills();
 
-    /* --- 5. Top-Layer Full-Screen Overlays (CFG IP Modal + High-SWR Alarm + Sleep Shield) --- */
+    /* --- 5. Top-Layer Full-Screen Overlays (CFG IP Modal + Clarifier + High-SWR Alarm + Sleep Shield) --- */
     build_remote_modal(scr);
     build_cfg_ip_modal(scr);
+    build_clar_modal(scr);
     build_swr_alarm_overlay(scr);
     build_sleep_shield(scr);
 }
@@ -5621,6 +5877,8 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         if (s_in_scope_view || s_scope_open_pending || s_scope_ack_yellow) set_scope_overlay(false);
         if (s_in_mode_view)   set_mode_overlay(false);
         if (s_in_freq_view)   set_freq_overlay(false);
+        clar_stop_repeat();
+        if (s_clar_modal)     lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
 
         int bc = btn_store_get_bank_count();
         int first_en = 0;
@@ -5702,6 +5960,18 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
             uint32_t fcol = st->is_tx ? 0xFF3B30 : 0x00E676;
             update_vfo_odometer(fbuf, st->vfo_a_hz, fcol);
         }
+    }
+
+    if (s_lbl_vfo_clar) {
+        if (st->online && st->clar_rx_on) {
+            lv_label_set_text_fmt(s_lbl_vfo_clar, "RIT %+d", (int)st->clar_offset_hz);
+            lv_obj_remove_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_clar_modal && !lv_obj_has_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN)) {
+        refresh_clar_modal(st);
     }
 
     if (s_lbl_mode) {
@@ -5788,6 +6058,10 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
             }
             if (s_scope_cfg_modal) {
                 lv_obj_add_flag(s_scope_cfg_modal, LV_OBJ_FLAG_HIDDEN);
+            }
+            clar_stop_repeat();
+            if (s_clar_modal) {
+                lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
             }
             if (s_in_scope_view && s_scope_cont) {
                 lv_obj_add_flag(s_scope_cont, LV_OBJ_FLAG_HIDDEN);
@@ -5959,6 +6233,7 @@ void ui_panel_set_net_status(const char *ip_str)
         refresh_cfg_ip_modal();
     }
 }
+
 
 
 
