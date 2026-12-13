@@ -14,6 +14,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 
 #ifndef MSG_NOSIGNAL
@@ -91,6 +92,7 @@ typedef int rl_mutex_t;
 #define RL_METER_LAN_MS     40U
 #define RL_METER_WAN_MS     80U
 #define RL_STATE_MIN_MS     60U
+#define RL_STATE_KEEPALIVE_MS 1000U
 #define RL_RIG_WIRE_SZ      104U
 #define RL_AMP_WIRE_SZ      28U
 #define RL_SCOPE_CFG_WIRE_SZ 32U
@@ -225,9 +227,14 @@ static struct {
     void              *scope_hw_ctx;
     bool               local_sdr_present;
 
-    /* Amp proxy rate limiting */
+    /* Rig & Amp proxy rate limiting / deduplication */
     uint32_t           last_amp_rf_tx_ms;
     uint32_t           last_amp_state_tx_ms;
+    int                last_amp_sent_state;
+    uint8_t            last_amp_sent_pwr;
+    bool               last_amp_sent_flash;
+    uint8_t            last_rig_wire[RL_RIG_WIRE_SZ];
+    bool               last_rig_wire_valid;
 
     /* Server-side remote scope streaming state */
     remote_scope_cfg_t srv_scope_cfg;
@@ -431,9 +438,11 @@ static void recompute_quality(void)
     }
 }
 
-static void tcp_send_frame(int fd, uint8_t type, const uint8_t *pl, uint16_t plen)
+static void drop_active_session(bool disarm_if_server);
+
+static bool tcp_send_frame(int fd, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
-    if (fd < 0 || plen > RL_MAX_TCP_PAYLOAD) return;
+    if (fd < 0 || plen > RL_MAX_TCP_PAYLOAD) return false;
     uint8_t *buf = s_rl.tcp_tx_buf;
     buf[0] = RL_MAGIC0;
     buf[1] = RL_MAGIC1;
@@ -445,10 +454,34 @@ static void tcp_send_frame(int fd, uint8_t type, const uint8_t *pl, uint16_t ple
         memcpy(buf + RL_TCP_HDR_SZ, pl, plen);
     }
     size_t total = RL_TCP_HDR_SZ + (size_t)plen;
-    ssize_t n = send(fd, buf, total, MSG_NOSIGNAL);
-    if (n > 0) {
-        s_rl.bytes_tx_win += (uint32_t)n;
+    size_t sent = 0;
+    int retries = 0;
+
+    while (sent < total) {
+        ssize_t n = send(fd, buf + sent, total - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += (size_t)n;
+            s_rl.bytes_tx_win += (uint32_t)n;
+            retries = 0;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 10) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            struct timeval tv = { 0, 2000 }; /* 2 ms wait */
+            (void)select(fd + 1, NULL, &wfds, NULL, &tv);
+            continue;
+        }
+        if (fd == s_rl.tcp_fd && type != RL_TCP_DISCONNECT) {
+            drop_active_session(true);
+        }
+        return false;
     }
+    return true;
 }
 
 static void udp_send_dgram(uint8_t type, const uint8_t *pl, uint16_t plen)
@@ -485,8 +518,22 @@ static void server_safety_disarm_if_tx(void)
 
 static void drop_active_session(bool disarm_if_server)
 {
+    bool was_connected = s_rl.st.connected;
+    if (s_rl.tcp_fd >= 0) {
+        close(s_rl.tcp_fd);
+        s_rl.tcp_fd = -1;
+    }
+    s_rl.tcp_connecting = false;
+    s_rl.tcp_rx_len = 0;
+    s_rl.peer_udp_valid = false;
+    s_rl.st.connected = false;
+    s_rl.last_rig_wire_valid = false;
+    s_rl.last_amp_sent_state = -1;
+    s_rl.last_amp_sent_pwr   = 255U;
+    s_rl.last_amp_sent_flash = false;
+
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
-        if (disarm_if_server && s_rl.st.connected) {
+        if (disarm_if_server && was_connected) {
             server_safety_disarm_if_tx();
         }
         if (s_rl.srv_scope_cfg.active) {
@@ -501,14 +548,6 @@ static void drop_active_session(bool disarm_if_server)
             }
         }
     }
-    if (s_rl.tcp_fd >= 0) {
-        close(s_rl.tcp_fd);
-        s_rl.tcp_fd = -1;
-    }
-    s_rl.tcp_connecting = false;
-    s_rl.tcp_rx_len = 0;
-    s_rl.peer_udp_valid = false;
-    s_rl.st.connected = false;
     s_rl.st.remote_sdr_present = false;
     s_rl.st.peer_ip[0] = '\0';
     s_rl.st.rtt_ms = 0;
@@ -921,11 +960,21 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
 
             uint8_t rbuf[RL_RIG_WIRE_SZ];
             pack_rig_state(cat_engine_get_state(), rbuf);
-            tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf));
+            if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf))) {
+                memcpy(s_rl.last_rig_wire, rbuf, RL_RIG_WIRE_SZ);
+                s_rl.last_rig_wire_valid = true;
+                s_rl.last_state_tx_ms = now_ms;
+            }
 
+            const amp_status_t *ast = amp_client_get_status();
             uint8_t abuf[RL_AMP_WIRE_SZ];
-            pack_amp_state(amp_client_get_status(), abuf);
-            tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf));
+            pack_amp_state(ast, abuf);
+            if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
+                s_rl.last_amp_sent_state = (int)ast->state;
+                s_rl.last_amp_sent_pwr   = ast->power_level;
+                s_rl.last_amp_sent_flash = ast->disconnect_flash_on;
+                s_rl.last_amp_state_tx_ms = now_ms;
+            }
 
             recompute_quality();
             notify_status();
@@ -989,8 +1038,17 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                 drop_active_session(false);
                 return;
             }
+            if (pl[2] < (uint8_t)REMOTE_CODEC_PCM16 || pl[2] > (uint8_t)REMOTE_CODEC_ADPCM) {
+                drop_active_session(false);
+                return;
+            }
             s_rl.st.profile            = (pl[1] == 1U) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
             s_rl.st.codec              = (remote_codec_t)pl[2];
+#if !defined(HAVE_OPUS)
+            if (s_rl.st.codec == REMOTE_CODEC_OPUS) {
+                s_rl.st.codec = REMOTE_CODEC_ADPCM;
+            }
+#endif
             s_rl.st.remote_sdr_present = (pl[3] != 0U);
             s_rl.session_id            = rd_u32(pl + 6);
             s_rl.st.connected = true;
@@ -1081,14 +1139,18 @@ static void poll_tcp_rx(uint32_t now_ms)
         while (s_rl.tcp_rx_len >= RL_TCP_HDR_SZ) {
             if (s_rl.tcp_rx_buf[0] != RL_MAGIC0 || s_rl.tcp_rx_buf[1] != RL_MAGIC1 ||
                 s_rl.tcp_rx_buf[2] != RL_PROTO_VER) {
-                s_rl.tcp_rx_len = 0;
-                break;
+                printf("[REMOTE] Corrupt TCP frame header - dropping link\n");
+                fflush(stdout);
+                drop_active_session(true);
+                return;
             }
             uint8_t  type = s_rl.tcp_rx_buf[3];
             uint16_t plen = rd_u16(s_rl.tcp_rx_buf + 6);
             if (plen > RL_MAX_TCP_PAYLOAD) {
-                s_rl.tcp_rx_len = 0;
-                break;
+                printf("[REMOTE] Oversized TCP frame (%u B) - dropping link\n", (unsigned)plen);
+                fflush(stdout);
+                drop_active_session(true);
+                return;
             }
             size_t total = RL_TCP_HDR_SZ + (size_t)plen;
             if (s_rl.tcp_rx_len < total) break;
@@ -1126,7 +1188,7 @@ static void poll_udp_rx(uint32_t now_ms)
         uint32_t sid  = rd_u32(buf + 4);
         uint16_t seq  = rd_u16(buf + 8);
         uint16_t plen = rd_u16(buf + 10);
-        if ((size_t)n < RL_UDP_HDR_SZ + (size_t)plen) continue;
+        if (plen > RL_MAX_UDP_PAYLOAD || (size_t)n < RL_UDP_HDR_SZ + (size_t)plen) continue;
         if (!s_rl.st.connected || sid != s_rl.session_id) continue;
 
         s_rl.bytes_rx_win += (uint32_t)n;
@@ -1390,9 +1452,11 @@ void remote_link_init(remote_cat_rx_cb_t cat_rx_cb, void *cat_ctx)
 {
     memset(&s_rl, 0, sizeof(s_rl));
     RL_MUTEX_INIT(s_rl.aud_lock);
-    s_rl.tcp_listen_fd = -1;
-    s_rl.tcp_fd        = -1;
-    s_rl.udp_fd        = -1;
+    s_rl.tcp_listen_fd       = -1;
+    s_rl.tcp_fd              = -1;
+    s_rl.udp_fd              = -1;
+    s_rl.last_amp_sent_state = -1;
+    s_rl.last_amp_sent_pwr   = 255U;
     s_rl.cat_rx_cb     = cat_rx_cb;
     s_rl.cat_ctx       = cat_ctx;
     s_rl.inited        = true;
@@ -1606,11 +1670,19 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
         }
     }
 
-    if (st->dsp_rx_mask != 0U || (now_ms - s_rl.last_state_tx_ms) >= RL_STATE_MIN_MS) {
-        s_rl.last_state_tx_ms = now_ms;
+    uint32_t age_ms = now_ms - s_rl.last_state_tx_ms;
+    if (st->dsp_rx_mask != 0U || age_ms >= RL_STATE_MIN_MS) {
         uint8_t rbuf[RL_RIG_WIRE_SZ];
         pack_rig_state(st, rbuf);
-        tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf));
+        bool changed = !s_rl.last_rig_wire_valid ||
+                       (memcmp(rbuf, s_rl.last_rig_wire, RL_RIG_WIRE_SZ) != 0);
+        if (st->dsp_rx_mask != 0U || changed || age_ms >= RL_STATE_KEEPALIVE_MS) {
+            s_rl.last_state_tx_ms = now_ms;
+            if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_RIG_STATE, rbuf, sizeof(rbuf))) {
+                memcpy(s_rl.last_rig_wire, rbuf, RL_RIG_WIRE_SZ);
+                s_rl.last_rig_wire_valid = true;
+            }
+        }
     }
 }
 
@@ -1680,20 +1752,18 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
     }
 
     /* Full amp status over reliable TCP (rate-limited, immediate on state/flash change) */
-    static int s_last_sent_state = -1;
-    static uint8_t s_last_sent_pwr = 255U;
-    static bool s_last_sent_flash = false;
-    bool urgent = ((int)st->state != s_last_sent_state) ||
-                  (st->power_level != s_last_sent_pwr) ||
-                  (st->disconnect_flash_on != s_last_sent_flash);
+    bool urgent = ((int)st->state != s_rl.last_amp_sent_state) ||
+                  (st->power_level != s_rl.last_amp_sent_pwr) ||
+                  (st->disconnect_flash_on != s_rl.last_amp_sent_flash);
     if (urgent || (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
         s_rl.last_amp_state_tx_ms = now_ms;
-        s_last_sent_state = (int)st->state;
-        s_last_sent_pwr   = st->power_level;
-        s_last_sent_flash = st->disconnect_flash_on;
         uint8_t abuf[RL_AMP_WIRE_SZ];
         pack_amp_state(st, abuf);
-        tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf));
+        if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
+            s_rl.last_amp_sent_state = (int)st->state;
+            s_rl.last_amp_sent_pwr   = st->power_level;
+            s_rl.last_amp_sent_flash = st->disconnect_flash_on;
+        }
     }
 }
 

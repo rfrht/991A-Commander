@@ -1343,6 +1343,12 @@ void cat_engine_tick(uint32_t now_ms)
     /* 4C. Normal RX/SQ interleaved round-robin CAT polling */
     if ((now_ms - s_cat.last_poll_ms) >= s_cat.poll_interval_ms) {
         s_cat.last_poll_ms = now_ms;
+        if (!s_cat.state.online) {
+            /* While offline, probe with IF; only to avoid unnecessary serial traffic */
+            s_cat.poll_step = 1U;
+            send_raw_internal("IF;", false);
+            return;
+        }
         uint8_t slot = s_cat.poll_step % 4;
         s_cat.poll_step++;
 
