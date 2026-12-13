@@ -566,6 +566,8 @@ void cat_engine_set_scope_mode(bool enable)
         s_cat.scope_last_by_ms = s_cat.last_now_ms;
         s_cat.scope_btn_poll_cursor = 0;
         invalidate_scope_button_polls();
+    } else {
+        btn_store_invalidate_active_polls();
     }
     notify_state();
 }
@@ -1007,6 +1009,13 @@ static const char *pick_priority_unpolled_button(uint32_t now_ms)
     return pick_priority_unpolled_in(btns, count, now_ms);
 }
 
+static const char *pick_priority_unpolled_scope_button(uint32_t now_ms)
+{
+    int count = 0;
+    cat_btn_t *sc_btns = btn_store_get_scope_buttons(&count);
+    return pick_priority_unpolled_in(sc_btns, count, now_ms);
+}
+
 static const char *pick_next_due_in(cat_btn_t *btns, int count, uint8_t *cursor, uint32_t now_ms)
 {
     if (!btns || count <= 0 || !cursor) return NULL;
@@ -1220,6 +1229,22 @@ void cat_engine_tick(uint32_t now_ms)
                         send_remote_btn_poll(tx_q);
                     }
                 }
+            } else if (s_cat.state.scope_mode) {
+                if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
+                    const char *sc_prio = pick_priority_unpolled_scope_button(now_ms);
+                    if (sc_prio) {
+                        s_cat.remote_last_poll_ms = now_ms;
+                        send_remote_btn_poll(sc_prio);
+                        return;
+                    }
+                }
+                if ((now_ms - s_cat.remote_last_poll_ms) >= 350U) {
+                    const char *sc_q = pick_next_due_scope_button_poll(now_ms);
+                    if (sc_q) {
+                        s_cat.remote_last_poll_ms = now_ms;
+                        send_remote_btn_poll(sc_q);
+                    }
+                }
             } else if (!s_cat.state.qrm_console_mode) {
                 if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
                     const char *prio_q = pick_priority_unpolled_button(now_ms);
@@ -1245,6 +1270,9 @@ void cat_engine_tick(uint32_t now_ms)
         return;
     }
 
+    /* Headless/shack SERVER suppresses all local UI button polls (CLIENT drives its own) */
+    const bool is_server = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_SERVER);
+
     /* 4.0 Dedicated Analog Meter ping-pong fallback watchdog (suspends all other polls) */
     if (s_cat.state.analog_meter_mode) {
         if ((now_ms - s_cat.rm0_last_tx_ms) >= 60U) {
@@ -1261,7 +1289,7 @@ void cat_engine_tick(uint32_t now_ms)
             static const char *const k_tx_polls[] = { "RM5;", "RM6;", "RM4;", "TX;" };
             uint8_t slot = s_cat.tx_poll_step % 5U;
             if (slot == 4U) {
-                const char *tx_btn_q = pick_next_due_tx_button_poll(now_ms);
+                const char *tx_btn_q = is_server ? NULL : pick_next_due_tx_button_poll(now_ms);
                 if (tx_btn_q) {
                     s_cat.tx_poll_step = 0U;
                     send_raw_internal(tx_btn_q, false);
@@ -1319,7 +1347,7 @@ void cat_engine_tick(uint32_t now_ms)
                 s_cat.scope_last_by_ms = now_ms;
                 send_raw_internal("BY;", false);
             } else {
-                const char *sc_q = pick_next_due_scope_button_poll(now_ms);
+                const char *sc_q = is_server ? NULL : pick_next_due_scope_button_poll(now_ms);
                 if (sc_q) {
                     send_raw_internal(sc_q, false);
                 } else {
@@ -1331,7 +1359,8 @@ void cat_engine_tick(uint32_t now_ms)
     }
 
     /* 4B. Priority initial scan for unpolled buttons on the active bank (60ms pacing) */
-    if (!s_cat.state.qrm_console_mode && s_cat.state.online && (now_ms - s_cat.last_poll_ms) >= 60U) {
+    if (!is_server && !s_cat.state.qrm_console_mode && s_cat.state.online &&
+        (now_ms - s_cat.last_poll_ms) >= 60U) {
         const char *prio_q = pick_priority_unpolled_button(now_ms);
         if (prio_q) {
             s_cat.last_poll_ms = now_ms;
@@ -1349,7 +1378,8 @@ void cat_engine_tick(uint32_t now_ms)
             send_raw_internal("IF;", false);
             return;
         }
-        uint8_t slot = s_cat.poll_step % 4;
+        uint8_t mod = is_server ? 3U : 4U;
+        uint8_t slot = s_cat.poll_step % mod;
         s_cat.poll_step++;
 
         if (slot == 0) {
