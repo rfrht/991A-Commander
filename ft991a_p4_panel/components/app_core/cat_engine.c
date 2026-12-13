@@ -1,4 +1,6 @@
+#if !defined(ESP_PLATFORM) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "cat_engine.h"
 #include "btn_store.h"
 #include <stdio.h>
@@ -1714,6 +1716,7 @@ uint16_t cat_dsp_width_hz(const char *mode_str, uint8_t idx)
     if (idx > 21U) idx = 21U;
     return k_ssb_hz[idx];
 }
+
 
 
 

@@ -7,6 +7,18 @@
 #include "audio_bridge.h"
 #include "btn_store.h"
 #include "scope_dsp.h"
+#if defined(ESP_PLATFORM)
+#include "esp_heap_caps.h"
+#endif
+
+static void *scope_buf_calloc(size_t count, size_t size)
+{
+#if defined(ESP_PLATFORM)
+    void *p = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p) return p;
+#endif
+    return calloc(count, size);
+}
 
 #define METER_BAR_W       750
 #define METER_BAR_H       26
@@ -635,6 +647,9 @@ static void scope_render_tick(void);
 
 void ui_panel_tick(void)
 {
+    if (lv_display_get_default() == NULL) {
+        return;
+    }
     if (s_scope_open_pending) {
         uint32_t now_ms = lv_tick_get();
         if (s_rig_locked_offline || s_in_tx_view || s_in_swr_alarm) {
@@ -782,7 +797,7 @@ static void refresh_tx_button_visuals(void)
             lv_obj_add_state(obj, LV_STATE_DISABLED);
             continue;
         }
-        lv_obj_clear_state(obj, LV_STATE_DISABLED);
+        lv_obj_remove_state(obj, LV_STATE_DISABLED);
         lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(obj, lv_color_hex(b->color_hex), 0);
 
@@ -835,7 +850,7 @@ static void refresh_button_visuals(void)
             lv_obj_add_state(obj, LV_STATE_DISABLED);
             continue;
         }
-        lv_obj_clear_state(obj, LV_STATE_DISABLED);
+        lv_obj_remove_state(obj, LV_STATE_DISABLED);
         lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(obj, lv_color_hex(b->color_hex), 0);
 
@@ -1988,7 +2003,7 @@ static void ameter_refresh_buttons(uint8_t meter_sel, bool amp_oper)
             lv_obj_set_style_border_width(s_ameter_btn_amp, 1, 0);
             lv_obj_set_style_text_color(s_ameter_lbl_amp, lv_color_hex(0x607D8B), 0);
         } else {
-            lv_obj_clear_state(s_ameter_btn_amp, LV_STATE_DISABLED);
+            lv_obj_remove_state(s_ameter_btn_amp, LV_STATE_DISABLED);
             lv_obj_set_style_opa(s_ameter_btn_amp, LV_OPA_COVER, 0);
             lv_obj_set_style_bg_color(s_ameter_btn_amp,
                 lv_color_hex(amp_active ? 0x1B3B28 : 0x171D28), 0);
@@ -3697,7 +3712,7 @@ static void set_scope_overlay(bool open)
         }
 
         if (!s_scope_spec_buf) {
-            s_scope_spec_buf = (uint16_t *)calloc((size_t)SCOPE_SPEC_W * SCOPE_SPEC_H, sizeof(uint16_t));
+            s_scope_spec_buf = (uint16_t *)scope_buf_calloc((size_t)SCOPE_SPEC_W * SCOPE_SPEC_H, sizeof(uint16_t));
             if (s_scope_spec_buf) {
                 memset(&s_scope_spec_dsc, 0, sizeof(s_scope_spec_dsc));
                 s_scope_spec_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -3711,7 +3726,7 @@ static void set_scope_overlay(bool open)
             }
         }
         if (!s_scope_wf_buf) {
-            s_scope_wf_buf = (uint16_t *)calloc((size_t)SCOPE_WF_W * SCOPE_WF_H, sizeof(uint16_t));
+            s_scope_wf_buf = (uint16_t *)scope_buf_calloc((size_t)SCOPE_WF_W * SCOPE_WF_H, sizeof(uint16_t));
             if (s_scope_wf_buf) {
                 memset(&s_scope_wf_dsc, 0, sizeof(s_scope_wf_dsc));
                 s_scope_wf_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -3839,7 +3854,7 @@ static void refresh_scope_button_visuals(void)
             lv_obj_add_state(obj, LV_STATE_DISABLED);
             continue;
         }
-        lv_obj_clear_state(obj, LV_STATE_DISABLED);
+        lv_obj_remove_state(obj, LV_STATE_DISABLED);
         lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(obj, lv_color_hex(b->color_hex), 0);
 
@@ -5258,13 +5273,13 @@ void ui_panel_update_amp_state(const amp_status_t *st)
                 lv_obj_set_style_text_color(s_lbl_amp_pwr, lv_color_hex(0x90A4AE), 0);
                 lv_label_set_text(s_lbl_amp_pwr, "---");
             } else if (st->power_level == 0U) {
-                lv_obj_clear_state(s_btn_amp_pwr, LV_STATE_DISABLED);
+                lv_obj_remove_state(s_btn_amp_pwr, LV_STATE_DISABLED);
                 lv_obj_set_style_bg_color(s_btn_amp_pwr, lv_color_hex(0x0B291B), 0);
                 lv_obj_set_style_border_color(s_btn_amp_pwr, lv_color_hex(0x00E676), 0);
                 lv_obj_set_style_text_color(s_lbl_amp_pwr, lv_color_hex(0x00E676), 0);
                 lv_label_set_text(s_lbl_amp_pwr, "LOW");
             } else {
-                lv_obj_clear_state(s_btn_amp_pwr, LV_STATE_DISABLED);
+                lv_obj_remove_state(s_btn_amp_pwr, LV_STATE_DISABLED);
                 lv_obj_set_style_bg_color(s_btn_amp_pwr, lv_color_hex(0x3B0D0C), 0);
                 lv_obj_set_style_border_color(s_btn_amp_pwr, lv_color_hex(0xFF3B30), 0);
                 lv_obj_set_style_text_color(s_lbl_amp_pwr, lv_color_hex(0xFF5252), 0);
@@ -5367,7 +5382,7 @@ static void set_obj_offline_dim(lv_obj_t *obj, bool locked)
         lv_obj_add_state(obj, LV_STATE_DISABLED);
         lv_obj_set_style_opa(obj, LV_OPA_40, 0);
     } else {
-        lv_obj_clear_state(obj, LV_STATE_DISABLED);
+        lv_obj_remove_state(obj, LV_STATE_DISABLED);
         lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
     }
 }
@@ -6233,6 +6248,7 @@ void ui_panel_set_net_status(const char *ip_str)
         refresh_cfg_ip_modal();
     }
 }
+
 
 
 

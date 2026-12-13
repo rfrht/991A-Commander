@@ -1,4 +1,6 @@
+#if !defined(ESP_PLATFORM) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "remote_link.h"
 #include "audio_bridge.h"
 
@@ -282,6 +284,16 @@ static struct {
     OpusEncoder       *opus_enc;
     OpusDecoder       *opus_dec;
 #endif
+
+    /* Scratch buffers kept off the task stack for ESP32-P4 FreeRTOS safety */
+    uint8_t            tcp_tx_buf[RL_TCP_HDR_SZ + RL_MAX_TCP_PAYLOAD];
+    uint8_t            udp_tx_buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
+    uint8_t            udp_rx_buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
+    int16_t            audio_mono_tmp[RL_WAN_FRAME_SMPS];
+    int16_t            audio_out48_tmp[RL_WAN_FRAME_SMPS * 3U * 2U];
+    uint8_t            scope_levels_tmp[SCOPE_DISP_W];
+    uint8_t            scope_valid_tmp[SCOPE_DISP_W];
+    uint8_t            scope_pl_tmp[12U + SCOPE_DISP_W];
 } s_rl;
 
 static void set_nonblock(int fd)
@@ -422,7 +434,7 @@ static void recompute_quality(void)
 static void tcp_send_frame(int fd, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
     if (fd < 0 || plen > RL_MAX_TCP_PAYLOAD) return;
-    uint8_t buf[RL_TCP_HDR_SZ + RL_MAX_TCP_PAYLOAD];
+    uint8_t *buf = s_rl.tcp_tx_buf;
     buf[0] = RL_MAGIC0;
     buf[1] = RL_MAGIC1;
     buf[2] = RL_PROTO_VER;
@@ -442,7 +454,7 @@ static void tcp_send_frame(int fd, uint8_t type, const uint8_t *pl, uint16_t ple
 static void udp_send_dgram(uint8_t type, const uint8_t *pl, uint16_t plen)
 {
     if (s_rl.udp_fd < 0 || !s_rl.peer_udp_valid || plen > RL_MAX_UDP_PAYLOAD) return;
-    uint8_t buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
+    uint8_t *buf = s_rl.udp_tx_buf;
     buf[0] = RL_MAGIC0;
     buf[1] = RL_MAGIC1;
     buf[2] = RL_PROTO_VER;
@@ -737,8 +749,8 @@ static void pump_server_scope(uint32_t now_ms)
     const cat_rig_state_t *rig = cat_engine_get_state();
     uint32_t vfo_hz = (rig && rig->vfo_a_hz > 0U) ? rig->vfo_a_hz : 14200000U;
 
-    uint8_t levels[SCOPE_DISP_W];
-    uint8_t valid[SCOPE_DISP_W];
+    uint8_t *levels = s_rl.scope_levels_tmp;
+    uint8_t *valid  = s_rl.scope_valid_tmp;
     scope_dsp_map_to_display(&s_rl.srv_scope_snap,
                              vfo_hz,
                              s_rl.srv_scope_cfg.mode_if_offset_hz,
@@ -758,7 +770,7 @@ static void pump_server_scope(uint32_t now_ms)
         }
     }
 
-    uint8_t pl[12U + SCOPE_DISP_W];
+    uint8_t *pl = s_rl.scope_pl_tmp;
     wr_u32(pl + 0, s_rl.srv_scope_snap.sample_rate_hz);
     wr_u16(pl + 4, vx0);
     wr_u16(pl + 6, vx1);
@@ -810,7 +822,7 @@ void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
 static void push_decoded_16k_mono_to_bridge(const int16_t *mono, size_t n_smps)
 {
     if (!mono || n_smps == 0 || n_smps > RL_WAN_FRAME_SMPS) return;
-    int16_t out48[RL_WAN_FRAME_SMPS * 3U * 2U];
+    int16_t *out48 = s_rl.audio_out48_tmp;
     int16_t prev = s_rl.upsample_prev;
 
     for (size_t i = 0; i < n_smps; i++) {
@@ -840,7 +852,7 @@ static void pump_outgoing_audio(void)
     size_t frame_smps = (s_rl.st.codec == REMOTE_CODEC_PCM16)
                             ? RL_LAN_FRAME_SMPS
                             : RL_WAN_FRAME_SMPS;
-    int16_t pcm[RL_WAN_FRAME_SMPS];
+    int16_t *pcm = s_rl.audio_mono_tmp;
 
     for (int burst = 0; burst < 6; burst++) {
         bool have = false;
@@ -1097,11 +1109,11 @@ static void poll_udp_rx(uint32_t now_ms)
 {
     if (s_rl.udp_fd < 0) return;
 
-    uint8_t buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
+    uint8_t *buf = s_rl.udp_rx_buf;
     for (int iter = 0; iter < 32; iter++) {
         struct sockaddr_in src;
         socklen_t slen = sizeof(src);
-        ssize_t n = recvfrom(s_rl.udp_fd, buf, sizeof(buf), 0,
+        ssize_t n = recvfrom(s_rl.udp_fd, buf, sizeof(s_rl.udp_rx_buf), 0,
                              (struct sockaddr *)&src, &slen);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -1161,7 +1173,7 @@ static void poll_udp_rx(uint32_t now_ms)
         } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && (plen & 1U) == 0U) {
             size_t n_smps = plen / 2U;
             if (n_smps <= RL_WAN_FRAME_SMPS) {
-                int16_t mono[RL_WAN_FRAME_SMPS];
+                int16_t *mono = s_rl.audio_mono_tmp;
                 for (size_t i = 0; i < n_smps; i++) {
                     mono[i] = rd_i16(pl + i * 2U);
                 }
@@ -1181,7 +1193,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #if defined(HAVE_OPUS)
         else if (type == RL_UDP_AUDIO_OPUS && s_rl.opus_dec && plen > 0) {
-            int16_t mono[RL_WAN_FRAME_SMPS];
+            int16_t *mono = s_rl.audio_mono_tmp;
             if (missed > 0 && missed <= 2U) {
                 int n_plc = opus_decode(s_rl.opus_dec, NULL, 0, mono, (int)RL_WAN_FRAME_SMPS, 0);
                 if (n_plc > 0) push_decoded_16k_mono_to_bridge(mono, (size_t)n_plc);
@@ -1203,7 +1215,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #endif
         else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U) {
-            int16_t mono[RL_WAN_FRAME_SMPS];
+            int16_t *mono = s_rl.audio_mono_tmp;
             size_t n_dec = ima_decode_block(pl, plen, mono, RL_WAN_FRAME_SMPS);
             if (n_dec > 0) {
                 if (s_rl.last_audio_rx_ms != 0U) {
@@ -1713,4 +1725,5 @@ const char *remote_link_codec_str(remote_codec_t codec)
         default:                 return "---";
     }
 }
+
 
