@@ -1,139 +1,147 @@
-# FT-991A-Commander
-A **very** rudimentary Yaesu FT-991/A status monitor using the CAT interface. Also implements protection lowering TX power if HI SWR is spotted.
+# FT-991A Control Panel & Remote Transceiver System (`ft991a_p4_panel`)
 
-Also: Dumps and restores the radio configuration and memories via the `--backup` or `--restore` parameters.
+A dual-target (ESP32-P4 touchscreen & Linux desktop/headless) control panel, panadapter, amplifier controller, and low-latency LAN/WAN remote station system for the **Yaesu FT-991A**.
 
-# Yaesu FT-991A SPR and SPW utilities
-A **very** powerful tool that can other than **permanently destroy and brick your expensive transceiver**; read and directly write memory segments of the FT-991A, virtually allowing to control every aspect of the radio - even without a standard CAT command. Proceed at your own risk.
+Built with **LVGL** and **C11**, the same core application runs on embedded ESP32-P4 hardware (via ESP-IDF) and on Linux (`sim_linux` via SDL2), allowing you to operate your station locally or remotely over the internet with full-duplex audio, live spectrum/waterfall, and linear amplifier control.
 
-[Gil Kloepfer](https://www.qrz.com/db/KI5BPK) [mapped](https://www.kloepfer.org/ft991a/memory-map.txt) the FT-991 address space, and by reading content (and carefully writing memory segments), you can extend significantly the control possibilities if your FT-991A.
+---
 
-## SPR
-The `spr.sh` tool reads **two bytes** from a given memory address. You might need to edit the script and change the serial port configuration. Specify the address to be read as the only argument. The value is hexadecimal and **must contain 4 characters**.
+## Features
 
-### Example
-To read the `012A` memory address:
-~~~
-./spr.sh 012A
-~~~
+| Features at | a glance  |
+| :--- | :--- |
+| [Large text for improved readability](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png) | [Large buttons for frequency entry and band selection](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/b-sel.png) |
+| Configurable buttons and activities | Polls transceiver status, updating button statuses |
+| Configurable poll interval | Supports CAT macros |
+| [Internal web server for configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/configurable-buttons-own-http-server.png) | TX, RX and Squelch timers |
+| Configurable warning for long QSOs | [Supports RTL-SDR IF tap panadapter](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/band-scope.png) |
+| Synchronizes transceiver time via NTP | Selectable button banks |
+| [Real time graphic DSP configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/real-time-dsp.png) | [Large scale-calibrated S-Meter](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/calibrated-s-meter.png) |
+| [Simultaneous Power Out, SWR and ALC monitoring during transmission](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/multi-variable-tx-monitor.png) | [Supports Venture 500/H amplifier real time monitoring](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/amp-monitoring.png) |
+| [Supports remote radio operation over TCP/IP in LAN and WAN environments](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/remote-operation-client-performance.png) | Supports Linux and ESP32-P4 touchscreen devices |
 
-Notice that SPR returns two bytes. On the above example you got the result from 012A to 012B. For a next contiguous read, do a `spr.sh` to the address 012C and so forth.
+### Transceiver & UI Control
+* **Full Yaesu FT-991A CAT Engine:** Real-time frequency, mode, TX/RX state, S-meter, ALC/SWR/PO meters, and customizable multi-bank button decks
+* **Analog Meter & Dual-Stack TX Dashboard:** Smooth high-rate meter updates during RX and TX.
+* **Built-in Web Configurator (`:8080`):** Live browser-based configuration for button banks, CAT macros, remote profiles, and amplifier settings.
+* **USB Headset Integration (Sennheiser SC-60):** Native HID support for hardware phone-button MOX/PTT control and synchronized green TX status LED.
 
-## SPW
-The `spw.sh` tool is the risky one - it comes disabled by default and will spit an error message at the first time you try to use it out-of-the-box. Check the shell script and find out what has to be changed in order to make it effective - Also, configure the serial port.
+### Low-Latency Remote Operation (LAN & WAN)
+* **Three Operating Roles:**
+  * `LOCAL`: Direct serial CAT, local audio bridge, local amplifier WebSocket, and local RTL-SDR.
+  * `SERVER`: station-side host bridging the FT-991A, USB Audio CODEC, Venture 500/H amp, and RTL-SDR. Supports a **headless CLI mode (`--server`)** for launching over SSH without a GUI.
+  * `CLIENT`: Remote operator console (desktop or ESP32-P4) connecting over TCP/UDP port `9911` via IP or hostname.
+* **Full-Duplex Audio Bridging:**
+  * Role-aware SDL2 audio routing between the FT-991A Burr-Brown **PCM2903B** USB Audio CODEC and the operator's headset (**SC-60**).
+  * **LAN Profile:** Uncompressed `PCM16` audio.
+  * **WAN Profile:** Low-bitrate **Opus** (`libopus`, with automatic `IMA-ADPCM` fallback) for crisp, low-latency TX/RX across cellular/ISP links.
+* **Client-Side Bank Sync:** Non-telemetry CAT replies are forwarded over TCP so multi-state buttons (`NB`, `DNR`, `PREAMP`, `AGC`, `POWER`, etc.) populate automatically on the remote client as you switch banks.
 
-It writes **two bytes** in a given memory address. This command takes two arguments: The first argument is the memory address, and the second argument is the value to be written. All values are hexadecimal and **must contain 4 characters** - in hexadecimal notation.
+### Venture 500/H Linear Amplifier Integration & Proxy
+* **station-Side Safety Interlocks:** Automatic CAT power-limiting commands (`cmd_on_operate` / `cmd_on_standby`) and `amp_stby_only` button lockouts remain strictly enforced on the station `SERVER`.
+* **Remote Proxy:** In `CLIENT` mode, the server streams amp state/vitals (`OFFLINE`/`STANDBY`/`WAIT`/`OPERATE`, `LOW`/`HIGH`, temp, fan, PSU V/A) over TCP and real-time forward/reflected watts and SWR over UDP.
 
-### Example
-To write 0073 to address 012A:
-~~~
-./spw.sh 012a 0073
-~~~
+### On-Demand RTL-SDR Panadapter & Waterfall Scope
+* **4096-Point FFT Spectrum & Waterfall:** Powered by `librtlsdr` with configurable IF offset, gain, noise floor, span, and spectrum inversion.
+* **On-Demand Remote Streaming:** The server advertises RTL-SDR availability on connect and keeps the dongle completely idle until the client opens the Scope overlay.
+* **Client-Defined Band Window & Resolution Toggle:** The client defines the frequency window and can toggle live between **HI** (`960 px @ ~15 fps`, LAN default) and **ECO** (`480 px upscaled @ ~10 fps`, ~38 kbps, WAN default) directly from the Scope header, alongside a live Scope S-meter.
 
-## How to use the tools
-**FIRST**, give a good read on the Gil's [memory map](https://www.kloepfer.org/ft991a/memory-map.txt). When you find something interesting, then first read the memory segment. Take note of the result. In this example, we will switch the 991A's screen from scope to the buttons/function display - something that's not possible using CAT.
+---
 
-By reading Gil's map, we can see that the screen mode is defined on address `012A`. So the first thing, attach a `cat` to the Serial USB port:
+## Architecture Overview
 
-~~~
-[root@rf ~]# cat /dev/ttyUSB0 | hexdump -C -n 9
-~~~
+| Transport | Port | Purpose |
+| :--- | :--- | :--- |
+| **TCP** | `9911` | Handshake (`WELCOME` + SDR/codec caps), CAT commands & replies, rig state snapshots, Amp state/control, Scope config |
+| **UDP** | `9911` | Full-duplex audio (Opus / ADPCM / PCM16), fast TX & Scope S-meter telemetry, Amp RF watts/SWR, single-datagram Scope FFT rows |
+| **HTTP** | `8080` | Built-in Web Configurator UI |
 
-Now open a second console, and read the `012A` address space contents. **HINT:** Run it twice, so the result can show on the other terminal.
+---
 
-~~~
-[root@rf 991a-commander]# ./spr.sh 012A
-00000000  53 50 52 01 2a 20 3b                              |SPR.* ;|
-00000007
-~~~
+## Prerequisites & Dependencies
 
-If you are on the Scope/Waterfall mode, you will get this result:
+### Linux (`sim_linux`)
+* CMake ($\ge 3.16$), GCC/Clang (`C11`), `pkg-config`
+* `SDL2` (`SDL2-devel`)
+* **Optional (Recommended):**
+  * `libopus` (`opus-devel`) - enables Opus codec for WAN audio.
+  * `librtlsdr` (`rtl-sdr-devel`) - enables RTL-SDR panadapter/waterfall scope.
 
-~~~
-[root@rf ~]# cat /dev/ttyUSB0 | hexdump -C -n 9
-00000000  53 50 52 01 2a 00 73 93  3b                       |SPR.*.s.;|
-00000009
-~~~
+#### Fedora
+```bash
+sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
+```
 
-So you just learned that in the scope mode, the memory address `012A` has the values `0073`. Ctrl-C the console and start it over. Push the F M-List and put the radio on Buttons/functionality mode. Read it using the `spr.sh 012A` command again. Then, you will get this result:
+#### RHEL 8 / Rocky / Alma
+Enable CodeReady Linux Builder (CRB) / PowerTools and EPEL for `opus-devel` and `rtl-sdr-devel`:
+```bash
+sudo subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
+```
 
-~~~
-[root@rf ~]# cat /dev/ttyUSB0 | hexdump -C -n 9
-00000000  53 50 52 01 2a 80 73 13  3b                       |SPR.*.s.;|
-00000009
-~~~
+### ESP32-P4
+* ESP-IDF (configured for `esp32p4` target).
 
-So, for the button/functionality mode, the address `012A` has the value `8073`. Now it is time to go bold. You will now change the screen mode (back to waterfall) by writing the memory content.
+---
 
-Run `./spw.sh 012a 0073` - That should do the magic and put your radio on the waterfall mode
+## Building
 
-~~~
-[root@rf 991a-commander]# ./spw.sh 012a 0073
-00000000  53 50 57 01 2a 00 73 98  3b                       |SPW.*.s.;|
-00000009
-~~~
+### Linux Simulator / Headless Server (`sim_linux`)
+```bash
+cmake -B sim_linux/build -S sim_linux
+cmake --build sim_linux/build -j
+```
+Verify CMake reports:
+* `Opus WAN audio codec ENABLED (libopus found)`
+* `RTL-SDR support ENABLED (librtlsdr found)`
 
-And conversely, to recall the buttons mode, use `./spw.sh 012a 8073`
+### ESP32-P4 Firmware
+```bash
+idf.py build
+idf.py flash monitor
+```
 
-Be careful, take note of the values and remember that any typo can be **fatal**. The provided code has no safeguards.
+---
 
-Happy hacking!
+## Usage
 
-## Using it on Windows
-I wanted some commands to set the encoder mode to `CH-DIAL` mode while in VFO mode, and `MCH` mode while in memory mode - [so I could use it](https://github.com/rfrht/Voicemeeter-FT-991A/commit/298445b72fac669dde69d7dbf635612c3fad2dfe) in my VoiceMeeter automation.
+### 1. Local Mode (station Desktop)
+```bash
+./sim_linux/build/ft991a_sim /dev/ttyUSB0
+```
 
-The first step was to find out the memory address. For VFO mode, it's the address `0149`. The `CH-DIAL` memory value is `1f`. So, by running `./spw.sh 0149 1f1f` I got this sequence:
+### 2. Headless Server Mode (via SSH)
+Starts strictly in `SERVER` mode without initializing SDL video or LVGL, traps `SIGINT`/`SIGTERM` (`Ctrl+C`) for clean TX disarm (`TX0;MX0;PB00;`), and keeps the Web Configurator (`:8080`) active:
+```bash
+./sim_linux/build/ft991a_sim --server /dev/ttyUSB0
+```
+*(Optional flags: `--wan` or `--lan` to override the active profile from the CLI.)*
 
-~~~
-53 50 57 01 49 1f 1f 82 3b
-~~~
+### 3. Remote Client Mode
+Launch without a serial port, open the Wi-Fi/Remote modal (or Web Configurator at `http://localhost:8080`), set role to `CLIENT`, enter your server's IP or hostname, and select `LAN` or `WAN`:
+```bash
+./sim_linux/build/ft991a_sim
+```
 
-Now - let's create a binary file containing this sequence on the Windows machine. Open your `cmd` prompt and type:
+---
 
-~~~
->ch-dial.txt echo(53 50 57 01 49 1f 1f 82 3b
-~~~
+## Operational Notes
 
-Yes - the command starts with an `>` and the echo command **doesn't have** a closing parenthesis. Next step, let's convert it to a binary file using the `certutil` tool:
+* **PulseAudio on RHEL 8:** The audio subsystem automatically sets `PULSE_LATENCY_MSEC=30` (unless overridden in the environment) to prevent PulseAudio timer-scheduling stalls on Burr-Brown PCM2903B USB CODECs.
+* **RTL-SDR Kernel Driver:** If `dvb_usb_rtl28xxu` claims the dongle at boot, blacklist it:
+  ```bash
+  echo "blacklist dvb_usb_rtl28xxu" | sudo tee /etc/modprobe.d/blacklist-rtlsdr.conf
+  sudo modprobe -r dvb_usb_rtl28xxu
+  ```
+* **WAN Port Forwarding:** Forward **TCP `9911`** and **UDP `9911`** on your station gateway to the `SERVER` host (ideally restricted to your remote client's public IP via dynamic DNAT/firewall rules).
 
-~~~
-certutil -decodehex ch-dial.txt ch-dial.bin
-~~~
+---
 
-That will result in a short file named `ch-dial.bin`. You can validate its content by viewing its content using `type ch-dial.bin`. The file should contain a SPW, a happy face, I, two arrows down, é and semicolon.
+## Credits
 
-Now it's time to send it to the radio. Suppose your COM port is `COM7`, 38,400 bps, set the COM port:
+Coded with the help of Google Gemini "Neon" model.
+---
 
-~~~
-mode COM7 BAUD=38400 PARITY=n DATA=8
-~~~
+## License
 
-Put your radio on VFO mode, and hit a different button **other than** `CH-DIAL` on your radio, such as, `MIC GAIN`. Your encoder at this point should be commanding the microphone gain. And then type:
-
-~~~
-type ch-dial.bin > COM7
-~~~
-
-Then the magic should happen: Your encoder should move to the `CH-DIAL` mode.
-
-A final nugget, setting the encoder to `MCH` mode when in **MEMORY** mode. This is the code:
-
-~~~
->mch.txt echo(53 50 57 01 4e 35 35 b3 3b
-~~~
-
-Encode it:
-
-~~~
-certutil -decodehex mch.txt mch.bin
-~~~
-
-And then put it to run. Move the radio to Memory mode, select any other encoder function than `MCH`, and finally:
-
-~~~
-type mch.bin > COM7
-~~~
-
-And your encoder will flip to MCH mode.
-
-![yay!](https://rf3.org:8443/q/wink-spr.png)
+See the repository's `LICENSE` file for details.
