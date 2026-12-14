@@ -608,7 +608,6 @@ void cat_engine_set_qrm_console_mode(bool enable)
 
 void cat_engine_request_qrm_sync(void)
 {
-    if (!s_cat.state.qrm_console_mode) return;
     s_cat.qrm_burst_step = 0;
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
         s_cat.remote_ctrl_cb(4U, 0, 0, s_cat.remote_ctrl_ctx);
@@ -1319,12 +1318,12 @@ void cat_engine_tick(uint32_t now_ms)
         return;
     }
 
-    /* 4A-3. One-shot DSP sync burst on QRM Console open or preset push (55ms pacing) */
+    /* 4A-3. One-shot DSP/CLAR sync burst (QRM Console open, preset push, or Scissor save) */
     static const char *const k_qrm_polls[] = {
-        "IS0;", "SH0;", "CO00;", "CO01;", "BP00;", "BP01;", "NB0;", "BC0;"
+        "IF;", "IS0;", "SH0;", "CO00;", "CO01;", "BP00;", "BP01;", "NB0;", "BC0;"
     };
     const uint8_t k_qrm_poll_cnt = (uint8_t)(sizeof(k_qrm_polls) / sizeof(k_qrm_polls[0]));
-    if (s_cat.state.qrm_console_mode && s_cat.state.online &&
+    if (s_cat.state.online &&
         !s_cat.state.macro_busy &&
         s_cat.qrm_burst_step < k_qrm_poll_cnt &&
         (now_ms - s_cat.last_poll_ms) >= 55U) {

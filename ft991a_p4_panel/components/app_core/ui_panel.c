@@ -222,7 +222,7 @@ static remote_role_t    s_rem_draft_role = REMOTE_ROLE_LOCAL;
 static remote_profile_t s_rem_draft_prof = REMOTE_PROF_LAN;
 
 
-/* RX Clarifier (RIT) VFO Indicator & Long-Press Modal */
+/* RX Clarifier (CLAR) VFO Indicator & Long-Press Modal */
 static lv_obj_t   *s_lbl_vfo_clar = NULL;
 static lv_obj_t   *s_clar_modal = NULL;
 static lv_obj_t   *s_clar_lbl_val = NULL;
@@ -416,6 +416,38 @@ static struct {
     .mode_str = "USB"
 };
 
+/* Volatile SSB DSP Scissor Quick-Recall (FLAT / DSP1 / DSP2) */
+#define SCISSOR_SYNC_REQ_MASK (CAT_DSP_BIT_SHIFT | CAT_DSP_BIT_WIDTH | \
+                               CAT_DSP_BIT_CONTOUR_ON | CAT_DSP_BIT_CONTOUR_HZ | \
+                               CAT_DSP_BIT_NOTCH_ON | CAT_DSP_BIT_NOTCH_HZ)
+#define SCISSOR_SAVE_TMO_MS   900U
+#define SCISSOR_FLASH_MS      300U
+
+typedef struct {
+    bool     populated;
+    uint8_t  width_idx;
+    int16_t  shift_hz;
+    bool     contour_on;
+    uint16_t contour_hz;
+    bool     notch_on;
+    uint16_t notch_hz;
+    bool     clar_rx_on;
+    int16_t  clar_offset_hz;
+} dsp_scissor_slot_t;
+
+static dsp_scissor_slot_t s_scissor_slots[2];
+static uint8_t   s_scissor_slot = 0;            /* 0 = FLAT, 1 = DSP1, 2 = DSP2 */
+static uint8_t   s_scissor_save_slot = 0;       /* 0 = idle, 1..2 = readback pending */
+static uint16_t  s_scissor_save_mask = 0;
+static uint32_t  s_scissor_save_deadline_ms = 0;
+static uint32_t  s_scissor_flash_until_ms = 0;
+static lv_obj_t *s_qrm_btn_scissor = NULL;
+static lv_obj_t *s_qrm_lbl_scissor = NULL;
+static lv_obj_t *s_scope_btn_scissor = NULL;
+static lv_obj_t *s_scope_lbl_scissor = NULL;
+
+static void scissor_refresh_ui(void);
+static void scissor_commit_save(const cat_rig_state_t *st, uint32_t now_ms);
 static void set_qrm_overlay(bool open);
 static void set_scope_overlay(bool open);
 
@@ -649,6 +681,16 @@ void ui_panel_tick(void)
 {
     if (lv_display_get_default() == NULL) {
         return;
+    }
+    if (s_scissor_save_slot > 0U || s_scissor_flash_until_ms != 0U) {
+        uint32_t now_ms = lv_tick_get();
+        if (s_scissor_save_slot > 0U && (int32_t)(now_ms - s_scissor_save_deadline_ms) >= 0) {
+            scissor_commit_save(cat_engine_get_state(), now_ms);
+        }
+        if (s_scissor_flash_until_ms != 0U && (int32_t)(now_ms - s_scissor_flash_until_ms) >= 0) {
+            s_scissor_flash_until_ms = 0U;
+            scissor_refresh_ui();
+        }
     }
     if (s_scope_open_pending) {
         uint32_t now_ms = lv_tick_get();
@@ -2923,6 +2965,224 @@ static void qrm_preset_event_cb(lv_event_t *e)
     }
 }
 
+static bool scissor_mode_allowed(const char *mode_str)
+{
+    return (mode_str != NULL &&
+            (strcmp(mode_str, "LSB") == 0 || strcmp(mode_str, "USB") == 0));
+}
+
+static void scissor_style_one(lv_obj_t *btn, lv_obj_t *lbl, bool show)
+{
+    if (!btn || !lbl) return;
+    if (!show) {
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(btn, LV_OBJ_FLAG_HIDDEN);
+
+    const char *txt = LV_SYMBOL_CUT;
+    uint32_t fg  = 0x90A4AE; /* FLAT: Gray */
+    uint32_t bg  = 0x171D28;
+    uint32_t brd = 0x455A64;
+    int32_t  bw  = 1;
+
+    if (s_scissor_slot == 1U) {
+        txt = LV_SYMBOL_CUT " 1";
+        fg  = 0xFFFFFF; /* DSP1: White */
+        bg  = 0x253042;
+        brd = 0xFFFFFF;
+    } else if (s_scissor_slot == 2U) {
+        txt = LV_SYMBOL_CUT " 2";
+        fg  = 0x4FC3F7; /* DSP2: Light Blue */
+        bg  = 0x102A45;
+        brd = 0x4FC3F7;
+    }
+
+    if (s_scissor_flash_until_ms != 0U) {
+        brd = 0x00E676; /* 300 ms green save-confirmed flash */
+        bg  = 0x0B291B;
+        bw  = 2;
+    } else if (s_scissor_save_slot > 0U) {
+        brd = 0xFFD54F; /* Pending readback before commit */
+        bw  = 2;
+    }
+
+    lv_label_set_text(lbl, txt);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(fg), 0);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(bg), 0);
+    lv_obj_set_style_border_color(btn, lv_color_hex(brd), 0);
+    lv_obj_set_style_border_width(btn, bw, 0);
+}
+
+static void scissor_refresh_ui(void)
+{
+    const cat_rig_state_t *st = cat_engine_get_state();
+    bool show = scissor_mode_allowed(st ? st->mode_str : NULL);
+    if (!show) {
+        s_scissor_save_slot = 0;
+        s_scissor_save_mask = 0;
+    }
+    scissor_style_one(s_qrm_btn_scissor,   s_qrm_lbl_scissor,   show);
+    scissor_style_one(s_scope_btn_scissor, s_scope_lbl_scissor, show);
+}
+
+static void scissor_commit_save(const cat_rig_state_t *st, uint32_t now_ms)
+{
+    if (s_scissor_save_slot < 1U || s_scissor_save_slot > 2U) return;
+    dsp_scissor_slot_t *dst = &s_scissor_slots[s_scissor_save_slot - 1U];
+
+    if (st && st->online) {
+        dst->width_idx      = st->dsp_width_idx;
+        dst->shift_hz       = st->dsp_shift_hz;
+        dst->contour_on     = st->dsp_contour_on;
+        dst->contour_hz     = st->dsp_contour_hz;
+        dst->notch_on       = st->dsp_notch_on;
+        dst->notch_hz       = st->dsp_notch_hz;
+        dst->clar_rx_on     = st->clar_rx_on;
+        dst->clar_offset_hz = st->clar_offset_hz;
+    } else {
+        dst->width_idx      = s_qrm_loc.width_idx;
+        dst->shift_hz       = s_qrm_loc.shift_hz;
+        dst->contour_on     = s_qrm_loc.contour_on;
+        dst->contour_hz     = s_qrm_loc.contour_hz;
+        dst->notch_on       = s_qrm_loc.notch_on;
+        dst->notch_hz       = s_qrm_loc.notch_hz;
+        dst->clar_rx_on     = st ? st->clar_rx_on : false;
+        dst->clar_offset_hz = st ? st->clar_offset_hz : 0;
+    }
+    dst->populated = true;
+    s_scissor_save_slot = 0;
+    s_scissor_save_mask = 0;
+    s_scissor_flash_until_ms = now_ms + SCISSOR_FLASH_MS;
+    if (s_scissor_flash_until_ms == 0U) s_scissor_flash_until_ms = 1U;
+    scissor_refresh_ui();
+}
+
+static void scissor_apply_slot(uint8_t slot)
+{
+    char cmd[96];
+
+    if (slot == 0U || slot > 2U || !s_scissor_slots[slot - 1U].populated) {
+        /* FLAT or unpopulated slot: revert to flat passband + zero CLAR */
+        s_qrm_loc.shift_hz   = 0;
+        s_qrm_loc.width_idx  = 21;
+        s_qrm_loc.contour_on = false;
+        s_qrm_loc.notch_on   = false;
+        snprintf(cmd, sizeof(cmd), "IS0+0000;NA00;SH021;CO000000;BP00000;RC;RT0;IF;");
+    } else {
+        const dsp_scissor_slot_t *p = &s_scissor_slots[slot - 1U];
+        uint8_t  widx = (p->width_idx <= 21U) ? p->width_idx : 21U;
+        int16_t  sh   = p->shift_hz;
+        if (sh < -1200) sh = -1200;
+        if (sh >  1200) sh =  1200;
+        char     sh_sign = (sh < 0) ? '-' : '+';
+        unsigned sh_abs  = (unsigned)((sh < 0) ? -sh : sh);
+
+        uint16_t chz = p->contour_hz;
+        if (chz < 10U)   chz = 10U;
+        if (chz > 3200U) chz = 3200U;
+
+        uint16_t nhz = p->notch_hz;
+        if (nhz < 10U)   nhz = 10U;
+        if (nhz > 3200U) nhz = 3200U;
+
+        int16_t coff = p->clar_offset_hz;
+        if (coff < -9999) coff = -9999;
+        if (coff >  9999) coff =  9999;
+
+        char clar_seg[24];
+        if (coff > 0) {
+            snprintf(clar_seg, sizeof(clar_seg), "RC;RU%04u;RT%u;IF;",
+                     (unsigned)coff, p->clar_rx_on ? 1U : 0U);
+        } else if (coff < 0) {
+            snprintf(clar_seg, sizeof(clar_seg), "RC;RD%04u;RT%u;IF;",
+                     (unsigned)(-coff), p->clar_rx_on ? 1U : 0U);
+        } else {
+            snprintf(clar_seg, sizeof(clar_seg), "RC;RT%u;IF;",
+                     p->clar_rx_on ? 1U : 0U);
+        }
+
+        snprintf(cmd, sizeof(cmd),
+                 "IS0%c%04u;NA00;SH0%02u;CO00%04u;CO01%04u;BP00%03u;BP01%03u;%s",
+                 sh_sign, sh_abs, (unsigned)widx,
+                 p->contour_on ? 1U : 0U, (unsigned)chz,
+                 p->notch_on ? 1U : 0U, (unsigned)(nhz / 10U),
+                 clar_seg);
+
+        s_qrm_loc.shift_hz   = sh;
+        s_qrm_loc.width_idx  = widx;
+        s_qrm_loc.contour_on = p->contour_on;
+        s_qrm_loc.contour_hz = chz;
+        s_qrm_loc.notch_on   = p->notch_on;
+        s_qrm_loc.notch_hz   = nhz;
+    }
+
+    if (s_tx_cb) s_tx_cb(cmd);
+    else cat_engine_send_cmd(cmd);
+
+    if (s_in_qrm_view) {
+        qrm_refresh_controls();
+        qrm_redraw_scope();
+        cat_engine_request_qrm_sync();
+    }
+}
+
+static void scissor_btn_short_click_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rig_locked_offline) return;
+    const cat_rig_state_t *st = cat_engine_get_state();
+    if (!scissor_mode_allowed(st ? st->mode_str : NULL)) return;
+
+    s_scissor_save_slot = 0;
+    s_scissor_save_mask = 0;
+    s_scissor_flash_until_ms = 0;
+    s_scissor_slot = (uint8_t)((s_scissor_slot + 1U) % 3U);
+    scissor_refresh_ui();
+    scissor_apply_slot(s_scissor_slot);
+}
+
+static void scissor_btn_long_press_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rig_locked_offline) return;
+    if (s_scissor_slot == 0U) return; /* Hold on FLAT does nothing */
+    const cat_rig_state_t *st = cat_engine_get_state();
+    if (!scissor_mode_allowed(st ? st->mode_str : NULL)) return;
+
+    s_scissor_save_slot = s_scissor_slot;
+    s_scissor_save_mask = 0;
+    s_scissor_flash_until_ms = 0;
+    s_scissor_save_deadline_ms = lv_tick_get() + SCISSOR_SAVE_TMO_MS;
+    cat_engine_request_qrm_sync();
+    scissor_refresh_ui();
+}
+
+static lv_obj_t *scissor_create_pill(lv_obj_t *parent, int32_t y_ofs, lv_obj_t **out_lbl)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_size(b, 56, 22);
+    lv_obj_align(b, LV_ALIGN_TOP_MID, 0, y_ofs);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x171D28), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(b, 1, 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x455A64), 0);
+    lv_obj_set_style_radius(b, 6, 0);
+    lv_obj_set_style_pad_all(b, 0, 0);
+    lv_obj_set_ext_click_area(b, 8);
+    lv_obj_add_event_cb(b, scissor_btn_short_click_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(b, scissor_btn_long_press_cb,  LV_EVENT_LONG_PRESSED,  NULL);
+    lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, LV_SYMBOL_CUT);
+    lv_obj_set_style_text_color(l, lv_color_hex(0x90A4AE), 0);
+    lv_obj_set_style_text_font(l, UI_FONT_14, 0);
+    lv_obj_center(l);
+    if (out_lbl) *out_lbl = l;
+    return b;
+}
+
 static void set_qrm_overlay(bool open)
 {
     if (!s_qrm_cont || !s_tab_cont || !s_grid_cont) return;
@@ -2961,6 +3221,7 @@ static void set_qrm_overlay(bool open)
         qrm_refresh_preset_labels();
         qrm_refresh_controls();
         qrm_redraw_scope();
+        scissor_refresh_ui();
         cat_engine_set_qrm_console_mode(true);
     } else {
         cat_engine_set_qrm_console_mode(false);
@@ -3174,6 +3435,8 @@ static void build_qrm_console_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_color(s_qrm_lbl_hud, lv_color_hex(0xCFD8DC), 0);
     lv_obj_set_style_text_font(s_qrm_lbl_hud, UI_FONT_14, 0);
     lv_obj_align(s_qrm_lbl_hud, LV_ALIGN_TOP_RIGHT, -16, 8);
+
+    s_qrm_btn_scissor = scissor_create_pill(s_qrm_scope, 5, &s_qrm_lbl_scissor);
 
     s_qrm_lbl_na = lv_label_create(s_qrm_scope);
     lv_label_set_text(s_qrm_lbl_na, "IF SHIFT / WIDTH / NOTCH N/A IN FM & AM");
@@ -3762,6 +4025,7 @@ static void set_scope_overlay(bool open)
         scope_dsp_init();
         scope_refresh_hires_btn();
         scope_refresh_bezel();
+        scissor_refresh_ui();
         scope_update_window_and_rate(true);
     } else {
         if (s_scope_cfg_modal) {
@@ -4011,6 +4275,8 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_color(s_scope_lbl_hdr, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(s_scope_lbl_hdr, UI_FONT_14, 0);
     lv_obj_set_pos(s_scope_lbl_hdr, 14, 5);
+
+    s_scope_btn_scissor = scissor_create_pill(frame, 1, &s_scope_lbl_scissor);
 
     s_scope_lbl_src = lv_label_create(frame);
     lv_label_set_text(s_scope_lbl_src, "SIM RF");
@@ -4707,7 +4973,7 @@ static void build_clar_modal(lv_obj_t *scr)
     lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *ttl = lv_label_create(card);
-    lv_label_set_text(ttl, "RX CLARIFIER (RIT)");
+    lv_label_set_text(ttl, "RX CLARIFIER (CLAR)");
     lv_obj_set_style_text_color(ttl, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(ttl, UI_FONT_18, 0);
     lv_obj_align(ttl, LV_ALIGN_TOP_LEFT, 4, 4);
@@ -5892,6 +6158,8 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         if (s_in_scope_view || s_scope_open_pending || s_scope_ack_yellow) set_scope_overlay(false);
         if (s_in_mode_view)   set_mode_overlay(false);
         if (s_in_freq_view)   set_freq_overlay(false);
+        s_scissor_save_slot = 0;
+        s_scissor_save_mask = 0;
         clar_stop_repeat();
         if (s_clar_modal)     lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
 
@@ -5979,7 +6247,7 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
 
     if (s_lbl_vfo_clar) {
         if (st->online && st->clar_rx_on) {
-            lv_label_set_text_fmt(s_lbl_vfo_clar, "RIT %+d", (int)st->clar_offset_hz);
+            lv_label_set_text_fmt(s_lbl_vfo_clar, "CLAR %+d", (int)st->clar_offset_hz);
             lv_obj_remove_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
@@ -5994,6 +6262,14 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         lv_obj_set_style_text_color(s_lbl_mode,
             st->is_tx ? lv_color_hex(0xFF3B30) : lv_color_hex(0xFFD54F), 0);
     }
+
+    if (s_scissor_save_slot > 0U && st->dsp_rx_mask != 0U) {
+        s_scissor_save_mask |= st->dsp_rx_mask;
+        if ((s_scissor_save_mask & SCISSOR_SYNC_REQ_MASK) == SCISSOR_SYNC_REQ_MASK) {
+            scissor_commit_save(st, lv_tick_get());
+        }
+    }
+    scissor_refresh_ui();
 
     if (s_state_pill && s_lbl_state) {
         char tbuf[24];

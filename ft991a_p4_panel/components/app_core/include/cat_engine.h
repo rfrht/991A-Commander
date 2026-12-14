@@ -59,7 +59,7 @@ typedef struct {
     uint8_t         rpt_shift;         /* IF P10: 0=Simplex, 1=Plus(+), 2=Minus(-) */
     bool            rev_active;        /* True while REV; repeater-input listen is active */
 
-    /* RX Clarifier (RIT) state from IF; */
+    /* RX Clarifier (CLAR) state from IF; */
     bool            clar_rx_on;
     int16_t         clar_offset_hz;    /* -9999 .. +9999 Hz */
 
@@ -148,6 +148,7 @@ bool     cat_dsp_is_if_supported(const char *mode_str);
 #ifdef __cplusplus
 }
 #endif
+
 
 
 
