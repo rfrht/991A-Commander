@@ -77,6 +77,8 @@ typedef struct {
     uint8_t         dsp_width_idx;     /* SH0: 0..21 (0 = mode default) */
     bool            dsp_contour_on;    /* CO00 */
     uint16_t        dsp_contour_hz;    /* CO01: 10..3200 Hz */
+    int8_t          dsp_contour_lvl;   /* EX112: -40..+20 dB (default -15) */
+    uint8_t         dsp_contour_width; /* EX113: 1..11 Q width (default 10) */
     bool            dsp_notch_on;      /* BP00 */
     uint16_t        dsp_notch_hz;      /* BP01: 10..3200 Hz */
     bool            dsp_nb_on;         /* NB0 */
@@ -91,6 +93,8 @@ typedef struct {
 #define CAT_DSP_BIT_NOTCH_HZ    (1U << 5)
 #define CAT_DSP_BIT_NB_ON       (1U << 6)
 #define CAT_DSP_BIT_DNF_ON      (1U << 7)
+#define CAT_DSP_BIT_CONTOUR_LVL (1U << 8)
+#define CAT_DSP_BIT_CONTOUR_W   (1U << 9)
 
 typedef void (*cat_state_cb_t)(const cat_rig_state_t *state, void *user_ctx);
 

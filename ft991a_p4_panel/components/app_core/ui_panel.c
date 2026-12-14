@@ -342,8 +342,9 @@ static uint32_t  s_ameter_po_hold_until_ms = 0;
 #define QRM_PLOT_X1        956
 #define QRM_PLOT_W         (QRM_PLOT_X1 - QRM_PLOT_X0)
 #define QRM_PLOT_Y_TOP     38
+#define QRM_PLOT_Y_BASE    96
 #define QRM_PLOT_Y_BOT     212
-#define QRM_PLOT_H         (QRM_PLOT_Y_BOT - QRM_PLOT_Y_TOP)
+#define QRM_PLOT_BASE_H    (QRM_PLOT_Y_BOT - QRM_PLOT_Y_BASE)
 #define QRM_CURVE_PTS      96
 #define QRM_CONTOUR_PTS    25
 #define QRM_GRID_MAX       8
@@ -388,6 +389,8 @@ static lv_point_precise_t s_qrm_notch_pts[5];
 static lv_obj_t *s_qrm_sliders[QRM_SL_COUNT];
 static lv_obj_t *s_qrm_val_lbls[QRM_SL_COUNT];
 static lv_obj_t *s_qrm_btn_contour = NULL;
+static lv_obj_t *s_qrm_btn_ctr_dn = NULL;
+static lv_obj_t *s_qrm_btn_ctr_up = NULL;
 static lv_obj_t *s_qrm_btn_notch = NULL;
 static lv_obj_t *s_qrm_btn_nb = NULL;
 static lv_obj_t *s_qrm_btn_dnf = NULL;
@@ -405,6 +408,8 @@ static struct {
     uint8_t  width_idx;
     bool     contour_on;
     uint16_t contour_hz;
+    int8_t   contour_lvl;
+    uint8_t  contour_width;
     bool     notch_on;
     uint16_t notch_hz;
     bool     nb_on;
@@ -412,6 +417,7 @@ static struct {
     char     mode_str[12];
 } s_qrm_loc = {
     .shift_hz = 0, .width_idx = 0, .contour_on = false, .contour_hz = 1500,
+    .contour_lvl = -15, .contour_width = 10,
     .notch_on = false, .notch_hz = 1500, .nb_on = false, .dnf_on = false,
     .mode_str = "USB"
 };
@@ -419,8 +425,9 @@ static struct {
 /* Volatile SSB DSP Scissor Quick-Recall (FLAT / DSP1 / DSP2) */
 #define SCISSOR_SYNC_REQ_MASK (CAT_DSP_BIT_SHIFT | CAT_DSP_BIT_WIDTH | \
                                CAT_DSP_BIT_CONTOUR_ON | CAT_DSP_BIT_CONTOUR_HZ | \
+                               CAT_DSP_BIT_CONTOUR_LVL | \
                                CAT_DSP_BIT_NOTCH_ON | CAT_DSP_BIT_NOTCH_HZ)
-#define SCISSOR_SAVE_TMO_MS   900U
+#define SCISSOR_SAVE_TMO_MS   1100U
 #define SCISSOR_FLASH_MS      300U
 
 typedef struct {
@@ -429,6 +436,7 @@ typedef struct {
     int16_t  shift_hz;
     bool     contour_on;
     uint16_t contour_hz;
+    int8_t   contour_lvl;
     bool     notch_on;
     uint16_t notch_hz;
     bool     clar_rx_on;
@@ -2580,7 +2588,7 @@ static void qrm_update_grid_axis(bool cw_mode)
 }
 
 static float qrm_eval_response(float f_hz, float f_center, float hw, float skirt,
-                               bool contour_on, float c_hz, float c_sigma,
+                               bool contour_on, float c_hz, float c_sigma, int8_t c_lvl,
                                bool notch_on, float n_hz, float n_hw)
 {
     float dist = fabsf(f_hz - f_center);
@@ -2591,11 +2599,14 @@ static float qrm_eval_response(float f_hz, float f_center, float hw, float skirt
         gain = 1.0f - (dist - hw) / skirt;
     }
 
-    /* Menu 112 (-15) / Menu 113 (Width 10): deep, wide downward Contour dip */
-    if (contour_on && gain > 0.02f) {
+    /* EX112 (-40..+20 dB) & EX113 (Q width 01..11): symmetric boost (+15) and cut (-15) */
+    if (contour_on && gain > 0.02f && c_lvl != 0) {
         float d = (f_hz - c_hz) / c_sigma;
-        float dip = 0.64f * expf(-0.5f * d * d);
-        gain *= (1.0f - dip);
+        float shape = expf(-0.5f * d * d);
+        float delta = (float)c_lvl * 0.025f;
+        if (delta >  0.50f) delta =  0.50f;
+        if (delta < -0.95f) delta = -0.95f;
+        gain *= (1.0f + delta * shape);
     }
 
     /* Menu 114 (WIDE): sharp, deep crimson V-notch slicing to the floor */
@@ -2608,7 +2619,7 @@ static float qrm_eval_response(float f_hz, float f_center, float hw, float skirt
     }
 
     if (gain < 0.0f) gain = 0.0f;
-    if (gain > 1.0f) gain = 1.0f;
+    if (gain > 1.50f) gain = 1.50f;
     return gain;
 }
 
@@ -2627,34 +2638,37 @@ static void qrm_redraw_scope(void)
     float nom_ctr  = cw ? 700.0f  : 1500.0f;
     float nom_w    = cw ? 500.0f  : 2400.0f;
     float skirt    = cw ? 55.0f   : 150.0f;
-    float c_sigma  = cw ? 110.0f  : 260.0f;
+    uint8_t c_q    = (s_qrm_loc.contour_width >= 1U && s_qrm_loc.contour_width <= 11U)
+                         ? s_qrm_loc.contour_width : 10U;
+    float c_wscale = 0.16f + 0.084f * (float)c_q; /* 01=narrowest .. 10=1.0x .. 11=widest */
+    float c_sigma  = (cw ? 110.0f : 260.0f) * c_wscale;
     float n_hw     = cw ? 55.0f   : 120.0f;
 
     uint16_t cur_w_hz = cat_dsp_width_hz(s_qrm_loc.mode_str, s_qrm_loc.width_idx);
     float f_center = nom_ctr + (float)s_qrm_loc.shift_hz;
     float hw       = (float)cur_w_hz * 0.5f;
 
-    /* 1. Ghost Reference Trapezoid (nominal flat passband) */
+    /* 1. Ghost Reference Trapezoid (nominal 0 dB flat passband) */
     float g_hw = nom_w * 0.5f;
     s_qrm_ghost_pts[0].x = (lv_value_precise_t)qrm_hz_to_x(nom_ctr - g_hw - skirt, f_max);
     s_qrm_ghost_pts[0].y = QRM_PLOT_Y_BOT;
     s_qrm_ghost_pts[1].x = (lv_value_precise_t)qrm_hz_to_x(nom_ctr - g_hw, f_max);
-    s_qrm_ghost_pts[1].y = QRM_PLOT_Y_TOP;
+    s_qrm_ghost_pts[1].y = QRM_PLOT_Y_BASE;
     s_qrm_ghost_pts[2].x = (lv_value_precise_t)qrm_hz_to_x(nom_ctr + g_hw, f_max);
-    s_qrm_ghost_pts[2].y = QRM_PLOT_Y_TOP;
+    s_qrm_ghost_pts[2].y = QRM_PLOT_Y_BASE;
     s_qrm_ghost_pts[3].x = (lv_value_precise_t)qrm_hz_to_x(nom_ctr + g_hw + skirt, f_max);
     s_qrm_ghost_pts[3].y = QRM_PLOT_Y_BOT;
     lv_line_set_points(s_qrm_ghost_line, s_qrm_ghost_pts, 4);
 
-    /* 2. Translucent Active Passband Fill */
+    /* 2. Translucent Active Passband Fill (0 dB reference height) */
     float x_lo = qrm_hz_to_x(f_center - hw, f_max);
     float x_hi = qrm_hz_to_x(f_center + hw, f_max);
     int fill_w = (int)(x_hi - x_lo);
     if (fill_w < 4) fill_w = 4;
     if (s_qrm_pb_fill) {
         if (if_ok) {
-            lv_obj_set_pos(s_qrm_pb_fill, (int)x_lo, QRM_PLOT_Y_TOP);
-            lv_obj_set_size(s_qrm_pb_fill, fill_w, QRM_PLOT_H);
+            lv_obj_set_pos(s_qrm_pb_fill, (int)x_lo, QRM_PLOT_Y_BASE);
+            lv_obj_set_size(s_qrm_pb_fill, fill_w, QRM_PLOT_BASE_H);
             lv_obj_remove_flag(s_qrm_pb_fill, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_qrm_pb_fill, LV_OBJ_FLAG_HIDDEN);
@@ -2666,17 +2680,17 @@ static void qrm_redraw_scope(void)
         float t = (float)i / (float)(QRM_CURVE_PTS - 1);
         float f = t * f_max;
         float g = if_ok ? qrm_eval_response(f, f_center, hw, skirt,
-                                            s_qrm_loc.contour_on, (float)s_qrm_loc.contour_hz, c_sigma,
+                                            s_qrm_loc.contour_on, (float)s_qrm_loc.contour_hz, c_sigma, s_qrm_loc.contour_lvl,
                                             s_qrm_loc.notch_on, (float)s_qrm_loc.notch_hz, n_hw)
                         : 0.0f;
         s_qrm_curve_pts[i].x = (lv_value_precise_t)(QRM_PLOT_X0 + t * (float)QRM_PLOT_W);
-        s_qrm_curve_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_H);
+        s_qrm_curve_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_BASE_H);
     }
     lv_line_set_points(s_qrm_curve_line, s_qrm_curve_pts, QRM_CURVE_PTS);
     if (if_ok) lv_obj_remove_flag(s_qrm_curve_line, LV_OBJ_FLAG_HIDDEN);
     else       lv_obj_add_flag(s_qrm_curve_line, LV_OBJ_FLAG_HIDDEN);
 
-    /* 4. Glowing Amber Contour Dip Overlay (Menu 112 -15 / Menu 113 W10) */
+    /* 4. Glowing Amber Contour Boost/Dip Overlay (EX112 level / EX113 width) */
     if (s_qrm_contour_line) {
         if (if_ok && s_qrm_loc.contour_on) {
             float span = c_sigma * 2.2f;
@@ -2685,10 +2699,10 @@ static void qrm_redraw_scope(void)
             for (int i = 0; i < QRM_CONTOUR_PTS; i++) {
                 float f = f0 + ((float)i / (float)(QRM_CONTOUR_PTS - 1)) * (f1 - f0);
                 float g = qrm_eval_response(f, f_center, hw, skirt,
-                                            true, (float)s_qrm_loc.contour_hz, c_sigma,
+                                            true, (float)s_qrm_loc.contour_hz, c_sigma, s_qrm_loc.contour_lvl,
                                             false, 0.0f, 1.0f);
                 s_qrm_contour_pts[i].x = (lv_value_precise_t)qrm_hz_to_x(f, f_max);
-                s_qrm_contour_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_H);
+                s_qrm_contour_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_BASE_H);
             }
             lv_line_set_points(s_qrm_contour_line, s_qrm_contour_pts, QRM_CONTOUR_PTS);
             lv_obj_remove_flag(s_qrm_contour_line, LV_OBJ_FLAG_HIDDEN);
@@ -2704,10 +2718,10 @@ static void qrm_redraw_scope(void)
             float f_pts[5] = { nf - n_hw, nf - n_hw * 0.45f, nf, nf + n_hw * 0.45f, nf + n_hw };
             for (int i = 0; i < 5; i++) {
                 float g = qrm_eval_response(f_pts[i], f_center, hw, skirt,
-                                            s_qrm_loc.contour_on, (float)s_qrm_loc.contour_hz, c_sigma,
+                                            s_qrm_loc.contour_on, (float)s_qrm_loc.contour_hz, c_sigma, s_qrm_loc.contour_lvl,
                                             true, nf, n_hw);
                 s_qrm_notch_pts[i].x = (lv_value_precise_t)qrm_hz_to_x(f_pts[i], f_max);
-                s_qrm_notch_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_H);
+                s_qrm_notch_pts[i].y = (lv_value_precise_t)(QRM_PLOT_Y_BOT - g * (float)QRM_PLOT_BASE_H);
             }
             lv_line_set_points(s_qrm_notch_line, s_qrm_notch_pts, 5);
             lv_obj_remove_flag(s_qrm_notch_line, LV_OBJ_FLAG_HIDDEN);
@@ -2786,10 +2800,15 @@ static void qrm_refresh_controls(void)
         lv_label_set_text_fmt(s_qrm_val_lbls[QRM_SL_WIDTH], "%u Hz", (unsigned)whz);
     }
     lv_label_set_text_fmt(s_qrm_val_lbls[QRM_SL_SHIFT],   "%+d Hz", (int)s_qrm_loc.shift_hz);
-    lv_label_set_text_fmt(s_qrm_val_lbls[QRM_SL_CONTOUR], "%u Hz",  (unsigned)s_qrm_loc.contour_hz);
+    lv_label_set_text_fmt(s_qrm_val_lbls[QRM_SL_CONTOUR], "%u Hz (%+d W%u)",
+                          (unsigned)s_qrm_loc.contour_hz,
+                          (int)s_qrm_loc.contour_lvl,
+                          (unsigned)s_qrm_loc.contour_width);
     lv_label_set_text_fmt(s_qrm_val_lbls[QRM_SL_NOTCH],   "%u Hz",  (unsigned)s_qrm_loc.notch_hz);
 
-    qrm_style_toggle(s_qrm_btn_contour, s_qrm_loc.contour_on, 0x3D2B00, 0xFFB300);
+    qrm_style_toggle(s_qrm_btn_contour, s_qrm_loc.contour_on,      0x3D2B00, 0xFFB300);
+    qrm_style_toggle(s_qrm_btn_ctr_dn,  s_qrm_loc.contour_lvl < 0, 0x3D2B00, 0xFFB300);
+    qrm_style_toggle(s_qrm_btn_ctr_up,  s_qrm_loc.contour_lvl > 0, 0x0B291B, 0x00E676);
     qrm_style_toggle(s_qrm_btn_notch,   s_qrm_loc.notch_on,   0x421418, 0xFF3B30);
     qrm_style_toggle(s_qrm_btn_nb,      s_qrm_loc.nb_on,      0x3D2B00, 0xFFB300);
     qrm_style_toggle(s_qrm_btn_dnf,     s_qrm_loc.dnf_on,     0x421418, 0xFF5252);
@@ -2826,6 +2845,14 @@ static void qrm_sync_from_rig(const cat_rig_state_t *st)
     }
     if (m & CAT_DSP_BIT_CONTOUR_ON) {
         s_qrm_loc.contour_on = st->dsp_contour_on;
+        changed = true;
+    }
+    if (m & CAT_DSP_BIT_CONTOUR_LVL) {
+        s_qrm_loc.contour_lvl = st->dsp_contour_lvl;
+        changed = true;
+    }
+    if (m & CAT_DSP_BIT_CONTOUR_W) {
+        s_qrm_loc.contour_width = st->dsp_contour_width;
         changed = true;
     }
     if (m & CAT_DSP_BIT_NOTCH_ON) {
@@ -2939,6 +2966,21 @@ static void qrm_toggle_event_cb(lv_event_t *e)
     qrm_redraw_scope();
 }
 
+static void qrm_contour_lvl_cb(lv_event_t *e)
+{
+    int8_t lvl = (int8_t)(intptr_t)lv_event_get_user_data(e);
+    s_qrm_loc.contour_lvl = lvl;
+    s_qrm_loc.contour_on  = true;
+    char cmd[24];
+    char sign = (lvl < 0) ? '-' : '+';
+    unsigned mag = (unsigned)((lvl < 0) ? -lvl : lvl);
+    snprintf(cmd, sizeof(cmd), "EX112%c%02u;CO000001;", sign, mag);
+    if (s_tx_cb) s_tx_cb(cmd);
+    else cat_engine_send_cmd(cmd);
+    qrm_refresh_controls();
+    qrm_redraw_scope();
+}
+
 static void qrm_preset_event_cb(lv_event_t *e)
 {
     int preset = (int)(intptr_t)lv_event_get_user_data(e);
@@ -3036,6 +3078,7 @@ static void scissor_commit_save(const cat_rig_state_t *st, uint32_t now_ms)
         dst->shift_hz       = st->dsp_shift_hz;
         dst->contour_on     = st->dsp_contour_on;
         dst->contour_hz     = st->dsp_contour_hz;
+        dst->contour_lvl    = st->dsp_contour_lvl;
         dst->notch_on       = st->dsp_notch_on;
         dst->notch_hz       = st->dsp_notch_hz;
         dst->clar_rx_on     = st->clar_rx_on;
@@ -3045,6 +3088,7 @@ static void scissor_commit_save(const cat_rig_state_t *st, uint32_t now_ms)
         dst->shift_hz       = s_qrm_loc.shift_hz;
         dst->contour_on     = s_qrm_loc.contour_on;
         dst->contour_hz     = s_qrm_loc.contour_hz;
+        dst->contour_lvl    = s_qrm_loc.contour_lvl;
         dst->notch_on       = s_qrm_loc.notch_on;
         dst->notch_hz       = s_qrm_loc.notch_hz;
         dst->clar_rx_on     = st ? st->clar_rx_on : false;
@@ -3082,6 +3126,12 @@ static void scissor_apply_slot(uint8_t slot)
         if (chz < 10U)   chz = 10U;
         if (chz > 3200U) chz = 3200U;
 
+        int8_t clvl = p->contour_lvl;
+        if (clvl < -40) clvl = -40;
+        if (clvl >  20) clvl =  20;
+        char     cl_sign = (clvl < 0) ? '-' : '+';
+        unsigned cl_abs  = (unsigned)((clvl < 0) ? -clvl : clvl);
+
         uint16_t nhz = p->notch_hz;
         if (nhz < 10U)   nhz = 10U;
         if (nhz > 3200U) nhz = 3200U;
@@ -3103,18 +3153,20 @@ static void scissor_apply_slot(uint8_t slot)
         }
 
         snprintf(cmd, sizeof(cmd),
-                 "IS0%c%04u;NA00;SH0%02u;CO00%04u;CO01%04u;BP00%03u;BP01%03u;%s",
+                 "IS0%c%04u;NA00;SH0%02u;EX112%c%02u;CO00%04u;CO01%04u;BP00%03u;BP01%03u;%s",
                  sh_sign, sh_abs, (unsigned)widx,
+                 cl_sign, cl_abs,
                  p->contour_on ? 1U : 0U, (unsigned)chz,
                  p->notch_on ? 1U : 0U, (unsigned)(nhz / 10U),
                  clar_seg);
 
-        s_qrm_loc.shift_hz   = sh;
-        s_qrm_loc.width_idx  = widx;
-        s_qrm_loc.contour_on = p->contour_on;
-        s_qrm_loc.contour_hz = chz;
-        s_qrm_loc.notch_on   = p->notch_on;
-        s_qrm_loc.notch_hz   = nhz;
+        s_qrm_loc.shift_hz    = sh;
+        s_qrm_loc.width_idx   = widx;
+        s_qrm_loc.contour_on  = p->contour_on;
+        s_qrm_loc.contour_hz  = chz;
+        s_qrm_loc.contour_lvl = clvl;
+        s_qrm_loc.notch_on    = p->notch_on;
+        s_qrm_loc.notch_hz    = nhz;
     }
 
     if (s_tx_cb) s_tx_cb(cmd);
@@ -3211,8 +3263,11 @@ static void set_qrm_overlay(bool open)
             snprintf(s_qrm_loc.mode_str, sizeof(s_qrm_loc.mode_str), "%s", st->mode_str);
             s_qrm_loc.width_idx  = st->dsp_width_idx;
             s_qrm_loc.shift_hz   = st->dsp_shift_hz;
-            s_qrm_loc.contour_on = st->dsp_contour_on;
-            s_qrm_loc.contour_hz = st->dsp_contour_hz;
+            s_qrm_loc.contour_on    = st->dsp_contour_on;
+            s_qrm_loc.contour_hz    = st->dsp_contour_hz;
+            s_qrm_loc.contour_lvl   = st->dsp_contour_lvl;
+            s_qrm_loc.contour_width = (st->dsp_contour_width >= 1U && st->dsp_contour_width <= 11U)
+                                          ? st->dsp_contour_width : 10U;
             s_qrm_loc.notch_on   = st->dsp_notch_on;
             s_qrm_loc.notch_hz   = st->dsp_notch_hz;
             s_qrm_loc.nb_on      = st->dsp_nb_on;
@@ -3452,7 +3507,32 @@ static void build_qrm_console_overlay(lv_obj_t *scr)
     qrm_create_slider_card(s_qrm_cont,   8, 250, "IF WIDTH (SH)",  QRM_SL_WIDTH,    0,  21, 0x00E676, false, -1, NULL);
     qrm_create_slider_card(s_qrm_cont,   8, 328, "IF SHIFT (IS)",  QRM_SL_SHIFT,  -60,  60, 0x00E5FF, true,  -1, NULL);
 
-    qrm_create_slider_card(s_qrm_cont, 508, 250, "CONTOUR",        QRM_SL_CONTOUR,  1, 320, 0xFFB300, false,  0, &s_qrm_btn_contour);
+    lv_obj_t *ctr_card = qrm_create_slider_card(s_qrm_cont, 508, 250, "CONTOUR", QRM_SL_CONTOUR, 1, 320, 0xFFB300, false, 0, &s_qrm_btn_contour);
+    {
+        static const struct { const char *sym; int8_t lvl; int x; } k_ctr_btns[2] = {
+            { LV_SYMBOL_DOWN, -15, 136 },
+            { LV_SYMBOL_UP,    15, 176 },
+        };
+        lv_obj_t **ptrs[2] = { &s_qrm_btn_ctr_dn, &s_qrm_btn_ctr_up };
+        for (int i = 0; i < 2; i++) {
+            lv_obj_t *cb = lv_button_create(ctr_card);
+            lv_obj_set_size(cb, 34, 28);
+            lv_obj_set_pos(cb, k_ctr_btns[i].x, 6);
+            lv_obj_set_style_radius(cb, 6, 0);
+            lv_obj_set_style_bg_color(cb, lv_color_hex(0x171D28), 0);
+            lv_obj_set_style_border_width(cb, 1, 0);
+            lv_obj_set_style_border_color(cb, lv_color_hex(0x2F3A4D), 0);
+            lv_obj_set_style_pad_all(cb, 0, 0);
+            lv_obj_add_event_cb(cb, qrm_contour_lvl_cb, LV_EVENT_CLICKED,
+                                (void *)(intptr_t)k_ctr_btns[i].lvl);
+            lv_obj_t *cl = lv_label_create(cb);
+            lv_label_set_text(cl, k_ctr_btns[i].sym);
+            lv_obj_set_style_text_color(cl, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_text_font(cl, UI_FONT_14, 0);
+            lv_obj_center(cl);
+            *ptrs[i] = cb;
+        }
+    }
     qrm_create_slider_card(s_qrm_cont, 508, 328, "MAN NOTCH",      QRM_SL_NOTCH,    1, 320, 0xFF3B30, false,  1, &s_qrm_btn_notch);
 
     /* 3. Bottom Bench Bezel (6 Illuminated Buttons: FLAT, Preset 1, Preset 2, NB, DNF, BACK) */

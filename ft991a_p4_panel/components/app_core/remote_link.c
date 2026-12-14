@@ -644,6 +644,9 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
     memcpy(out + 36, st->mode_str, 12);
     memcpy(out + 48, st->op_mode_str, 12);
     memcpy(out + 60, st->mem_name, 16);
+    out[76] = (uint8_t)st->dsp_contour_lvl;
+    out[77] = (st->dsp_contour_width >= 1U && st->dsp_contour_width <= 11U)
+                  ? st->dsp_contour_width : 10U;
 }
 
 static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *st)
@@ -697,6 +700,18 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
     st->op_mode_str[11] = '\0';
     memcpy(st->mem_name, in + 60, 15);
     st->mem_name[15] = '\0';
+    if (in[77] == 0U) {
+        st->dsp_contour_lvl   = -15;
+        st->dsp_contour_width = 10U;
+    } else {
+        int8_t lvl = (int8_t)in[76];
+        if (lvl < -40) lvl = -40;
+        if (lvl >  20) lvl =  20;
+        uint8_t w = in[77];
+        if (w > 11U) w = 11U;
+        st->dsp_contour_lvl   = lvl;
+        st->dsp_contour_width = w;
+    }
 }
 
 static void pack_amp_state(const amp_status_t *st, uint8_t out[RL_AMP_WIRE_SZ])

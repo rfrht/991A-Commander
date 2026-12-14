@@ -910,6 +910,20 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         } else if (strncmp(frame, "BC0", 3) == 0 && len >= 4) {
             s_cat.state.dsp_dnf_on = (frame[3] == '1');
             s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_DNF_ON;
+        } else if (strncmp(frame, "EX112", 5) == 0 && len >= 8) {
+            int sign = (frame[5] == '-') ? -1 : 1;
+            int val = (int)parse_n_digits(frame + 6, 2);
+            int lvl = sign * val;
+            if (lvl < -40) lvl = -40;
+            if (lvl >  20) lvl =  20;
+            s_cat.state.dsp_contour_lvl = (int8_t)lvl;
+            s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_CONTOUR_LVL;
+        } else if (strncmp(frame, "EX113", 5) == 0 && len >= 7) {
+            uint32_t w = parse_n_digits(frame + 5, 2);
+            if (w < 1U)  w = 1U;
+            if (w > 11U) w = 11U;
+            s_cat.state.dsp_contour_width = (uint8_t)w;
+            s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_CONTOUR_W;
         } else if (strncmp(frame, "RT", 2) == 0 && len >= 3) {
             s_cat.state.clar_rx_on = (frame[2] == '1');
         }
@@ -938,6 +952,8 @@ void cat_engine_init(cat_tx_fn_t tx_fn, void *tx_ctx)
     s_cat.state.meter_sel = 2; /* Default PO */
     s_cat.qrm_burst_step = 255;
     s_cat.state.dsp_contour_hz = 1500;
+    s_cat.state.dsp_contour_lvl = -15;
+    s_cat.state.dsp_contour_width = 10;
     s_cat.state.dsp_notch_hz = 1500;
     snprintf(s_cat.state.mode_str, sizeof(s_cat.state.mode_str), "---");
     snprintf(s_cat.state.op_mode_str, sizeof(s_cat.state.op_mode_str), "VFO");
@@ -1320,7 +1336,7 @@ void cat_engine_tick(uint32_t now_ms)
 
     /* 4A-3. One-shot DSP/CLAR sync burst (QRM Console open, preset push, or Scissor save) */
     static const char *const k_qrm_polls[] = {
-        "IF;", "IS0;", "SH0;", "CO00;", "CO01;", "BP00;", "BP01;", "NB0;", "BC0;"
+        "IF;", "IS0;", "SH0;", "CO00;", "CO01;", "EX112;", "EX113;", "BP00;", "BP01;", "NB0;", "BC0;"
     };
     const uint8_t k_qrm_poll_cnt = (uint8_t)(sizeof(k_qrm_polls) / sizeof(k_qrm_polls[0]));
     if (s_cat.state.online &&
@@ -1501,8 +1517,10 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.dsp_rx_mask    = remote_st->dsp_rx_mask;
     s_cat.state.dsp_shift_hz   = remote_st->dsp_shift_hz;
     s_cat.state.dsp_width_idx  = remote_st->dsp_width_idx;
-    s_cat.state.dsp_contour_on = remote_st->dsp_contour_on;
-    s_cat.state.dsp_contour_hz = remote_st->dsp_contour_hz;
+    s_cat.state.dsp_contour_on    = remote_st->dsp_contour_on;
+    s_cat.state.dsp_contour_hz    = remote_st->dsp_contour_hz;
+    s_cat.state.dsp_contour_lvl   = remote_st->dsp_contour_lvl;
+    s_cat.state.dsp_contour_width = remote_st->dsp_contour_width;
     s_cat.state.dsp_notch_on   = remote_st->dsp_notch_on;
     s_cat.state.dsp_notch_hz   = remote_st->dsp_notch_hz;
     s_cat.state.dsp_nb_on      = remote_st->dsp_nb_on;
