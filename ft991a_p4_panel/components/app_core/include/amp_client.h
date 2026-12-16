@@ -35,6 +35,7 @@ typedef struct {
 
 typedef int  (*amp_ws_send_fn_t)(const uint8_t *data, size_t len, void *ctx);
 typedef void (*amp_ws_close_fn_t)(void *ctx);
+typedef bool (*amp_wake_fn_t)(void *ctx);
 typedef void (*amp_cat_tx_fn_t)(const char *cat_cmd, void *ctx);
 typedef void (*amp_state_cb_t)(const amp_status_t *st, void *ctx);
 typedef void (*amp_remote_ctrl_fn_t)(uint8_t ctrl_type, void *ctx);
@@ -42,6 +43,7 @@ typedef void (*amp_remote_ctrl_fn_t)(uint8_t ctrl_type, void *ctx);
 void amp_client_init(amp_ws_send_fn_t ws_send, void *ws_ctx,
                      amp_cat_tx_fn_t cat_tx, void *cat_ctx);
 void amp_client_set_ws_close_cb(amp_ws_close_fn_t ws_close, void *ctx);
+void amp_client_set_wake_cb(amp_wake_fn_t wake_cb, void *ctx);
 void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx);
 
 /* Called by WebSocket transport layer */
@@ -53,7 +55,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms);
 /* Periodic tick (silence watchdog + 2x disconnect flash cadence) */
 void amp_client_tick(uint32_t now_ms);
 
-/* Sends ControlLink v2 bypass.toggle (cmd = 6), or power.off (cmd = 11) to wake from Quiescent */
+/* Sends ControlLink v2 bypass.toggle (cmd = 6), or triggers wake_cb from Quiescent */
 bool amp_client_toggle_bypass(void);
 bool amp_client_toggle_power_level(void);
 /* Sends ControlLink v2 power.off (cmd = 11) to enter Quiescent soft-off */

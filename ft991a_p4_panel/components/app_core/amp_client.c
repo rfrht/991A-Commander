@@ -34,6 +34,8 @@ static struct {
     void             *ws_ctx;
     amp_ws_close_fn_t ws_close;
     void             *ws_close_ctx;
+    amp_wake_fn_t     wake_cb;
+    void             *wake_ctx;
     amp_cat_tx_fn_t   cat_tx;
     void             *cat_ctx;
     amp_state_cb_t    state_cb;
@@ -203,6 +205,12 @@ void amp_client_set_ws_close_cb(amp_ws_close_fn_t ws_close, void *ctx)
 {
     s_amp.ws_close = ws_close;
     s_amp.ws_close_ctx = ctx;
+}
+
+void amp_client_set_wake_cb(amp_wake_fn_t wake_cb, void *ctx)
+{
+    s_amp.wake_cb = wake_cb;
+    s_amp.wake_ctx = ctx;
 }
 
 void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
@@ -412,7 +420,7 @@ bool amp_client_toggle_bypass(void)
     }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
     if (s_amp.st.state == AMP_STATE_QUIESCENT) {
-        return send_sl_command(SL_CMD_POWER_OFF, 0, 0);
+        return s_amp.wake_cb ? s_amp.wake_cb(s_amp.wake_ctx) : false;
     }
     if (s_amp.st.state == AMP_STATE_STANDBY) {
         /* Immediately limit rig power (5W / 25W max) upon touching the pill */

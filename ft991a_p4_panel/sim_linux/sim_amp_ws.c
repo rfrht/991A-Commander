@@ -15,6 +15,9 @@
 #define WS_RX_BUF_SZ       4096U
 #define WS_CONNECT_TMO_MS  3000U
 #define WS_RETRY_DELAY_MS  3000U
+#define WAKE_DELAY_DOWN_MS 100U
+#define WAKE_DELAY_UP_MS   80U
+#define WAKE_DELAY_CLS_MS  150U
 
 typedef enum {
     WS_IDLE = 0,
@@ -22,6 +25,15 @@ typedef enum {
     WS_HANDSHAKE,
     WS_OPEN
 } ws_state_t;
+
+typedef enum {
+    WAKE_IDLE = 0,
+    WAKE_CONNECTING,
+    WAKE_HANDSHAKE,
+    WAKE_DELAY_DOWN,
+    WAKE_DELAY_UP,
+    WAKE_DELAY_CLOSE
+} ws_wake_state_t;
 
 static struct {
     bool       enabled;
@@ -34,6 +46,14 @@ static struct {
     uint8_t    rx[WS_RX_BUF_SZ];
     size_t     rx_len;
 } s_ws;
+
+static struct {
+    int             fd;
+    ws_wake_state_t state;
+    uint32_t        state_ms;
+    uint8_t         rx[512];
+    size_t          rx_len;
+} s_wake;
 
 static void ws_close_fd_ex(uint32_t now_ms, bool notify, bool quiet)
 {
@@ -157,10 +177,151 @@ static void ws_consume_frames(uint32_t now_ms)
     }
 }
 
+static void wake_close(void)
+{
+    if (s_wake.fd >= 0) {
+        close(s_wake.fd);
+        s_wake.fd = -1;
+    }
+    s_wake.state = WAKE_IDLE;
+    s_wake.rx_len = 0;
+}
+
+static bool wake_send_text(const char *msg)
+{
+    if (s_wake.fd < 0 || !msg) return false;
+    size_t len = strlen(msg);
+    if (len > 125U) return false;
+
+    uint8_t mask[4] = { 0x3AU, 0xC5U, 0x6EU, 0x91U };
+    uint8_t out[132];
+    out[0] = 0x81U; /* FIN + Text */
+    out[1] = (uint8_t)(0x80U | (len & 0x7FU));
+    memcpy(out + 2, mask, 4);
+    for (size_t i = 0; i < len; i++) {
+        out[6 + i] = ((uint8_t)msg[i]) ^ mask[i & 3U];
+    }
+    ssize_t w = send(s_wake.fd, out, 6U + len, MSG_NOSIGNAL);
+    return (w == (ssize_t)(6U + len));
+}
+
+static void wake_poll(uint32_t now_ms)
+{
+    if (s_wake.state == WAKE_IDLE) return;
+    if (!s_ws.enabled || s_wake.fd < 0) {
+        wake_close();
+        return;
+    }
+
+    if (s_wake.state == WAKE_CONNECTING) {
+        struct timeval tv = { 0, 0 };
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s_wake.fd, &wfds);
+        int r = select(s_wake.fd + 1, NULL, &wfds, NULL, &tv);
+        if (r > 0) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            if (getsockopt(s_wake.fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+                char req[256];
+                int n = snprintf(req, sizeof(req),
+                    "GET /ws/screen HTTP/1.1\r\n"
+                    "Host: %s\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n",
+                    s_ws.ip);
+                if (n > 0 && send(s_wake.fd, req, (size_t)n, MSG_NOSIGNAL) == (ssize_t)n) {
+                    s_wake.state = WAKE_HANDSHAKE;
+                    s_wake.state_ms = now_ms;
+                    s_wake.rx_len = 0;
+                } else {
+                    wake_close();
+                }
+            } else {
+                wake_close();
+            }
+        } else if ((now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
+            wake_close();
+        }
+        return;
+    }
+
+    if (s_wake.state == WAKE_HANDSHAKE) {
+        ssize_t n = recv(s_wake.fd, s_wake.rx + s_wake.rx_len,
+                         sizeof(s_wake.rx) - s_wake.rx_len, 0);
+        if (n > 0) {
+            s_wake.rx_len += (size_t)n;
+            for (size_t i = 0; i + 3 < s_wake.rx_len; i++) {
+                if (s_wake.rx[i] == '\r' && s_wake.rx[i + 1] == '\n' &&
+                    s_wake.rx[i + 2] == '\r' && s_wake.rx[i + 3] == '\n') {
+                    size_t hdr_len = i + 4;
+                    if (hdr_len >= 12 && memcmp(s_wake.rx, "HTTP/1.1 101", 12) == 0) {
+                        s_wake.state = WAKE_DELAY_DOWN;
+                        s_wake.state_ms = now_ms;
+                        s_wake.rx_len = 0;
+                    } else {
+                        wake_close();
+                    }
+                    return;
+                }
+            }
+            if (s_wake.rx_len >= sizeof(s_wake.rx)) {
+                wake_close();
+            }
+        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            wake_close();
+        } else if ((now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
+            wake_close();
+        }
+        return;
+    }
+
+    /* Non-blockingly drain any incoming screen tiles/JSON while waiting */
+    for (int iter = 0; iter < 4; iter++) {
+        ssize_t n = recv(s_wake.fd, s_wake.rx, sizeof(s_wake.rx), 0);
+        if (n > 0) continue;
+        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            wake_close();
+            return;
+        }
+        break;
+    }
+
+    if (s_wake.state == WAKE_DELAY_DOWN) {
+        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_DOWN_MS) {
+            if (wake_send_text("touch:d:240:160")) {
+                s_wake.state = WAKE_DELAY_UP;
+                s_wake.state_ms = now_ms;
+            } else {
+                wake_close();
+            }
+        }
+    } else if (s_wake.state == WAKE_DELAY_UP) {
+        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_UP_MS) {
+            if (wake_send_text("touch:u:240:160")) {
+                s_wake.state = WAKE_DELAY_CLOSE;
+                s_wake.state_ms = now_ms;
+            } else {
+                wake_close();
+            }
+        }
+    } else if (s_wake.state == WAKE_DELAY_CLOSE) {
+        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_CLS_MS) {
+            uint8_t cls[6] = { 0x88U, 0x80U, 0, 0, 0, 0 };
+            (void)send(s_wake.fd, cls, sizeof(cls), MSG_NOSIGNAL);
+            wake_close();
+        }
+    }
+}
+
 void sim_amp_ws_init(void)
 {
     memset(&s_ws, 0, sizeof(s_ws));
     s_ws.fd = -1;
+    memset(&s_wake, 0, sizeof(s_wake));
+    s_wake.fd = -1;
 }
 
 void sim_amp_ws_configure(bool enabled, const char *ip)
@@ -170,6 +331,7 @@ void sim_amp_ws_configure(bool enabled, const char *ip)
     s_ws.enabled = enabled;
     snprintf(s_ws.ip, sizeof(s_ws.ip), "%s", safe_ip);
     if (changed) {
+        wake_close();
         ws_close_fd_ex(s_ws.last_now_ms, true, !enabled);
         s_ws.next_retry_ms = s_ws.last_now_ms;
     }
@@ -179,9 +341,12 @@ void sim_amp_ws_poll(uint32_t now_ms)
 {
     s_ws.last_now_ms = now_ms;
     if (!s_ws.enabled) {
+        wake_close();
         if (s_ws.fd >= 0) ws_close_fd_ex(now_ms, true, true);
         return;
     }
+
+    wake_poll(now_ms);
 
     if (s_ws.state == WS_IDLE) {
         if ((int32_t)(now_ms - s_ws.next_retry_ms) >= 0) {
@@ -260,6 +425,42 @@ int sim_amp_ws_send_bin(const uint8_t *data, size_t len, void *ctx)
     }
     ssize_t w = send(s_ws.fd, out, 6U + len, MSG_NOSIGNAL);
     return (w == (ssize_t)(6U + len)) ? 0 : -1;
+}
+
+bool sim_amp_ws_wake_screen(void *ctx)
+{
+    (void)ctx;
+    if (!s_ws.enabled || s_ws.ip[0] == '\0' || s_wake.state != WAKE_IDLE) {
+        return false;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(80);
+    if (inet_pton(AF_INET, s_ws.ip, &addr.sin_addr) != 1) {
+        return false;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return false;
+    }
+
+    s_wake.fd = fd;
+    s_wake.state = WAKE_CONNECTING;
+    s_wake.state_ms = s_ws.last_now_ms;
+    s_wake.rx_len = 0;
+    printf("[AMP WS] Waking screen via ws://%s/ws/screen\n", s_ws.ip);
+    fflush(stdout);
+    return true;
 }
 
 void sim_amp_ws_force_close(void *ctx)

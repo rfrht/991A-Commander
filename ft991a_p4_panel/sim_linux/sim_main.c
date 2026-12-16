@@ -359,6 +359,7 @@ int main(int argc, char **argv)
     sim_amp_ws_init();
     amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
     amp_client_set_ws_close_cb(sim_amp_ws_force_close, NULL);
+    amp_client_set_wake_cb(sim_amp_ws_wake_screen, NULL);
     amp_client_set_remote_ctrl_cb(on_sim_amp_remote_ctrl, NULL);
     amp_client_set_state_cb(on_amp_state_changed, NULL);
 
