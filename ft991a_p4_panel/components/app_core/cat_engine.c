@@ -443,6 +443,8 @@ static void dvs_fire_channel(uint32_t now_ms)
     s_cat.dvs_phase_ms = now_ms;
     s_cat.state.dvs_in_tx = true;
     s_cat.state.dvs_rem_sec = s_cat.dvs_pause_sec;
+    s_cat.state.dsp_rx_mask = 0;
+    notify_state();
     send_raw_internal(cmd, true);
 }
 
@@ -458,16 +460,18 @@ void cat_engine_dvs_stop(void)
     s_cat.state.dvs_bank = -1;
     s_cat.state.dvs_btn = -1;
     s_cat.state.dvs_in_tx = false;
+    s_cat.state.dvs_mute_tx = false;
     s_cat.state.dvs_rem_sec = 0;
     s_cat.dvs_phase = DVS_PHASE_IDLE;
     send_raw_internal("PB00;", true);
     notify_state();
 }
 
-void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause_sec)
+void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause_sec, bool mute_tx)
 {
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        uint32_t packed = (((uint32_t)(bank_idx & 0xFF)) << 16) |
+        uint32_t packed = (((uint32_t)(mute_tx ? 1U : 0U)) << 24) |
+                          (((uint32_t)(bank_idx & 0xFF)) << 16) |
                           (((uint32_t)(btn_idx & 0xFF)) << 8) |
                           ((uint32_t)(ch & 0xFF));
         s_cat.remote_ctrl_cb(6U, packed, (uint32_t)pause_sec, s_cat.remote_ctrl_ctx);
@@ -491,9 +495,9 @@ void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause
     s_cat.state.dvs_bank = (int8_t)bank_idx;
     s_cat.state.dvs_btn = (int8_t)btn_idx;
     s_cat.state.dvs_ch = ch;
+    s_cat.state.dvs_mute_tx = mute_tx;
     s_cat.dvs_pause_sec = pause_sec;
     dvs_fire_channel(s_cat.last_now_ms);
-    notify_state();
 }
 
 void cat_engine_reset_swr_trip(void)
@@ -592,12 +596,13 @@ void cat_engine_set_tx_meter_sel(uint8_t ms_code)
 
 void cat_engine_set_qrm_console_mode(bool enable)
 {
+    if (enable) {
+        s_cat.qrm_burst_step = 0;
+    }
     if (s_cat.state.qrm_console_mode == enable) return;
     s_cat.state.qrm_console_mode = enable;
     s_cat.state.dsp_rx_mask = 0;
-    if (enable) {
-        s_cat.qrm_burst_step = 0;
-    } else {
+    if (!enable) {
         s_cat.qrm_burst_step = 255;
     }
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
@@ -627,6 +632,7 @@ static void trigger_high_swr_disarm(uint16_t swr10, uint32_t now_ms)
         s_cat.state.dvs_bank = -1;
         s_cat.state.dvs_btn = -1;
         s_cat.state.dvs_in_tx = false;
+        s_cat.state.dvs_mute_tx = false;
         s_cat.state.dvs_rem_sec = 0;
         s_cat.dvs_phase = DVS_PHASE_IDLE;
         send_raw_internal("PB00;", false);
@@ -1489,6 +1495,7 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.dvs_btn        = remote_st->dvs_btn;
     s_cat.state.dvs_ch         = remote_st->dvs_ch;
     s_cat.state.dvs_in_tx      = remote_st->dvs_in_tx;
+    s_cat.state.dvs_mute_tx    = remote_st->dvs_mute_tx;
     s_cat.state.dvs_rem_sec    = remote_st->dvs_rem_sec;
 
     s_cat.state.po_raw         = remote_st->po_raw;

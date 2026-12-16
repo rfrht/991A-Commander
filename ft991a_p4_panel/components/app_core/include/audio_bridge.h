@@ -27,6 +27,8 @@ void     audio_bridge_rx_push(const int16_t *pcm, size_t frames);
 void     audio_bridge_rx_pull(int16_t *pcm_out, size_t frames);
 void     audio_bridge_set_rx_gain_pct(uint16_t pct);
 uint16_t audio_bridge_get_rx_gain_pct(void);
+void     audio_bridge_set_rx_mute(bool mute);
+bool     audio_bridge_get_rx_mute(void);
 
 /* TX path: Sennheiser SC-60 capture -> FT-991A CODEC playback (always live for VOX) */
 void audio_bridge_tx_push(const int16_t *pcm, size_t frames);

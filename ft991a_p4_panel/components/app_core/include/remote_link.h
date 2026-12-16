@@ -78,7 +78,7 @@ typedef void (*remote_scope_hw_cb_t)(bool active, uint32_t if_hz, uint32_t sampl
 #define REMOTE_CTRL_QRM_CONSOLE    3U /* arg0 = enable (0/1) */
 #define REMOTE_CTRL_QRM_SYNC       4U /* no args */
 #define REMOTE_CTRL_SWR_RESET      5U /* no args */
-#define REMOTE_CTRL_DVS_TOGGLE     6U /* arg0 = (bank<<16)|(btn<<8)|ch, arg1 = pause_sec */
+#define REMOTE_CTRL_DVS_TOGGLE     6U /* arg0 = (mute<<24)|(bank<<16)|(btn<<8)|ch, arg1 = pause_sec */
 #define REMOTE_CTRL_DVS_STOP       7U /* no args */
 #define REMOTE_CTRL_AMP_BYPASS     8U /* no args */
 #define REMOTE_CTRL_AMP_PWR_LVL    9U /* no args */

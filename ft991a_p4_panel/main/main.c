@@ -14,6 +14,7 @@
 #include "nvs_flash.h"
 
 #include "amp_client.h"
+#include "audio_bridge.h"
 #include "btn_store.h"
 #include "cat_engine.h"
 #include "panel_json.h"
@@ -286,10 +287,19 @@ static void on_esp_cat_rx_frame(const char *frame, size_t len, void *user_ctx)
     remote_link_on_local_cat_frame(frame, len);
 }
 
+static void update_dvs_rx_mute(const cat_rig_state_t *st)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    bool mute = (cfg->remote.role != REMOTE_ROLE_CLIENT) &&
+                st && st->online && st->dvs_in_tx && st->dvs_mute_tx;
+    audio_bridge_set_rx_mute(mute);
+}
+
 static void on_esp_remote_cfg_changed(void)
 {
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+    update_dvs_rx_mute(cat_engine_get_state());
     if (s_state_lock) {
         xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
     }
@@ -302,6 +312,7 @@ static void on_esp_remote_cfg_changed(void)
 static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    update_dvs_rx_mute(st);
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     remote_link_on_local_rig_state(st, now_ms);
     ui_panel_update_rig_state(st);
@@ -385,6 +396,7 @@ void app_main(void)
             if (ok) {
                 panel_json_save_file(CFG_JSON_PATH);
                 remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+                update_dvs_rx_mute(cat_engine_get_state());
                 ui_panel_reload_all();
             }
             s_pending_cfg_ok   = ok;

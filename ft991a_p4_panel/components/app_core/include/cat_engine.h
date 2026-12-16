@@ -36,6 +36,7 @@ typedef struct {
     int8_t          dvs_btn;
     uint8_t         dvs_ch;
     bool            dvs_in_tx;
+    bool            dvs_mute_tx;
     uint16_t        dvs_rem_sec;
 
     /* Live TX RF telemetry (raw 0..255 from RM5/RM6/RM4 + 2s peak hold) */
@@ -106,7 +107,7 @@ int  cat_engine_send_cmd(const char *cmd);
 void cat_engine_rx_bytes(const uint8_t *buf, size_t len, uint32_t now_ms);
 void cat_engine_tick(uint32_t now_ms);
 
-void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause_sec);
+void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause_sec, bool mute_tx);
 void cat_engine_dvs_stop(void);
 void cat_engine_rev_toggle(void);
 void cat_engine_rev_cancel(void);

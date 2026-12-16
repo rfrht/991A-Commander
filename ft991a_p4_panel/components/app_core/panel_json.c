@@ -42,6 +42,7 @@ static cJSON *serialize_btn_json(const cat_btn_t *btn, bool is_tx)
     if (!is_tx) {
         cJSON_AddNumberToObject(obj, "dvs_ch", (double)(btn->dvs_channel ? btn->dvs_channel : 1));
         cJSON_AddNumberToObject(obj, "dvs_sec", (double)btn->dvs_pause_sec);
+        cJSON_AddBoolToObject(obj, "dvs_mute", btn->dvs_mute_tx);
     }
 
     cJSON *st_arr = cJSON_AddArrayToObject(obj, "states");
@@ -105,6 +106,9 @@ static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
         if (cJSON_IsNumber(j_dsec) && j_dsec->valuedouble >= 0) {
             btn->dvs_pause_sec = (uint16_t)j_dsec->valuedouble;
         }
+
+        const cJSON *j_dmute = cJSON_GetObjectItemCaseSensitive(obj, "dvs_mute");
+        btn->dvs_mute_tx = cJSON_IsBool(j_dmute) ? cJSON_IsTrue(j_dmute) : false;
     }
 
     const cJSON *st_arr = cJSON_GetObjectItemCaseSensitive(obj, "states");

@@ -1173,7 +1173,8 @@ static void btn_event_cb(lv_event_t *e)
 
     if (btn->type == BTN_TYPE_DVS) {
         cat_engine_dvs_toggle(btn_store_get_active_bank(), idx,
-                              btn->dvs_channel, btn->dvs_pause_sec);
+                              btn->dvs_channel, btn->dvs_pause_sec,
+                              btn->dvs_mute_tx);
         refresh_button_visuals();
         return;
     }

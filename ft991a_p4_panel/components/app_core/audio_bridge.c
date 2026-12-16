@@ -25,9 +25,10 @@ typedef int ab_mutex_t;
 #endif
 
 /* 16384 stereo frames (~341 ms @ 48 kHz); target fill = 2048 frames (~42.6 ms) */
-#define AB_RING_FRAMES     16384U
-#define AB_RING_MASK       (AB_RING_FRAMES - 1U)
-#define AB_TARGET_FILL     2048U
+#define AB_RING_FRAMES       16384U
+#define AB_RING_MASK         (AB_RING_FRAMES - 1U)
+#define AB_TARGET_FILL       2048U
+#define AB_ZERO_CHUNK_FRAMES 256U
 
 typedef struct {
     ab_mutex_t lock;
@@ -44,6 +45,8 @@ static ab_stream_t s_rx;
 static ab_stream_t s_tx;
 static bool s_inited = false;
 static volatile uint16_t s_rx_gain_pct = AUDIO_BRIDGE_RX_GAIN_DEFAULT_PCT;
+static volatile bool     s_rx_muted = false;
+static const int16_t     s_zero_pcm[AB_ZERO_CHUNK_FRAMES * AUDIO_BRIDGE_CHANNELS];
 static audio_bridge_tap_cb_t s_rx_tap_cb = NULL;
 static void                 *s_rx_tap_ctx = NULL;
 static audio_bridge_tap_cb_t s_tx_tap_cb = NULL;
@@ -155,10 +158,27 @@ void audio_bridge_reset(void)
 void audio_bridge_rx_push(const int16_t *pcm, size_t frames)
 {
     if (!s_inited) audio_bridge_init();
-    stream_push(&s_rx, pcm, frames);
+    if (!pcm || frames == 0) return;
+
     audio_bridge_tap_cb_t cb = s_rx_tap_cb;
-    if (cb && pcm && frames > 0) {
-        cb(pcm, frames, s_rx_tap_ctx);
+    void *ctx = s_rx_tap_ctx;
+
+    if (s_rx_muted) {
+        size_t rem = frames;
+        while (rem > 0) {
+            size_t chunk = (rem > AB_ZERO_CHUNK_FRAMES) ? AB_ZERO_CHUNK_FRAMES : rem;
+            stream_push(&s_rx, s_zero_pcm, chunk);
+            if (cb) {
+                cb(s_zero_pcm, chunk, ctx);
+            }
+            rem -= chunk;
+        }
+        return;
+    }
+
+    stream_push(&s_rx, pcm, frames);
+    if (cb) {
+        cb(pcm, frames, ctx);
     }
 }
 
@@ -196,6 +216,16 @@ void audio_bridge_set_rx_gain_pct(uint16_t pct)
 uint16_t audio_bridge_get_rx_gain_pct(void)
 {
     return s_rx_gain_pct;
+}
+
+void audio_bridge_set_rx_mute(bool mute)
+{
+    s_rx_muted = mute;
+}
+
+bool audio_bridge_get_rx_mute(void)
+{
+    return s_rx_muted;
 }
 
 void audio_bridge_tx_push(const int16_t *pcm, size_t frames)

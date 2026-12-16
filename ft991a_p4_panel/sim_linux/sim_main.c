@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <SDL2/SDL.h>
 #include "lvgl.h"
+#include "audio_bridge.h"
 #include "btn_store.h"
 #include "cat_engine.h"
 #include "panel_json.h"
@@ -136,9 +137,18 @@ static void on_ui_btn_cat_tx(const char *cat_cmd)
     cat_engine_send_cmd(cat_cmd);
 }
 
+static void update_dvs_rx_mute(const cat_rig_state_t *st)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    bool mute = (cfg->remote.role != REMOTE_ROLE_CLIENT) &&
+                st && st->online && st->dvs_in_tx && st->dvs_mute_tx;
+    audio_bridge_set_rx_mute(mute);
+}
+
 static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    update_dvs_rx_mute(st);
     bool rig_on = (st && st->online);
     if (rig_on != s_last_rig_online) {
         s_last_rig_online = rig_on;
@@ -251,6 +261,7 @@ static void on_sim_remote_cfg_changed(void)
                      (cfg->remote.role != REMOTE_ROLE_CLIENT);
     sim_amp_ws_configure(local_amp, cfg->amp.ip);
     remote_link_apply_config(&cfg->remote, sim_now_ms());
+    update_dvs_rx_mute(cat_engine_get_state());
     sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
     panel_json_save_file(SIM_JSON_PATH);
 }
@@ -423,6 +434,7 @@ int main(int argc, char **argv)
             bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online && (cfg->remote.role != REMOTE_ROLE_CLIENT);
             sim_amp_ws_configure(local_amp, cfg->amp.ip);
             remote_link_apply_config(&cfg->remote, now_ms);
+            update_dvs_rx_mute(cat_engine_get_state());
             sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
             if (!s_headless) {
                 ui_panel_reload_all();

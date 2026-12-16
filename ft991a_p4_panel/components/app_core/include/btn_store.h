@@ -52,6 +52,7 @@ typedef struct {
 
     uint8_t         dvs_channel;
     uint16_t        dvs_pause_sec;
+    bool            dvs_mute_tx;
 
     int8_t          cur_state;
     uint32_t        last_poll_ms;

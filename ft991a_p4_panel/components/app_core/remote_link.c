@@ -536,6 +536,8 @@ static void drop_active_session(bool disarm_if_server)
         if (disarm_if_server && was_connected) {
             server_safety_disarm_if_tx();
         }
+        cat_engine_set_qrm_console_mode(false);
+        cat_engine_set_analog_meter_mode(false);
         if (s_rl.srv_scope_cfg.active) {
             s_rl.srv_scope_cfg.active = false;
             cat_engine_set_scope_mode(false);
@@ -615,6 +617,7 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
     if (st->dsp_nb_on)       flags |= (1U << 12);
     if (st->dsp_dnf_on)      flags |= (1U << 13);
     if (st->clar_rx_on)      flags |= (1U << 14);
+    if (st->dvs_mute_tx)     flags |= (1U << 15);
     wr_u16(out + 4, flags);
 
     out[6]  = st->po_raw;
@@ -669,6 +672,7 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
     st->dsp_nb_on     = (flags & (1U << 12)) != 0;
     st->dsp_dnf_on    = (flags & (1U << 13)) != 0;
     st->clar_rx_on    = (flags & (1U << 14)) != 0;
+    st->dvs_mute_tx   = (flags & (1U << 15)) != 0;
 
     st->po_raw        = in[6];
     st->swr_raw       = in[7];
@@ -1015,10 +1019,11 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                 else if (ctype == REMOTE_CTRL_QRM_SYNC)     cat_engine_request_qrm_sync();
                 else if (ctype == REMOTE_CTRL_SWR_RESET)    cat_engine_reset_swr_trip();
                 else if (ctype == REMOTE_CTRL_DVS_TOGGLE) {
+                    bool mute_tx = ((a0 >> 24) & 0x01U) != 0U;
                     int bnk = (int)((a0 >> 16) & 0xFFU);
                     int btn = (int)((a0 >> 8) & 0xFFU);
                     uint8_t ch = (uint8_t)(a0 & 0xFFU);
-                    cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1);
+                    cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1, mute_tx);
                 } else if (ctype == REMOTE_CTRL_DVS_STOP) {
                     cat_engine_dvs_stop();
                 } else if (ctype == REMOTE_CTRL_AMP_BYPASS) {
