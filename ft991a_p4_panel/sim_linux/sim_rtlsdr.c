@@ -18,91 +18,192 @@
 #endif
 
 static struct {
-    bool     active;
-    bool     live_hw;
-    uint32_t if_hz;
-    uint32_t sample_rate_hz;
-    int16_t  gain_db10;
-    int16_t  ppm;
-    uint32_t last_sim_ms;
-    float    sim_phase;
+    volatile bool active;
+    volatile bool live_hw;
+    uint32_t      if_hz;
+    uint32_t      sample_rate_hz;
+    int16_t       gain_db10;
+    int16_t       ppm;
+    uint32_t      last_sim_ms;
+    float         sim_phase;
 #ifdef HAVE_LIBRTLSDR
-    rtlsdr_dev_t *dev;
-    pthread_t     thr;
-    bool          thr_running;
+    pthread_mutex_t lock;
+    pthread_cond_t  cond;
+    pthread_t       worker;
+    bool            worker_started;
+    bool            quit;
+    bool            cfg_dirty;
+    bool            req_active;
+    uint32_t        req_if_hz;
+    uint32_t        req_rate_hz;
+    int16_t         req_gain_db10;
+    int16_t         req_ppm;
+    bool            hw_open_failed;
+    volatile bool   hw_busy;
+    volatile bool   cancel_req;
+    uint32_t        stream_rate_hz;
+    rtlsdr_dev_t   *active_dev;
 #endif
 } s_sdr;
 
 #ifdef HAVE_LIBRTLSDR
 static void rtlsdr_rx_cb(unsigned char *buf, uint32_t len, void *ctx)
 {
-    (void)ctx;
-    if (!s_sdr.active || !buf || len < SCOPE_FFT_SIZE * 2U) return;
-    scope_dsp_process_iq(buf, len, s_sdr.sample_rate_hz, true);
+    if (s_sdr.cancel_req || !s_sdr.active) {
+        if (ctx) {
+            rtlsdr_cancel_async((rtlsdr_dev_t *)ctx);
+        }
+        return;
+    }
+    if (!buf || len < SCOPE_FFT_SIZE * 2U) return;
+    scope_dsp_process_iq(buf, len, s_sdr.stream_rate_hz, true);
 }
 
-static void *rtlsdr_thread_fn(void *arg)
+static void *rtlsdr_worker_fn(void *arg)
 {
     (void)arg;
-    /* 16384 bytes = 8192 I/Q samples (~8ms at 1.024 Msps, ~32ms at 250 ksps) */
-    rtlsdr_read_async(s_sdr.dev, rtlsdr_rx_cb, NULL, 4, 16384);
-    return NULL;
-}
+    rtlsdr_dev_t *dev = NULL;
+    uint32_t cur_if = 0;
+    uint32_t cur_rate = 0;
+    int16_t  cur_gain = 0;
+    int16_t  cur_ppm = 0;
 
-static void rtlsdr_stop_hw(void)
-{
-    if (s_sdr.dev) {
-        if (s_sdr.thr_running) {
-            rtlsdr_cancel_async(s_sdr.dev);
-            pthread_join(s_sdr.thr, NULL);
-            s_sdr.thr_running = false;
+    for (;;) {
+        pthread_mutex_lock(&s_sdr.lock);
+        while (!s_sdr.quit &&
+               dev == NULL &&
+               (!s_sdr.req_active || (s_sdr.hw_open_failed && !s_sdr.cfg_dirty))) {
+            pthread_cond_wait(&s_sdr.cond, &s_sdr.lock);
         }
-        rtlsdr_close(s_sdr.dev);
-        s_sdr.dev = NULL;
-    }
-    s_sdr.live_hw = false;
-}
+        bool     quit     = s_sdr.quit;
+        bool     want_act = s_sdr.req_active;
+        uint32_t w_if     = s_sdr.req_if_hz;
+        uint32_t w_rt     = s_sdr.req_rate_hz;
+        int16_t  w_gn     = s_sdr.req_gain_db10;
+        int16_t  w_ppm    = s_sdr.req_ppm;
+        s_sdr.cfg_dirty   = false;
+        s_sdr.cancel_req  = false;
+        if (!quit && want_act) {
+            s_sdr.hw_busy = true;
+        }
+        pthread_mutex_unlock(&s_sdr.lock);
 
-static bool rtlsdr_start_hw(void)
-{
-    rtlsdr_stop_hw();
-    if (rtlsdr_get_device_count() == 0) {
-        printf("[RTL-SDR] No dongle found - using synthetic RF test generator\n");
-        fflush(stdout);
-        return false;
-    }
-    if (rtlsdr_open(&s_sdr.dev, 0) != 0 || !s_sdr.dev) {
-        printf("[RTL-SDR] Failed to open device 0 - using synthetic RF\n");
-        fflush(stdout);
-        s_sdr.dev = NULL;
-        return false;
+        if (quit || !want_act) {
+            if (dev) {
+                rtlsdr_close(dev);
+                dev = NULL;
+            }
+            pthread_mutex_lock(&s_sdr.lock);
+            s_sdr.live_hw = false;
+            s_sdr.hw_busy = false;
+            pthread_mutex_unlock(&s_sdr.lock);
+            if (quit) break;
+            continue;
+        }
+
+        bool need_open = (dev == NULL) || (cur_rate != w_rt);
+        if (need_open) {
+            if (dev) {
+                rtlsdr_close(dev);
+                dev = NULL;
+                pthread_mutex_lock(&s_sdr.lock);
+                s_sdr.live_hw = false;
+                pthread_mutex_unlock(&s_sdr.lock);
+            }
+            scope_dsp_reset_avg();
+            if (rtlsdr_get_device_count() == 0) {
+                printf("[RTL-SDR] No dongle found - using synthetic RF test generator\n");
+                fflush(stdout);
+                pthread_mutex_lock(&s_sdr.lock);
+                s_sdr.hw_open_failed = true;
+                s_sdr.live_hw = false;
+                s_sdr.hw_busy = false;
+                pthread_mutex_unlock(&s_sdr.lock);
+                continue;
+            }
+            if (rtlsdr_open(&dev, 0) != 0 || !dev) {
+                printf("[RTL-SDR] Failed to open device 0 - using synthetic RF\n");
+                fflush(stdout);
+                dev = NULL;
+                pthread_mutex_lock(&s_sdr.lock);
+                s_sdr.hw_open_failed = true;
+                s_sdr.live_hw = false;
+                s_sdr.hw_busy = false;
+                pthread_mutex_unlock(&s_sdr.lock);
+                continue;
+            }
+
+            rtlsdr_set_sample_rate(dev, w_rt);
+            rtlsdr_set_center_freq(dev, w_if);
+            if (w_ppm != 0) {
+                rtlsdr_set_freq_correction(dev, w_ppm);
+            }
+            if (w_gn <= 0) {
+                rtlsdr_set_tuner_gain_mode(dev, 0); /* Auto */
+            } else {
+                rtlsdr_set_tuner_gain_mode(dev, 1); /* Manual */
+                rtlsdr_set_tuner_gain(dev, w_gn);
+            }
+            rtlsdr_reset_buffer(dev);
+            cur_if   = w_if;
+            cur_rate = w_rt;
+            cur_gain = w_gn;
+            cur_ppm  = w_ppm;
+            printf("[RTL-SDR] LIVE: IF=%lu Hz Fs=%lu Hz Gain=%d.%d dB PPM=%d\n",
+                   (unsigned long)cur_if, (unsigned long)cur_rate,
+                   cur_gain / 10, abs(cur_gain % 10), cur_ppm);
+            fflush(stdout);
+        } else {
+            if (cur_if != w_if) {
+                rtlsdr_set_center_freq(dev, w_if);
+                cur_if = w_if;
+            }
+            if (cur_ppm != w_ppm) {
+                rtlsdr_set_freq_correction(dev, w_ppm);
+                cur_ppm = w_ppm;
+            }
+            if (cur_gain != w_gn) {
+                if (w_gn <= 0) {
+                    rtlsdr_set_tuner_gain_mode(dev, 0);
+                } else {
+                    rtlsdr_set_tuner_gain_mode(dev, 1);
+                    rtlsdr_set_tuner_gain(dev, w_gn);
+                }
+                cur_gain = w_gn;
+            }
+        }
+
+        pthread_mutex_lock(&s_sdr.lock);
+        if (s_sdr.quit || !s_sdr.req_active || s_sdr.cfg_dirty) {
+            pthread_mutex_unlock(&s_sdr.lock);
+            continue;
+        }
+        s_sdr.hw_open_failed = false;
+        s_sdr.live_hw        = true;
+        s_sdr.stream_rate_hz = cur_rate;
+        s_sdr.active_dev     = dev;
+        pthread_mutex_unlock(&s_sdr.lock);
+
+        /* 16384 bytes = 8192 I/Q samples (~8ms at 1.024 Msps, ~27ms at 300 ksps) */
+        int rc = rtlsdr_read_async(dev, rtlsdr_rx_cb, dev, 4, 16384);
+
+        pthread_mutex_lock(&s_sdr.lock);
+        s_sdr.active_dev = NULL;
+        bool unexpected = (rc != 0 && !s_sdr.quit && s_sdr.req_active && !s_sdr.cfg_dirty);
+        if (unexpected) {
+            s_sdr.live_hw        = false;
+            s_sdr.hw_busy        = false;
+            s_sdr.hw_open_failed = true;
+        }
+        pthread_mutex_unlock(&s_sdr.lock);
+
+        if (unexpected) {
+            rtlsdr_close(dev);
+            dev = NULL;
+        }
     }
 
-    rtlsdr_set_sample_rate(s_sdr.dev, s_sdr.sample_rate_hz);
-    rtlsdr_set_center_freq(s_sdr.dev, s_sdr.if_hz);
-    if (s_sdr.ppm != 0) {
-        rtlsdr_set_freq_correction(s_sdr.dev, s_sdr.ppm);
-    }
-    if (s_sdr.gain_db10 <= 0) {
-        rtlsdr_set_tuner_gain_mode(s_sdr.dev, 0); /* Auto */
-    } else {
-        rtlsdr_set_tuner_gain_mode(s_sdr.dev, 1); /* Manual */
-        rtlsdr_set_tuner_gain(s_sdr.dev, s_sdr.gain_db10);
-    }
-    rtlsdr_reset_buffer(s_sdr.dev);
-
-    if (pthread_create(&s_sdr.thr, NULL, rtlsdr_thread_fn, NULL) != 0) {
-        rtlsdr_close(s_sdr.dev);
-        s_sdr.dev = NULL;
-        return false;
-    }
-    s_sdr.thr_running = true;
-    s_sdr.live_hw = true;
-    printf("[RTL-SDR] LIVE: IF=%lu Hz Fs=%lu Hz Gain=%d.%d dB PPM=%d\n",
-           (unsigned long)s_sdr.if_hz, (unsigned long)s_sdr.sample_rate_hz,
-           s_sdr.gain_db10 / 10, abs(s_sdr.gain_db10 % 10), s_sdr.ppm);
-    fflush(stdout);
-    return true;
+    return NULL;
 }
 #endif
 
@@ -113,13 +214,40 @@ void sim_rtlsdr_init(void)
     s_sdr.sample_rate_hz = 1024000U;
     s_sdr.gain_db10 = 280;
     scope_dsp_init();
+#ifdef HAVE_LIBRTLSDR
+    pthread_mutex_init(&s_sdr.lock, NULL);
+    pthread_cond_init(&s_sdr.cond, NULL);
+    s_sdr.req_if_hz     = s_sdr.if_hz;
+    s_sdr.req_rate_hz   = s_sdr.sample_rate_hz;
+    s_sdr.req_gain_db10 = s_sdr.gain_db10;
+    s_sdr.req_ppm       = s_sdr.ppm;
+    if (pthread_create(&s_sdr.worker, NULL, rtlsdr_worker_fn, NULL) == 0) {
+        s_sdr.worker_started = true;
+    }
+#endif
 }
 
 void sim_rtlsdr_shutdown(void)
 {
     s_sdr.active = false;
 #ifdef HAVE_LIBRTLSDR
-    rtlsdr_stop_hw();
+    if (s_sdr.worker_started) {
+        pthread_mutex_lock(&s_sdr.lock);
+        s_sdr.quit       = true;
+        s_sdr.req_active = false;
+        s_sdr.cfg_dirty  = true;
+        s_sdr.cancel_req = true;
+        if (s_sdr.active_dev) {
+            rtlsdr_cancel_async(s_sdr.active_dev);
+        }
+        pthread_cond_signal(&s_sdr.cond);
+        pthread_mutex_unlock(&s_sdr.lock);
+
+        pthread_join(s_sdr.worker, NULL);
+        s_sdr.worker_started = false;
+    }
+    s_sdr.live_hw = false;
+    s_sdr.hw_busy = false;
 #endif
 }
 
@@ -129,48 +257,51 @@ void sim_rtlsdr_configure(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
     if (sample_rate_hz < 225000U) sample_rate_hz = 250000U;
     if (if_hz < 1000000U) if_hz = 69450000U;
 
-    bool need_reopen = (active && !s_sdr.active) ||
-                       (active && s_sdr.sample_rate_hz != sample_rate_hz);
-    bool params_changed = (s_sdr.if_hz != if_hz) ||
-                          (s_sdr.gain_db10 != gain_db10) ||
-                          (s_sdr.ppm != ppm);
-
-    s_sdr.active = active;
-    s_sdr.if_hz = if_hz;
+    s_sdr.active         = active;
+    s_sdr.if_hz          = if_hz;
     s_sdr.sample_rate_hz = sample_rate_hz;
-    s_sdr.gain_db10 = gain_db10;
-    s_sdr.ppm = ppm;
+    s_sdr.gain_db10      = gain_db10;
+    s_sdr.ppm            = ppm;
 
-    if (!active) {
 #ifdef HAVE_LIBRTLSDR
-        rtlsdr_stop_hw();
-#endif
+    if (!s_sdr.worker_started) return;
+
+    pthread_mutex_lock(&s_sdr.lock);
+    bool changed = (s_sdr.req_active != active) ||
+                   (s_sdr.req_if_hz != if_hz) ||
+                   (s_sdr.req_rate_hz != sample_rate_hz) ||
+                   (s_sdr.req_gain_db10 != gain_db10) ||
+                   (s_sdr.req_ppm != ppm);
+
+    if (!changed && (!active || s_sdr.live_hw || s_sdr.hw_busy)) {
+        pthread_mutex_unlock(&s_sdr.lock);
         return;
     }
 
-#ifdef HAVE_LIBRTLSDR
-    if (need_reopen || !s_sdr.live_hw) {
-        scope_dsp_reset_avg();
-        rtlsdr_start_hw();
-    } else if (params_changed && s_sdr.dev) {
-        rtlsdr_set_center_freq(s_sdr.dev, s_sdr.if_hz);
-        if (s_sdr.ppm != 0) rtlsdr_set_freq_correction(s_sdr.dev, s_sdr.ppm);
-        if (s_sdr.gain_db10 <= 0) {
-            rtlsdr_set_tuner_gain_mode(s_sdr.dev, 0);
-        } else {
-            rtlsdr_set_tuner_gain_mode(s_sdr.dev, 1);
-            rtlsdr_set_tuner_gain(s_sdr.dev, s_sdr.gain_db10);
-        }
+    s_sdr.req_active    = active;
+    s_sdr.req_if_hz     = if_hz;
+    s_sdr.req_rate_hz   = sample_rate_hz;
+    s_sdr.req_gain_db10 = gain_db10;
+    s_sdr.req_ppm       = ppm;
+    s_sdr.cfg_dirty     = true;
+    if (active) {
+        s_sdr.hw_open_failed = false;
     }
-#else
-    (void)need_reopen;
-    (void)params_changed;
+    if (s_sdr.active_dev) {
+        s_sdr.cancel_req = true;
+        rtlsdr_cancel_async(s_sdr.active_dev);
+    }
+    pthread_cond_signal(&s_sdr.cond);
+    pthread_mutex_unlock(&s_sdr.lock);
 #endif
 }
 
 void sim_rtlsdr_poll(uint32_t now_ms, uint32_t vfo_hz)
 {
     if (!s_sdr.active || s_sdr.live_hw) return;
+#ifdef HAVE_LIBRTLSDR
+    if (s_sdr.hw_busy) return;
+#endif
     if ((now_ms - s_sdr.last_sim_ms) < 20U) return; /* 50 FPS synthetic RF */
     s_sdr.last_sim_ms = now_ms;
 
@@ -228,9 +359,9 @@ bool sim_rtlsdr_is_present(void)
 {
     if (s_sdr.live_hw) return true;
 #ifdef HAVE_LIBRTLSDR
+    if (s_sdr.hw_busy) return true;
     return (rtlsdr_get_device_count() > 0);
 #else
     return false;
 #endif
 }
-

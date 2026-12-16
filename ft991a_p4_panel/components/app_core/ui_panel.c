@@ -5551,6 +5551,12 @@ static void amp_btn_event_cb(lv_event_t *e)
     amp_client_toggle_bypass();
 }
 
+static void amp_btn_long_press_cb(lv_event_t *e)
+{
+    (void)e;
+    amp_client_power_off();
+}
+
 static void amp_pwr_btn_event_cb(lv_event_t *e)
 {
     (void)e;
@@ -5581,13 +5587,20 @@ void ui_panel_update_amp_state(const amp_status_t *st)
             lv_obj_set_style_border_width(s_btn_amp, 2, 0);
             lv_obj_set_style_text_color(s_lbl_amp_btn, lv_color_hex(fg), 0);
             lv_label_set_text(s_lbl_amp_btn, "AMP: LOST");
-        } else if (st->state == AMP_STATE_STANDBY) {
-            /* Blue -> Standby */
+        } else if (st->state == AMP_STATE_QUIESCENT) {
+            /* Blue -> Soft-Off / Quiescent (48V off, Wi-Fi alive; tap to wake) */
             lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x0D2B4D), 0);
             lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0x42A5F5), 0);
             lv_obj_set_style_border_width(s_btn_amp, 1, 0);
             lv_obj_set_style_text_color(s_lbl_amp_btn, lv_color_hex(0x90CAF9), 0);
-            lv_label_set_text(s_lbl_amp_btn, "AMP: STBY");
+            lv_label_set_text(s_lbl_amp_btn, "AMP: OFF");
+        } else if (st->state == AMP_STATE_STANDBY) {
+            /* Cyan -> Bypass (48V on, RF bypassed) */
+            lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x0A2E36), 0);
+            lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0x26C6DA), 0);
+            lv_obj_set_style_border_width(s_btn_amp, 1, 0);
+            lv_obj_set_style_text_color(s_lbl_amp_btn, lv_color_hex(0x80DEEA), 0);
+            lv_label_set_text(s_lbl_amp_btn, "AMP: BYP");
         } else if (st->state == AMP_STATE_WAIT) {
             /* Yellow -> Wait (amp warming up / PSU stabilizing) */
             lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x3D2E00), 0);
@@ -5613,7 +5626,7 @@ void ui_panel_update_amp_state(const amp_status_t *st)
     }
 
         if (s_btn_amp_pwr && s_lbl_amp_pwr) {
-            if (st->state == AMP_STATE_OFFLINE) {
+            if (st->state == AMP_STATE_OFFLINE || st->state == AMP_STATE_QUIESCENT) {
                 lv_obj_add_state(s_btn_amp_pwr, LV_STATE_DISABLED);
                 lv_obj_set_style_bg_color(s_btn_amp_pwr, lv_color_hex(0x1F2630), 0);
                 lv_obj_set_style_border_color(s_btn_amp_pwr, lv_color_hex(0x455A64), 0);
@@ -6134,7 +6147,8 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x1F2630), 0);
     lv_obj_set_style_border_width(s_btn_amp, 1, 0);
     lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0x455A64), 0);
-    lv_obj_add_event_cb(s_btn_amp, amp_btn_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_btn_amp, amp_btn_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_btn_amp, amp_btn_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     s_lbl_amp_btn = lv_label_create(s_btn_amp);
     lv_label_set_text(s_lbl_amp_btn, "AMP: OFF");

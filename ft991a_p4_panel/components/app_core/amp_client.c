@@ -1,5 +1,6 @@
 #include "amp_client.h"
 #include "btn_store.h"
+#include <stdio.h>
 #include <string.h>
 
 #define SL_MAGIC0            0x53U /* 'S' */
@@ -20,8 +21,9 @@
 #define SL_CMD_SNAPSHOT_REQ  1U
 #define SL_CMD_SETTINGS_REQ  2U
 #define SL_CMD_STREAM_CFG    4U
-#define SL_CMD_BYPASS_TOGGLE 6U
+#define SL_CMD_BYPASS_TOGGLE  6U
 #define SL_CMD_PWR_LVL_TOGGLE 7U
+#define SL_CMD_POWER_OFF      11U
 
 #define AMP_SILENCE_TIMEOUT_MS 10000U
 #define AMP_FLASH_PERIOD_MS    250U
@@ -46,6 +48,8 @@ static struct {
     bool              op_cat_sent;
     bool              tx_enabled_known;
     bool              last_tx_enabled;
+    bool              quiescent_known;
+    bool              last_quiescent;
 
     uint8_t           flash_steps_rem;
     uint32_t          flash_last_ms;
@@ -77,6 +81,12 @@ static uint16_t rd_u16(const uint8_t *p)
 static int16_t rd_i16(const uint8_t *p)
 {
     return (int16_t)rd_u16(p);
+}
+
+static uint32_t rd_u32(const uint8_t *p)
+{
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 static void wr_u16(uint8_t *p, uint16_t v)
@@ -141,7 +151,7 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
     s_amp.st.state = next;
 
     const panel_cfg_t *cfg = btn_store_get_cfg();
-    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_STANDBY) {
+    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_STANDBY || next == AMP_STATE_QUIESCENT) {
         s_amp.st.in_fwd_x10 = 0;
         s_amp.st.out_fwd_x10 = 0;
         s_amp.st.out_rev_x10 = 0;
@@ -163,7 +173,7 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.st.disconnect_flash_active = false;
         s_amp.st.disconnect_flash_on = false;
 
-        if (next == AMP_STATE_STANDBY) {
+        if (next == AMP_STATE_STANDBY || next == AMP_STATE_QUIESCENT) {
             s_amp.op_cat_sent = false;
             if ((prev == AMP_STATE_OPERATE || prev == AMP_STATE_WAIT) &&
                 cfg->amp.enabled && s_amp.cat_tx && cfg->amp.cmd_on_standby[0] != '\0') {
@@ -212,6 +222,8 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.op_cat_sent = false;
     s_amp.tx_enabled_known = false;
     s_amp.last_tx_enabled = false;
+    s_amp.quiescent_known = false;
+    s_amp.last_quiescent = false;
 
     /* Staged Web UI bootstrap: snapshot -> (on SETUP) settings -> (on SETTINGS) stream */
     send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
@@ -281,7 +293,13 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     s_amp.last_rx_ms = now_ms;
     const uint8_t *pl = data + SL_HDR_SIZE;
 
-    if (type == SL_MSG_SETUP) {
+    if (type == SL_MSG_ACK && plen == 6U) {
+        if (pl[4] == 0U) {
+            printf("[AMP] Command ACK error: id=%lu err=%u\n",
+                   (unsigned long)rd_u32(pl), (unsigned)pl[5]);
+            fflush(stdout);
+        }
+    } else if (type == SL_MSG_SETUP) {
         if (!s_amp.settings_requested) {
             s_amp.settings_requested = true;
             send_sl_command(SL_CMD_SETTINGS_REQ, 0, 0);
@@ -294,9 +312,11 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         uint16_t flags = rd_u16(pl);
         bool bypass = ((flags & 0x0001U) != 0U);
         s_amp.st.power_level = pl[2];
-        amp_op_state_t next = bypass ? AMP_STATE_STANDBY
-                                     : ((s_amp.tx_enabled_known && s_amp.last_tx_enabled)
-                                            ? AMP_STATE_OPERATE : AMP_STATE_WAIT);
+        amp_op_state_t next = (s_amp.quiescent_known && s_amp.last_quiescent)
+                                  ? AMP_STATE_QUIESCENT
+                                  : (bypass ? AMP_STATE_STANDBY
+                                            : ((s_amp.tx_enabled_known && s_amp.last_tx_enabled)
+                                                   ? AMP_STATE_OPERATE : AMP_STATE_WAIT));
         apply_op_state(next, now_ms);
     } else if (type == SL_MSG_BACKEND_RF && plen == 22U) {
         s_amp.st.in_fwd_x10       = rd_u16(pl + 0);
@@ -336,13 +356,18 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             changed = true;
         }
         if (flags & 0x0002U) {
-            uint8_t tx_flags = pl[11];
-            bool bypass = ((tx_flags & 0x08U) != 0U);
-            bool tx_en  = ((tx_flags & 0x02U) != 0U);
+            uint8_t tx_flags     = pl[11];
+            uint8_t block_reason = pl[12];
+            bool bypass    = ((tx_flags & 0x08U) != 0U);
+            bool tx_en     = ((tx_flags & 0x02U) != 0U);
+            bool quiescent = ((tx_flags & 0x10U) != 0U) || (block_reason == 5U);
             s_amp.tx_enabled_known = true;
-            s_amp.last_tx_enabled = tx_en;
-            amp_op_state_t next = bypass ? AMP_STATE_STANDBY
-                                         : (tx_en ? AMP_STATE_OPERATE : AMP_STATE_WAIT);
+            s_amp.last_tx_enabled  = tx_en;
+            s_amp.quiescent_known  = true;
+            s_amp.last_quiescent   = quiescent;
+            amp_op_state_t next = quiescent ? AMP_STATE_QUIESCENT
+                                            : (bypass ? AMP_STATE_STANDBY
+                                                      : (tx_en ? AMP_STATE_OPERATE : AMP_STATE_WAIT));
             if (next != s_amp.st.state) {
                 apply_op_state(next, now_ms);
                 return;
@@ -381,11 +406,14 @@ void amp_client_tick(uint32_t now_ms)
 bool amp_client_toggle_bypass(void)
 {
     if (s_amp.remote_client_mode) {
-        if (!s_amp.st.ws_connected || !s_amp.remote_ctrl_cb) return false;
+        if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE || !s_amp.remote_ctrl_cb) return false;
         s_amp.remote_ctrl_cb(8U, s_amp.remote_ctrl_ctx);
         return true;
     }
-    if (!s_amp.st.ws_connected) return false;
+    if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
+    if (s_amp.st.state == AMP_STATE_QUIESCENT) {
+        return send_sl_command(SL_CMD_POWER_OFF, 0, 0);
+    }
     if (s_amp.st.state == AMP_STATE_STANDBY) {
         /* Immediately limit rig power (5W / 25W max) upon touching the pill */
         fire_operate_cat_once();
@@ -393,14 +421,37 @@ bool amp_client_toggle_bypass(void)
     return send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0);
 }
 
+bool amp_client_power_off(void)
+{
+    if (s_amp.remote_client_mode) {
+        if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||
+            s_amp.st.state == AMP_STATE_QUIESCENT || !s_amp.remote_ctrl_cb) {
+            return false;
+        }
+        s_amp.remote_ctrl_cb(10U, s_amp.remote_ctrl_ctx);
+        return true;
+    }
+    if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||
+        s_amp.st.state == AMP_STATE_QUIESCENT) {
+        return false;
+    }
+    return send_sl_command(SL_CMD_POWER_OFF, 0, 0);
+}
+
 bool amp_client_toggle_power_level(void)
 {
     if (s_amp.remote_client_mode) {
-        if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE || !s_amp.remote_ctrl_cb) return false;
+        if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||
+            s_amp.st.state == AMP_STATE_QUIESCENT || !s_amp.remote_ctrl_cb) {
+            return false;
+        }
         s_amp.remote_ctrl_cb(9U, s_amp.remote_ctrl_ctx);
         return true;
     }
-    if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
+    if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||
+        s_amp.st.state == AMP_STATE_QUIESCENT) {
+        return false;
+    }
     return send_sl_command(SL_CMD_PWR_LVL_TOGGLE, 0, 0);
 }
 
@@ -451,7 +502,5 @@ bool amp_client_is_standby_allowed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
     if (!cfg->amp.enabled) return true;
-    return (s_amp.st.state == AMP_STATE_STANDBY);
+    return (s_amp.st.state == AMP_STATE_STANDBY || s_amp.st.state == AMP_STATE_QUIESCENT);
 }
-
-

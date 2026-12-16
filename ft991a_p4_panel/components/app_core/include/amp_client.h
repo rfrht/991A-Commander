@@ -9,10 +9,11 @@ extern "C" {
 #endif
 
 typedef enum {
-    AMP_STATE_OFFLINE = 0,
-    AMP_STATE_STANDBY = 1,
-    AMP_STATE_WAIT    = 2,
-    AMP_STATE_OPERATE = 3
+    AMP_STATE_OFFLINE   = 0,
+    AMP_STATE_STANDBY   = 1, /* Bypass (48V PSU on, RF bypassed) */
+    AMP_STATE_WAIT      = 2,
+    AMP_STATE_OPERATE   = 3,
+    AMP_STATE_QUIESCENT = 4  /* Quiescent (48V PSU off, Wi-Fi alive) */
 } amp_op_state_t;
 
 typedef struct {
@@ -52,9 +53,11 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms);
 /* Periodic tick (silence watchdog + 2x disconnect flash cadence) */
 void amp_client_tick(uint32_t now_ms);
 
-/* Sends ControlLink v2 bypass.toggle (cmd = 6) */
+/* Sends ControlLink v2 bypass.toggle (cmd = 6), or power.off (cmd = 11) to wake from Quiescent */
 bool amp_client_toggle_bypass(void);
 bool amp_client_toggle_power_level(void);
+/* Sends ControlLink v2 power.off (cmd = 11) to enter Quiescent soft-off */
+bool amp_client_power_off(void);
 
 void amp_client_set_remote_client_mode(bool enable);
 void amp_client_set_remote_ctrl_cb(amp_remote_ctrl_fn_t cb, void *ctx);

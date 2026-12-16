@@ -226,6 +226,7 @@ static struct {
     remote_scope_hw_cb_t scope_hw_cb;
     void              *scope_hw_ctx;
     bool               local_sdr_present;
+    volatile bool      rig_online;
 
     /* Rig & Amp proxy rate limiting / deduplication */
     uint32_t           last_amp_rf_tx_ms;
@@ -336,6 +337,17 @@ static void audio_ring_reset(void)
     s_rl.ima_enc.pred = 0;
     s_rl.ima_enc.idx  = 0;
     RL_UNLOCK(s_rl.aud_lock);
+}
+
+static void update_rig_online(bool online)
+{
+    if (s_rl.rig_online == online) return;
+    s_rl.rig_online = online;
+    audio_ring_reset();
+    audio_bridge_reset();
+    s_rl.last_audio_rx_ms = 0;
+    s_rl.jitter_est_ms = 0.0f;
+    s_rl.st.jitter_ms = 0;
 }
 
 static void codecs_destroy(void)
@@ -527,6 +539,7 @@ static void drop_active_session(bool disarm_if_server)
     s_rl.tcp_rx_len = 0;
     s_rl.peer_udp_valid = false;
     s_rl.st.connected = false;
+    s_rl.rig_online = false;
     s_rl.last_rig_wire_valid = false;
     s_rl.last_amp_sent_state = -1;
     s_rl.last_amp_sent_pwr   = 255U;
@@ -854,7 +867,7 @@ static void pump_server_scope(uint32_t now_ms)
 
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
 {
-    if (!s_rl.inited || !s_rl.st.connected || !pcm || frames == 0U) return;
+    if (!s_rl.inited || !s_rl.st.connected || !s_rl.rig_online || !pcm || frames == 0U) return;
 
     RL_LOCK(s_rl.aud_lock);
     for (size_t i = 0; i < frames; i++) {
@@ -905,7 +918,7 @@ static void push_decoded_16k_mono_to_bridge(const int16_t *mono, size_t n_smps)
 
 static void pump_outgoing_audio(void)
 {
-    if (!s_rl.st.connected || !s_rl.peer_udp_valid) return;
+    if (!s_rl.st.connected || !s_rl.peer_udp_valid || !s_rl.rig_online) return;
 
     size_t frame_smps = (s_rl.st.codec == REMOTE_CODEC_PCM16)
                             ? RL_LAN_FRAME_SMPS
@@ -961,6 +974,8 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                                             ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
             s_rl.st.profile = eff_prof;
             s_rl.st.codec   = negotiate_codec(eff_prof, cli_caps);
+            const cat_rig_state_t *cur_rig = cat_engine_get_state();
+            s_rl.rig_online = (cur_rig && cur_rig->online);
             s_rl.session_id = (now_ms ^ 0xA59911U) | 1U;
             s_rl.st.connected = true;
             s_rl.connected_since_ms = now_ms;
@@ -1030,6 +1045,8 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                     (void)amp_client_toggle_bypass();
                 } else if (ctype == REMOTE_CTRL_AMP_PWR_LVL) {
                     (void)amp_client_toggle_power_level();
+                } else if (ctype == REMOTE_CTRL_AMP_POWER_OFF) {
+                    (void)amp_client_power_off();
                 }
             }
         } else if (type == RL_TCP_SCOPE_CFG && plen >= RL_SCOPE_CFG_WIRE_SZ) {
@@ -1097,6 +1114,7 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
         } else if (type == RL_TCP_RIG_STATE && plen >= RL_RIG_WIRE_SZ) {
             cat_rig_state_t st;
             unpack_rig_state(pl, &st);
+            update_rig_online(st.online);
             cat_engine_apply_remote_state(&st, now_ms);
         } else if (type == RL_TCP_CAT_RX && plen >= 2U && plen < 128U) {
             cat_engine_apply_remote_frame((const char *)pl, plen, now_ms);
@@ -1253,6 +1271,7 @@ static void poll_udp_rx(uint32_t now_ms)
             }
             recompute_quality();
         } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && (plen & 1U) == 0U) {
+            if (!s_rl.rig_online) continue;
             size_t n_smps = plen / 2U;
             if (n_smps <= RL_WAN_FRAME_SMPS) {
                 int16_t *mono = s_rl.audio_mono_tmp;
@@ -1275,6 +1294,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #if defined(HAVE_OPUS)
         else if (type == RL_UDP_AUDIO_OPUS && s_rl.opus_dec && plen > 0) {
+            if (!s_rl.rig_online) continue;
             int16_t *mono = s_rl.audio_mono_tmp;
             if (missed > 0 && missed <= 2U) {
                 int n_plc = opus_decode(s_rl.opus_dec, NULL, 0, mono, (int)RL_WAN_FRAME_SMPS, 0);
@@ -1297,6 +1317,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #endif
         else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U) {
+            if (!s_rl.rig_online) continue;
             int16_t *mono = s_rl.audio_mono_tmp;
             size_t n_dec = ima_decode_block(pl, plen, mono, RL_WAN_FRAME_SMPS);
             if (n_dec > 0) {
@@ -1576,6 +1597,8 @@ void remote_link_tick(uint32_t now_ms)
         }
     }
 
+    const cat_rig_state_t *rig_now = cat_engine_get_state();
+    update_rig_online(rig_now && rig_now->online);
     poll_tcp_rx(now_ms);
     poll_udp_rx(now_ms);
 
@@ -1672,6 +1695,7 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
     if (!s_rl.inited || s_rl.cfg.role != REMOTE_ROLE_SERVER || !s_rl.st.connected || !st) {
         return;
     }
+    update_rig_online(st->online);
 
     if (s_rl.peer_udp_valid && (st->is_tx || st->analog_meter_mode || st->scope_mode)) {
         uint32_t min_m = (s_rl.st.profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;

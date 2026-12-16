@@ -82,6 +82,7 @@ typedef void (*remote_scope_hw_cb_t)(bool active, uint32_t if_hz, uint32_t sampl
 #define REMOTE_CTRL_DVS_STOP       7U /* no args */
 #define REMOTE_CTRL_AMP_BYPASS     8U /* no args */
 #define REMOTE_CTRL_AMP_PWR_LVL    9U /* no args */
+#define REMOTE_CTRL_AMP_POWER_OFF  10U /* no args */
 
 void remote_link_init(remote_cat_rx_cb_t cat_rx_cb, void *cat_ctx);
 void remote_link_set_ctrl_cb(remote_ctrl_cb_t ctrl_cb, void *ctx);
