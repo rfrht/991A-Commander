@@ -43,7 +43,10 @@ static struct {
 
     uint16_t          tx_seq;
     uint32_t          cmd_id;
+    uint32_t          last_now_ms;
     uint32_t          last_rx_ms;
+    bool              wake_guard_active;
+    uint32_t          wake_guard_until_ms;
 
     bool              settings_requested;
     bool              stream_configured;
@@ -161,6 +164,13 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.st.swr_x100 = 100;
     }
 
+    if (next == AMP_STATE_QUIESCENT) {
+        s_amp.wake_guard_active = true;
+        s_amp.wake_guard_until_ms = now_ms + 1200U;
+    } else {
+        s_amp.wake_guard_active = false;
+    }
+
     if (next == AMP_STATE_OFFLINE) {
         /* On disconnect/loss: NEVER modify CAT commands; flash pill twice */
         s_amp.op_cat_sent = false;
@@ -222,7 +232,9 @@ void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
 void amp_client_on_ws_open(uint32_t now_ms)
 {
     s_amp.st.ws_connected = true;
+    s_amp.last_now_ms = now_ms;
     s_amp.last_rx_ms = now_ms;
+    s_amp.wake_guard_active = false;
     s_amp.tx_seq = 0;
     s_amp.cmd_id = 0;
     s_amp.settings_requested = false;
@@ -240,6 +252,7 @@ void amp_client_on_ws_open(uint32_t now_ms)
 
 void amp_client_on_ws_close(uint32_t now_ms)
 {
+    s_amp.last_now_ms = now_ms;
     bool was_conn = s_amp.st.ws_connected;
     s_amp.st.ws_connected = false;
     if (s_amp.st.state != AMP_STATE_OFFLINE) {
@@ -251,7 +264,8 @@ void amp_client_on_ws_close(uint32_t now_ms)
 
 void amp_client_on_ws_close_quiet(uint32_t now_ms)
 {
-    (void)now_ms;
+    s_amp.last_now_ms = now_ms;
+    s_amp.wake_guard_active = false;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
                    s_amp.st.disconnect_flash_active;
@@ -298,6 +312,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     }
 
     s_amp.st.ws_connected = true;
+    s_amp.last_now_ms = now_ms;
     s_amp.last_rx_ms = now_ms;
     const uint8_t *pl = data + SL_HDR_SIZE;
 
@@ -387,6 +402,10 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
 
 void amp_client_tick(uint32_t now_ms)
 {
+    s_amp.last_now_ms = now_ms;
+    if (s_amp.wake_guard_active && (int32_t)(now_ms - s_amp.wake_guard_until_ms) >= 0) {
+        s_amp.wake_guard_active = false;
+    }
     if (s_amp.remote_client_mode) return;
     if (s_amp.st.ws_connected && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
         if (s_amp.ws_close) {
@@ -420,6 +439,10 @@ bool amp_client_toggle_bypass(void)
     }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
     if (s_amp.st.state == AMP_STATE_QUIESCENT) {
+        if (s_amp.wake_guard_active &&
+            (int32_t)(s_amp.last_now_ms - s_amp.wake_guard_until_ms) < 0) {
+            return false;
+        }
         return s_amp.wake_cb ? s_amp.wake_cb(s_amp.wake_ctx) : false;
     }
     if (s_amp.st.state == AMP_STATE_STANDBY) {
@@ -443,7 +466,12 @@ bool amp_client_power_off(void)
         s_amp.st.state == AMP_STATE_QUIESCENT) {
         return false;
     }
-    return send_sl_command(SL_CMD_POWER_OFF, 0, 0);
+    if (send_sl_command(SL_CMD_POWER_OFF, 0, 0)) {
+        s_amp.wake_guard_active = true;
+        s_amp.wake_guard_until_ms = s_amp.last_now_ms + 2000U;
+        return true;
+    }
+    return false;
 }
 
 bool amp_client_toggle_power_level(void)

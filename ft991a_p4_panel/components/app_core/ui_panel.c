@@ -362,6 +362,9 @@ static lv_obj_t *s_btn_amp = NULL;
 static lv_obj_t *s_lbl_amp_btn = NULL;
 static lv_obj_t *s_btn_amp_pwr = NULL;
 static lv_obj_t *s_lbl_amp_pwr = NULL;
+static bool      s_amp_long_press_consumed = false;
+static bool      s_amp_wake_block_active = false;
+static uint32_t  s_amp_wake_block_until_ms = 0;
 
 static lv_obj_t *s_btn_qrm = NULL;
 static lv_obj_t *s_lbl_qrm_btn = NULL;
@@ -5545,16 +5548,43 @@ static void ui_panel_reload_buttons(void)
     refresh_button_visuals();
 }
 
+static void amp_btn_press_cb(lv_event_t *e)
+{
+    (void)e;
+    s_amp_long_press_consumed = false;
+}
+
 static void amp_btn_event_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_amp_long_press_consumed) return;
+    if (s_amp_wake_block_active) {
+        if ((int32_t)(lv_tick_get() - s_amp_wake_block_until_ms) < 0) {
+            return;
+        }
+        s_amp_wake_block_active = false;
+    }
     amp_client_toggle_bypass();
 }
 
 static void amp_btn_long_press_cb(lv_event_t *e)
 {
     (void)e;
-    amp_client_power_off();
+    s_amp_long_press_consumed = true;
+    lv_indev_t *indev = lv_indev_active();
+    if (indev) {
+        lv_indev_wait_release(indev);
+    }
+    if (amp_client_power_off()) {
+        s_amp_wake_block_active = true;
+        s_amp_wake_block_until_ms = lv_tick_get() + 2000U;
+        if (s_btn_amp && s_lbl_amp_btn) {
+            lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0xFFD54F), 0);
+            lv_obj_set_style_border_width(s_btn_amp, 2, 0);
+            lv_label_set_text(s_lbl_amp_btn, "AMP: OFF...");
+            s_prev_amp_ui_state = -1;
+        }
+    }
 }
 
 static void amp_pwr_btn_event_cb(lv_event_t *e)
@@ -5589,6 +5619,8 @@ void ui_panel_update_amp_state(const amp_status_t *st)
             lv_label_set_text(s_lbl_amp_btn, "AMP: LOST");
         } else if (st->state == AMP_STATE_QUIESCENT) {
             /* Blue -> Soft-Off / Quiescent (48V off, Wi-Fi alive; tap to wake) */
+            s_amp_wake_block_active = true;
+            s_amp_wake_block_until_ms = lv_tick_get() + 1200U;
             lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x0D2B4D), 0);
             lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0x42A5F5), 0);
             lv_obj_set_style_border_width(s_btn_amp, 1, 0);
@@ -6147,6 +6179,7 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(0x1F2630), 0);
     lv_obj_set_style_border_width(s_btn_amp, 1, 0);
     lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(0x455A64), 0);
+    lv_obj_add_event_cb(s_btn_amp, amp_btn_press_cb, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(s_btn_amp, amp_btn_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(s_btn_amp, amp_btn_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
