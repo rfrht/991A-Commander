@@ -234,6 +234,7 @@ static struct {
     int                last_amp_sent_state;
     uint8_t            last_amp_sent_pwr;
     bool               last_amp_sent_flash;
+    bool               last_amp_sent_ws_conn;
     uint8_t            last_rig_wire[RL_RIG_WIRE_SZ];
     bool               last_rig_wire_valid;
 
@@ -541,9 +542,10 @@ static void drop_active_session(bool disarm_if_server)
     s_rl.st.connected = false;
     s_rl.rig_online = false;
     s_rl.last_rig_wire_valid = false;
-    s_rl.last_amp_sent_state = -1;
-    s_rl.last_amp_sent_pwr   = 255U;
-    s_rl.last_amp_sent_flash = false;
+    s_rl.last_amp_sent_state   = -1;
+    s_rl.last_amp_sent_pwr     = 255U;
+    s_rl.last_amp_sent_flash   = false;
+    s_rl.last_amp_sent_ws_conn = false;
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
         if (disarm_if_server && was_connected) {
@@ -1004,9 +1006,10 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
             uint8_t abuf[RL_AMP_WIRE_SZ];
             pack_amp_state(ast, abuf);
             if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
-                s_rl.last_amp_sent_state = (int)ast->state;
-                s_rl.last_amp_sent_pwr   = ast->power_level;
-                s_rl.last_amp_sent_flash = ast->disconnect_flash_on;
+                s_rl.last_amp_sent_state   = (int)ast->state;
+                s_rl.last_amp_sent_pwr     = ast->power_level;
+                s_rl.last_amp_sent_flash   = ast->disconnect_flash_on;
+                s_rl.last_amp_sent_ws_conn = ast->ws_connected;
                 s_rl.last_amp_state_tx_ms = now_ms;
             }
 
@@ -1795,18 +1798,20 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
         }
     }
 
-    /* Full amp status over reliable TCP (rate-limited, immediate on state/flash change) */
+    /* Full amp status over reliable TCP (rate-limited, immediate on state/flash/ws change) */
     bool urgent = ((int)st->state != s_rl.last_amp_sent_state) ||
                   (st->power_level != s_rl.last_amp_sent_pwr) ||
-                  (st->disconnect_flash_on != s_rl.last_amp_sent_flash);
+                  (st->disconnect_flash_on != s_rl.last_amp_sent_flash) ||
+                  (st->ws_connected != s_rl.last_amp_sent_ws_conn);
     if (urgent || (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
         s_rl.last_amp_state_tx_ms = now_ms;
         uint8_t abuf[RL_AMP_WIRE_SZ];
         pack_amp_state(st, abuf);
         if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
-            s_rl.last_amp_sent_state = (int)st->state;
-            s_rl.last_amp_sent_pwr   = st->power_level;
-            s_rl.last_amp_sent_flash = st->disconnect_flash_on;
+            s_rl.last_amp_sent_state   = (int)st->state;
+            s_rl.last_amp_sent_pwr     = st->power_level;
+            s_rl.last_amp_sent_flash   = st->disconnect_flash_on;
+            s_rl.last_amp_sent_ws_conn = st->ws_connected;
         }
     }
 }

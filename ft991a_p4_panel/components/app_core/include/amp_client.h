@@ -51,6 +51,7 @@ void amp_client_on_ws_open(uint32_t now_ms);
 void amp_client_on_ws_close(uint32_t now_ms);
 void amp_client_on_ws_close_quiet(uint32_t now_ms);
 void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms);
+void amp_client_on_ws_activity(uint32_t now_ms);
 
 /* Periodic tick (silence watchdog + 2x disconnect flash cadence) */
 void amp_client_tick(uint32_t now_ms);
