@@ -1088,6 +1088,11 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                 drop_active_session(false);
                 return;
             }
+            if (s_rl.cfg.no_audio && pl[2] != (uint8_t)REMOTE_CODEC_NONE) {
+                printf("[REMOTE] WARNING: Server negotiated %s despite client NO AUDIO (rebuild server to v37+)\n",
+                       remote_link_codec_str((remote_codec_t)pl[2]));
+                fflush(stdout);
+            }
             s_rl.st.profile            = (pl[1] == 1U) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
             s_rl.st.codec              = s_rl.cfg.no_audio ? REMOTE_CODEC_NONE : (remote_codec_t)pl[2];
 #if !defined(HAVE_OPUS)

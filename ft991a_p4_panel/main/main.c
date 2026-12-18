@@ -8,6 +8,7 @@
 #include "freertos/semphr.h"
 #include "driver/uart.h"
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_sntp.h"
@@ -313,13 +314,25 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
     audio_bridge_set_rx_mute(mute);
 }
 
+static void apply_esp_remote_config(uint32_t now_ms)
+{
+    const panel_remote_cfg_t *rcfg = &btn_store_get_cfg()->remote;
+    if (rcfg->role == REMOTE_ROLE_LOCAL || s_net_has_ip) {
+        remote_link_apply_config(rcfg, now_ms);
+    } else {
+        panel_remote_cfg_t idle_cfg = *rcfg;
+        idle_cfg.role = REMOTE_ROLE_LOCAL;
+        remote_link_apply_config(&idle_cfg, now_ms);
+    }
+}
+
 static void on_esp_remote_cfg_changed(void)
 {
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     if (s_state_lock) {
         xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
     }
-    remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+    apply_esp_remote_config(now_ms);
     update_dvs_rx_mute(cat_engine_get_state());
     panel_json_save_file(CFG_JSON_PATH);
     if (s_state_lock) {
@@ -401,17 +414,28 @@ void app_main(void)
 
     remote_link_init(on_esp_remote_cat_rx, NULL);
     remote_link_set_status_cb(on_esp_remote_status, NULL);
-    remote_link_apply_config(&btn_store_get_cfg()->remote, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    apply_esp_remote_config((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    bool is_client = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);
     if (s_state_lock) {
         xSemaphoreGiveRecursive(s_state_lock);
     }
     p4_display_unlock();
 
+    ESP_LOGI(TAG, "Heap after UI init: internal=%u KB (largest=%u KB), psram=%u KB",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024U),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024U),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U));
+
     ft991a_set_backlight(true);
 
     uint8_t rx_buf[128];
     while (1) {
-        int n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(10));
+        int n = 0;
+        if (is_client) {
+            vTaskDelay(pdMS_TO_TICKS(4));
+        } else {
+            n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(5));
+        }
         uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
         p4_display_lock(0);
@@ -423,6 +447,7 @@ void app_main(void)
         char active_ip[24];
         if (p4_net_poll_state(&nst, active_ip, sizeof(active_ip))) {
             ui_panel_update_net_state(&nst);
+            bool prev_ip = s_net_has_ip;
             bool has_ip = (active_ip[0] != '\0');
             s_net_has_ip = has_ip;
             if (has_ip) {
@@ -436,6 +461,9 @@ void app_main(void)
             } else {
                 ui_panel_set_net_status("NO LINK");
                 ft991a_stop_http_server();
+            }
+            if (has_ip != prev_ip) {
+                apply_esp_remote_config(now_ms);
             }
         }
 
@@ -452,7 +480,7 @@ void app_main(void)
             bool ok = panel_json_apply_config(s_pending_cfg_json);
             if (ok) {
                 panel_json_save_file(CFG_JSON_PATH);
-                remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+                apply_esp_remote_config(now_ms);
                 update_dvs_rx_mute(cat_engine_get_state());
                 ui_panel_reload_all();
             }
@@ -463,6 +491,8 @@ void app_main(void)
                 xSemaphoreGive(s_cfg_done_sem);
             }
         }
+
+        is_client = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);
 
         if (s_state_lock) {
             xSemaphoreGiveRecursive(s_state_lock);
