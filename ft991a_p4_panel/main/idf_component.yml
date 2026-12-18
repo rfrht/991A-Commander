@@ -1,0 +1,4 @@
+dependencies:
+  espressif/esp_lcd_jd9165: "^2.0.0"
+  espressif/esp_lcd_touch_gt911: "^1.1.0"
+  espressif/esp_lvgl_port: "^2.9.3"

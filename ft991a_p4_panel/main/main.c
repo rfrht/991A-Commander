@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -18,6 +19,7 @@
 #include "btn_store.h"
 #include "cat_engine.h"
 #include "panel_json.h"
+#include "p4_display.h"
 #include "remote_link.h"
 #include "ui_panel.h"
 #include "web_ui_html.h"
@@ -43,12 +45,6 @@ static SemaphoreHandle_t s_cfg_done_sem = NULL;
 static const char       *s_pending_cfg_json = NULL;
 static bool              s_pending_cfg_done = false;
 static bool              s_pending_cfg_ok = false;
-
-/* Override this weak hook in your BSP/display file to control the JC1060P470C backlight PWM */
-__attribute__((weak)) void ft991a_set_backlight(bool on)
-{
-    ESP_LOGI(TAG, "Display standby backlight: %s", on ? "ON" : "OFF");
-}
 
 static void on_esp_standby(bool sleeping)
 {
@@ -257,6 +253,22 @@ static int esp_cat_transport_tx(const char *data, size_t len, void *user_ctx)
     return (written == (int)len) ? 0 : -1;
 }
 
+static void on_esp_ui_cat_tx(const char *cat_cmd)
+{
+    if (!cat_cmd || !cat_cmd[0]) return;
+    if (s_state_lock) {
+        xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+    }
+    if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
+        (void)remote_link_send_cat(cat_cmd, strlen(cat_cmd));
+    } else {
+        (void)cat_engine_send_cmd(cat_cmd);
+    }
+    if (s_state_lock) {
+        xSemaphoreGiveRecursive(s_state_lock);
+    }
+}
+
 static void on_esp_remote_cat_rx(const char *cat_cmd, void *user_ctx)
 {
     (void)user_ctx;
@@ -298,11 +310,11 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
 static void on_esp_remote_cfg_changed(void)
 {
     uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
-    update_dvs_rx_mute(cat_engine_get_state());
     if (s_state_lock) {
         xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
     }
+    remote_link_apply_config(&btn_store_get_cfg()->remote, now_ms);
+    update_dvs_rx_mute(cat_engine_get_state());
     panel_json_save_file(CFG_JSON_PATH);
     if (s_state_lock) {
         xSemaphoreGiveRecursive(s_state_lock);
@@ -352,9 +364,18 @@ void app_main(void)
 
     btn_store_init_defaults();
     init_spiffs_storage();
+    ESP_ERROR_CHECK(p4_display_init());
+
+    /* Lock order invariant: p4_display_lock() is always OUTER, s_state_lock INNER. */
+    p4_display_lock(0);
+    if (s_state_lock) {
+        xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+    }
+    ui_panel_init(on_esp_ui_cat_tx);
     ui_panel_set_http_toggle_cb(on_esp_http_toggle);
     ui_panel_set_standby_cb(on_esp_standby);
     ui_panel_set_remote_cfg_cb(on_esp_remote_cfg_changed);
+    ui_panel_set_scope_available(false);
 
     cat_engine_init(esp_cat_transport_tx, NULL);
     cat_engine_set_state_cb(on_rig_state_changed, NULL);
@@ -369,15 +390,21 @@ void app_main(void)
     remote_link_init(on_esp_remote_cat_rx, NULL);
     remote_link_set_status_cb(on_esp_remote_status, NULL);
     remote_link_apply_config(&btn_store_get_cfg()->remote, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    if (s_state_lock) {
+        xSemaphoreGiveRecursive(s_state_lock);
+    }
+    p4_display_unlock();
+
+    ft991a_set_backlight(true);
 
     /* Call ft991a_init_sntp() and (if cfg->http_enabled) ft991a_start_http_server()
      * once your Ethernet / Wi-Fi netif obtains an IP address. */
     uint8_t rx_buf[128];
     while (1) {
+        int n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(10));
         uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 
-        int n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(10));
-
+        p4_display_lock(0);
         if (s_state_lock) {
             xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
         }
@@ -410,6 +437,7 @@ void app_main(void)
         if (s_state_lock) {
             xSemaphoreGiveRecursive(s_state_lock);
         }
+        p4_display_unlock();
     }
 }
 
