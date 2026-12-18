@@ -296,13 +296,19 @@ static lv_obj_t   *s_clar_lbl_toggle = NULL;
 static lv_timer_t *s_clar_rep_timer = NULL;
 static int8_t      s_clar_step_dir = 0;
 
-/* Selectable HTTP server declarations & read-only IP modal */
+/* Selectable HTTP server declarations & Panel/Web Config modal */
 static lv_obj_t *s_btn_ip = NULL;
 static lv_obj_t *s_cfg_ip_modal = NULL;
+static lv_obj_t *s_cfg_ip_card = NULL;
+static lv_obj_t *s_cfg_ip_lbl_ttl = NULL;
 static lv_obj_t *s_cfg_ip_lbl_url = NULL;
 static lv_obj_t *s_cfg_ip_lbl_st = NULL;
+static lv_obj_t *s_cfg_bl_box = NULL;
+static lv_obj_t *s_cfg_bl_slider = NULL;
+static lv_obj_t *s_cfg_bl_lbl_val = NULL;
 static char      s_net_ip_str[64] = "localhost:8080";
 static ui_http_toggle_cb_t s_http_toggle_cb = NULL;
+static ui_backlight_cb_t   s_backlight_cb = NULL;
 static bool s_http_running = true;
 
 /* Radio offline lockout (inactive at startup for demo; engages after rig drops offline) */
@@ -1064,17 +1070,52 @@ static void realign_header_pills(void);
 
 static void refresh_cfg_ip_modal(void)
 {
+    bool has_bl = (s_backlight_cb != NULL);
+    if (s_cfg_ip_card) {
+        lv_obj_set_size(s_cfg_ip_card, has_bl ? 500 : 480, has_bl ? 320 : 220);
+        lv_obj_center(s_cfg_ip_card);
+    }
+    if (s_cfg_ip_lbl_ttl) {
+        lv_label_set_text(s_cfg_ip_lbl_ttl,
+            has_bl ? "PANEL & WEB CONFIG" : "WEB CONFIGURATOR");
+    }
     if (s_cfg_ip_lbl_url) {
         lv_label_set_text_fmt(s_cfg_ip_lbl_url, "http://%s", s_net_ip_str);
         lv_obj_set_style_text_color(s_cfg_ip_lbl_url,
             lv_color_hex(s_http_running ? 0x00E676 : 0x90A4AE), 0);
+        if (has_bl) lv_obj_align(s_cfg_ip_lbl_url, LV_ALIGN_TOP_MID, 0, 36);
+        else        lv_obj_align(s_cfg_ip_lbl_url, LV_ALIGN_CENTER, 0, -14);
     }
     if (s_cfg_ip_lbl_st) {
         lv_label_set_text(s_cfg_ip_lbl_st,
             s_http_running ? "Server: RUNNING" : "Server: STOPPED");
         lv_obj_set_style_text_color(s_cfg_ip_lbl_st,
             lv_color_hex(s_http_running ? 0x90CAF9 : 0x78909C), 0);
+        if (has_bl) lv_obj_align(s_cfg_ip_lbl_st, LV_ALIGN_TOP_MID, 0, 76);
+        else        lv_obj_align(s_cfg_ip_lbl_st, LV_ALIGN_CENTER, 0, 22);
     }
+    if (s_cfg_bl_box) {
+        if (has_bl) {
+            lv_obj_remove_flag(s_cfg_bl_box, LV_OBJ_FLAG_HIDDEN);
+            uint8_t pct = btn_store_get_cfg()->backlight_pct;
+            if (pct < BACKLIGHT_MIN_PCT) pct = BACKLIGHT_MIN_PCT;
+            if (pct > BACKLIGHT_MAX_PCT) pct = BACKLIGHT_MAX_PCT;
+            if (s_cfg_bl_slider) {
+                lv_slider_set_value(s_cfg_bl_slider, (int32_t)pct, LV_ANIM_OFF);
+            }
+            if (s_cfg_bl_lbl_val) {
+                lv_label_set_text_fmt(s_cfg_bl_lbl_val, "%u%%", (unsigned)pct);
+            }
+        } else {
+            lv_obj_add_flag(s_cfg_bl_box, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+void ui_panel_set_backlight_cb(ui_backlight_cb_t cb)
+{
+    s_backlight_cb = cb;
+    refresh_cfg_ip_modal();
 }
 
 static void ui_panel_set_http_running(bool running)
@@ -5808,49 +5849,107 @@ static void build_clar_modal(lv_obj_t *scr)
     lv_obj_center(lbl_clr);
 }
 
+static void cfg_backlight_slider_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code != LV_EVENT_VALUE_CHANGED && code != LV_EVENT_RELEASED) return;
+    lv_obj_t *sl = lv_event_get_target(e);
+    int32_t v = lv_slider_get_value(sl);
+    if (v < (int32_t)BACKLIGHT_MIN_PCT) v = (int32_t)BACKLIGHT_MIN_PCT;
+    if (v > (int32_t)BACKLIGHT_MAX_PCT) v = (int32_t)BACKLIGHT_MAX_PCT;
+    uint8_t pct = (uint8_t)v;
+    btn_store_get_cfg()->backlight_pct = pct;
+    if (s_cfg_bl_lbl_val) {
+        lv_label_set_text_fmt(s_cfg_bl_lbl_val, "%u%%", (unsigned)pct);
+    }
+    if (s_backlight_cb) {
+        s_backlight_cb(pct, code == LV_EVENT_RELEASED);
+    }
+}
+
 static void build_cfg_ip_modal(lv_obj_t *scr)
 {
     s_cfg_ip_modal = lv_obj_create(scr);
     lv_obj_set_size(s_cfg_ip_modal, 1024, 600);
     lv_obj_center(s_cfg_ip_modal);
-    lv_obj_set_style_bg_color(s_cfg_ip_modal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_cfg_ip_modal, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(s_cfg_ip_modal, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_cfg_ip_modal, 0, 0);
     lv_obj_set_style_radius(s_cfg_ip_modal, 0, 0);
+    lv_obj_set_style_pad_all(s_cfg_ip_modal, 0, 0);
     lv_obj_remove_flag(s_cfg_ip_modal, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_cfg_ip_modal, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_cfg_ip_modal, cfg_ip_modal_backdrop_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_cfg_ip_modal, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *card = lv_obj_create(s_cfg_ip_modal);
-    lv_obj_set_size(card, 480, 220);
-    lv_obj_center(card);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x161D29), 0);
-    lv_obj_set_style_border_width(card, 2, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(0x3B4A62), 0);
-    lv_obj_set_style_radius(card, 14, 0);
-    lv_obj_set_style_pad_all(card, 18, 0);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    s_cfg_ip_card = lv_obj_create(s_cfg_ip_modal);
+    lv_obj_set_size(s_cfg_ip_card, 480, 220);
+    lv_obj_center(s_cfg_ip_card);
+    lv_obj_set_style_bg_color(s_cfg_ip_card, lv_color_hex(0x161D29), 0);
+    lv_obj_set_style_bg_opa(s_cfg_ip_card, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(s_cfg_ip_card, 2, 0);
+    lv_obj_set_style_border_color(s_cfg_ip_card, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_radius(s_cfg_ip_card, 14, 0);
+    lv_obj_set_style_pad_all(s_cfg_ip_card, 18, 0);
+    lv_obj_remove_flag(s_cfg_ip_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *ttl = lv_label_create(card);
-    lv_label_set_text(ttl, "WEB CONFIGURATOR");
-    lv_obj_set_style_text_color(ttl, lv_color_hex(0x90CAF9), 0);
-    lv_obj_set_style_text_font(ttl, UI_FONT_18, 0);
-    lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 4);
+    s_cfg_ip_lbl_ttl = lv_label_create(s_cfg_ip_card);
+    lv_label_set_text(s_cfg_ip_lbl_ttl, "WEB CONFIGURATOR");
+    lv_obj_set_style_text_color(s_cfg_ip_lbl_ttl, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(s_cfg_ip_lbl_ttl, UI_FONT_18, 0);
+    lv_obj_align(s_cfg_ip_lbl_ttl, LV_ALIGN_TOP_MID, 0, 2);
 
-    s_cfg_ip_lbl_url = lv_label_create(card);
+    s_cfg_ip_lbl_url = lv_label_create(s_cfg_ip_card);
     lv_label_set_text(s_cfg_ip_lbl_url, "http://localhost:8080");
     lv_obj_set_style_text_color(s_cfg_ip_lbl_url, lv_color_hex(0x00E676), 0);
     lv_obj_set_style_text_font(s_cfg_ip_lbl_url, UI_FONT_28, 0);
     lv_obj_align(s_cfg_ip_lbl_url, LV_ALIGN_CENTER, 0, -14);
 
-    s_cfg_ip_lbl_st = lv_label_create(card);
+    s_cfg_ip_lbl_st = lv_label_create(s_cfg_ip_card);
     lv_label_set_text(s_cfg_ip_lbl_st, "Server: RUNNING");
     lv_obj_set_style_text_color(s_cfg_ip_lbl_st, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(s_cfg_ip_lbl_st, UI_FONT_14, 0);
     lv_obj_align(s_cfg_ip_lbl_st, LV_ALIGN_CENTER, 0, 22);
 
-    lv_obj_t *btn_cls = lv_button_create(card);
+    /* Backlight brightness box (shown on embedded targets with PWM callback) */
+    s_cfg_bl_box = lv_obj_create(s_cfg_ip_card);
+    lv_obj_set_size(s_cfg_bl_box, 460, 102);
+    lv_obj_align(s_cfg_bl_box, LV_ALIGN_TOP_MID, 0, 112);
+    lv_obj_set_style_bg_color(s_cfg_bl_box, lv_color_hex(0x0D121A), 0);
+    lv_obj_set_style_border_width(s_cfg_bl_box, 1, 0);
+    lv_obj_set_style_border_color(s_cfg_bl_box, lv_color_hex(0x232E40), 0);
+    lv_obj_set_style_radius(s_cfg_bl_box, 10, 0);
+    lv_obj_set_style_pad_all(s_cfg_bl_box, 12, 0);
+    lv_obj_remove_flag(s_cfg_bl_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_cfg_bl_box, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *bl_ttl = lv_label_create(s_cfg_bl_box);
+    lv_label_set_text(bl_ttl, "BACKLIGHT");
+    lv_obj_set_style_text_color(bl_ttl, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(bl_ttl, UI_FONT_14, 0);
+    lv_obj_align(bl_ttl, LV_ALIGN_TOP_LEFT, 4, 2);
+
+    s_cfg_bl_lbl_val = lv_label_create(s_cfg_bl_box);
+    lv_label_set_text(s_cfg_bl_lbl_val, "100%");
+    lv_obj_set_style_text_color(s_cfg_bl_lbl_val, lv_color_hex(0xFFD54F), 0);
+    lv_obj_set_style_text_font(s_cfg_bl_lbl_val, UI_FONT_18, 0);
+    lv_obj_align(s_cfg_bl_lbl_val, LV_ALIGN_TOP_RIGHT, -4, 0);
+
+    s_cfg_bl_slider = lv_slider_create(s_cfg_bl_box);
+    lv_obj_set_size(s_cfg_bl_slider, 412, 18);
+    lv_obj_align(s_cfg_bl_slider, LV_ALIGN_BOTTOM_MID, 0, -10);
+    lv_slider_set_range(s_cfg_bl_slider, (int32_t)BACKLIGHT_MIN_PCT, (int32_t)BACKLIGHT_MAX_PCT);
+    lv_slider_set_value(s_cfg_bl_slider, (int32_t)BACKLIGHT_DEFAULT_PCT, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(s_cfg_bl_slider, lv_color_hex(0x232E40), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_cfg_bl_slider, lv_color_hex(0xFFB300), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_cfg_bl_slider, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_set_style_border_width(s_cfg_bl_slider, 2, LV_PART_KNOB);
+    lv_obj_set_style_border_color(s_cfg_bl_slider, lv_color_hex(0xFFB300), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_cfg_bl_slider, 7, LV_PART_KNOB);
+    lv_obj_set_ext_click_area(s_cfg_bl_slider, 16);
+    lv_obj_add_event_cb(s_cfg_bl_slider, cfg_backlight_slider_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s_cfg_bl_slider, cfg_backlight_slider_cb, LV_EVENT_RELEASED, NULL);
+
+    lv_obj_t *btn_cls = lv_button_create(s_cfg_ip_card);
     lv_obj_set_size(btn_cls, 140, 42);
     lv_obj_align(btn_cls, LV_ALIGN_BOTTOM_MID, 0, 0);
     lv_obj_set_style_radius(btn_cls, 8, 0);
@@ -5864,6 +5963,8 @@ static void build_cfg_ip_modal(lv_obj_t *scr)
     lv_obj_set_style_text_color(lbl_cls, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(lbl_cls, UI_FONT_18, 0);
     lv_obj_center(lbl_cls);
+
+    refresh_cfg_ip_modal();
 }
 
 static void build_tx_dashboard(lv_obj_t *scr)

@@ -105,6 +105,7 @@ void btn_store_init_defaults(void)
     s_cfg.swr_prot_enabled = true;
     s_cfg.swr_prot_x10 = DEFAULT_SWR_PROT_X10;
     s_cfg.sleep_timeout_min = 0;
+    s_cfg.backlight_pct = BACKLIGHT_DEFAULT_PCT;
 
     s_cfg.remote.role = REMOTE_ROLE_LOCAL;
     s_cfg.remote.profile = REMOTE_PROF_LAN;

@@ -1,5 +1,6 @@
 #include "p4_display.h"
 
+#include <math.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
@@ -29,6 +30,8 @@ static const char *TAG = "p4_display";
 #define P4_BL_LEDC_CH            LEDC_CHANNEL_0
 #define P4_BL_LEDC_FREQ_HZ       1000 /* MP3202 EN pin requires <= 1 kHz PWM */
 #define P4_BL_LEDC_MAX_DUTY      1023U
+#define P4_BL_LEDC_MIN_DUTY      26U  /* ~25 us pulse @ 1 kHz for flicker-free MP3202 dimming */
+#define P4_BL_GAMMA              2.2f
 
 #define P4_I2C_PORT              I2C_NUM_0
 #define P4_I2C_SDA_GPIO          GPIO_NUM_7
@@ -49,6 +52,7 @@ static lv_display_t *s_disp = NULL;
 static lv_indev_t *s_touch_indev = NULL;
 
 static bool s_bl_inited = false;
+static bool s_bl_on = false;
 static uint8_t s_bl_saved_pct = 100;
 
 /* Guition JC1060P470C_I_W_Y (P4V3X / New Panel) JD9165 init sequence */
@@ -140,22 +144,47 @@ static esp_err_t init_backlight_pwm(void)
     return ESP_OK;
 }
 
-void ft991a_set_backlight_pct(uint8_t pct)
+static uint32_t backlight_pct_to_gamma_duty(uint8_t pct)
 {
-    if (pct > 100U) pct = 100U;
-    if (pct > 0U) {
-        s_bl_saved_pct = pct;
-    }
-    if (!s_bl_inited) return;
+    if (pct == 0U) return 0U;
+    if (pct <= 10U) return P4_BL_LEDC_MIN_DUTY;
+    if (pct >= 100U) return P4_BL_LEDC_MAX_DUTY;
 
-    uint32_t duty = ((uint32_t)pct * P4_BL_LEDC_MAX_DUTY) / 100U;
+    const float g_min = powf(0.10f, P4_BL_GAMMA);
+    float g = powf((float)pct * 0.01f, P4_BL_GAMMA);
+    float norm = (g - g_min) / (1.0f - g_min);
+    uint32_t duty = P4_BL_LEDC_MIN_DUTY +
+                    (uint32_t)(norm * (float)(P4_BL_LEDC_MAX_DUTY - P4_BL_LEDC_MIN_DUTY) + 0.5f);
+    if (duty > P4_BL_LEDC_MAX_DUTY) duty = P4_BL_LEDC_MAX_DUTY;
+    return duty;
+}
+
+static void apply_backlight_hw(uint8_t pct)
+{
+    if (!s_bl_inited) return;
+    uint32_t duty = backlight_pct_to_gamma_duty(pct);
     ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_set_duty(LEDC_LOW_SPEED_MODE, P4_BL_LEDC_CH, duty));
     ESP_ERROR_CHECK_WITHOUT_ABORT(ledc_update_duty(LEDC_LOW_SPEED_MODE, P4_BL_LEDC_CH));
 }
 
+void ft991a_set_backlight_pct(uint8_t pct)
+{
+    if (pct > 100U) pct = 100U;
+    if (pct == 0U) {
+        s_bl_on = false;
+        apply_backlight_hw(0U);
+        return;
+    }
+    s_bl_saved_pct = pct;
+    if (s_bl_on) {
+        apply_backlight_hw(pct);
+    }
+}
+
 void ft991a_set_backlight(bool on)
 {
-    ft991a_set_backlight_pct(on ? s_bl_saved_pct : 0U);
+    s_bl_on = on;
+    apply_backlight_hw(on ? s_bl_saved_pct : 0U);
     ESP_LOGI(TAG, "Backlight %s (%u%%)", on ? "ON" : "OFF", (unsigned)(on ? s_bl_saved_pct : 0U));
 }
 

@@ -56,6 +56,20 @@ static void on_esp_standby(bool sleeping)
     ft991a_set_backlight(!sleeping);
 }
 
+static void on_esp_backlight_changed(uint8_t pct, bool commit)
+{
+    ft991a_set_backlight_pct(pct);
+    if (commit) {
+        if (s_state_lock) {
+            xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+        }
+        panel_json_save_file(CFG_JSON_PATH);
+        if (s_state_lock) {
+            xSemaphoreGiveRecursive(s_state_lock);
+        }
+    }
+}
+
 static void init_nvs(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -400,6 +414,7 @@ void app_main(void)
     ui_panel_set_net_status("NO LINK");
     ui_panel_set_http_toggle_cb(on_esp_http_toggle);
     ui_panel_set_standby_cb(on_esp_standby);
+    ui_panel_set_backlight_cb(on_esp_backlight_changed);
     ui_panel_set_remote_cfg_cb(on_esp_remote_cfg_changed);
     ui_panel_set_scope_available(false);
 
@@ -427,6 +442,7 @@ void app_main(void)
              (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024U),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U));
 
+    ft991a_set_backlight_pct(btn_store_get_cfg()->backlight_pct);
     ft991a_set_backlight(true);
 
     uint8_t rx_buf[128];
@@ -485,6 +501,7 @@ void app_main(void)
             bool ok = panel_json_apply_config(s_pending_cfg_json);
             if (ok) {
                 panel_json_save_file(CFG_JSON_PATH);
+                ft991a_set_backlight_pct(btn_store_get_cfg()->backlight_pct);
                 apply_esp_remote_config(now_ms);
                 update_dvs_rx_mute(cat_engine_get_state());
                 ui_panel_reload_all();

@@ -166,6 +166,10 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
     cJSON_AddBoolToObject(root, "http_enabled", cfg->http_enabled);
     cJSON_AddNumberToObject(root, "gmt_offset_min", (double)cfg->gmt_offset_min);
     cJSON_AddNumberToObject(root, "sleep_hours", (double)cfg->sleep_timeout_min / 60.0);
+    uint8_t bl = cfg->backlight_pct;
+    if (bl < BACKLIGHT_MIN_PCT) bl = BACKLIGHT_MIN_PCT;
+    if (bl > BACKLIGHT_MAX_PCT) bl = BACKLIGHT_MAX_PCT;
+    cJSON_AddNumberToObject(root, "backlight_pct", (double)bl);
 
     cJSON *swr_prot = cJSON_AddObjectToObject(root, "swr_prot");
     cJSON_AddBoolToObject(swr_prot, "enabled", cfg->swr_prot_enabled);
@@ -324,6 +328,14 @@ bool panel_json_apply_config(const char *json_str)
         double mins = j_sleep->valuedouble * 60.0;
         if (mins > 4320.0) mins = 4320.0; /* cap 72 hours */
         cfg->sleep_timeout_min = (uint16_t)llround(mins);
+    }
+
+    const cJSON *j_bl = cJSON_GetObjectItemCaseSensitive(root, "backlight_pct");
+    if (cJSON_IsNumber(j_bl)) {
+        int bl = (int)llround(j_bl->valuedouble);
+        if (bl < (int)BACKLIGHT_MIN_PCT) bl = (int)BACKLIGHT_MIN_PCT;
+        if (bl > (int)BACKLIGHT_MAX_PCT) bl = (int)BACKLIGHT_MAX_PCT;
+        cfg->backlight_pct = (uint8_t)bl;
     }
 
     const cJSON *j_swr = cJSON_GetObjectItemCaseSensitive(root, "swr_prot");

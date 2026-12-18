@@ -20,6 +20,9 @@ extern "C" {
 #define BTN_MATCH_MAX         32
 #define DEFAULT_TX_WARN_SEC   480U  /* 8 minutes */
 #define DEFAULT_SWR_PROT_X10  30U   /* 3.0 : 1 */
+#define BACKLIGHT_MIN_PCT     10U
+#define BACKLIGHT_MAX_PCT     100U
+#define BACKLIGHT_DEFAULT_PCT 100U
 #define MAX_QRM_PRESETS       2
 #define QRM_PRESET_LBL_MAX    16
 #define QRM_PRESET_CMD_MAX    64
@@ -140,6 +143,7 @@ typedef struct {
     bool               swr_prot_enabled;   /* Disarm TX + foldback 5W on high SWR */
     uint16_t           swr_prot_x10;       /* Threshold * 10 (e.g. 30 => 3.0:1) */
     uint16_t           sleep_timeout_min;  /* Touch inactivity standby in minutes (0 = off) */
+    uint8_t            backlight_pct;      /* Display backlight brightness (10..100%) */
     panel_pwr_cfg_t    pwr;
     panel_amp_cfg_t    amp;
     panel_headset_cfg_t headset;
