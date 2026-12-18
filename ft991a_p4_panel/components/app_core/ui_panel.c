@@ -253,14 +253,38 @@ static lv_obj_t *s_tx_btn_state_lbls[MAX_TX_BUTTONS];
 static lv_obj_t *s_btn_wifi = NULL;
 static lv_obj_t *s_lbl_wifi = NULL;
 static lv_obj_t *s_rem_modal = NULL;
+static lv_obj_t *s_rem_card = NULL;
 static lv_obj_t *s_rem_btn_roles[3] = { NULL, NULL, NULL };
 static lv_obj_t *s_rem_btn_profs[2] = { NULL, NULL };
+static lv_obj_t *s_rem_btn_no_audio = NULL;
+static lv_obj_t *s_rem_lbl_no_audio = NULL;
+static lv_obj_t *s_rem_ta_ip = NULL;
+static lv_obj_t *s_rem_kb = NULL;
+static lv_obj_t *s_rem_btn_wifi_cfg = NULL;
 static lv_obj_t *s_rem_lbl_target = NULL;
 static lv_obj_t *s_rem_lbl_stats1 = NULL;
 static lv_obj_t *s_rem_lbl_stats2 = NULL;
 static ui_remote_cfg_cb_t s_remote_cfg_cb = NULL;
 static remote_role_t    s_rem_draft_role = REMOTE_ROLE_LOCAL;
 static remote_profile_t s_rem_draft_prof = REMOTE_PROF_LAN;
+static bool             s_rem_draft_no_audio = false;
+
+/* Embedded Network / Wi-Fi Setup Modal (ESP32-P4) */
+static ui_net_ops_t   s_net_ops;
+static bool           s_net_ops_set = false;
+static ui_net_state_t s_net_state;
+static bool           s_wifi_ui_syncing = false;
+static lv_obj_t      *s_wifi_modal = NULL;
+static lv_obj_t      *s_wifi_lbl_eth = NULL;
+static lv_obj_t      *s_wifi_sw_en = NULL;
+static lv_obj_t      *s_wifi_lbl_status = NULL;
+static lv_obj_t      *s_wifi_btn_scan = NULL;
+static lv_obj_t      *s_wifi_ap_list = NULL;
+static lv_obj_t      *s_wifi_ta_ssid = NULL;
+static lv_obj_t      *s_wifi_ta_pass = NULL;
+static lv_obj_t      *s_wifi_lbl_show = NULL;
+static lv_obj_t      *s_wifi_kb = NULL;
+static bool           s_wifi_pass_shown = false;
 
 
 /* RX Clarifier (CLAR) VFO Indicator & Long-Press Modal */
@@ -1074,10 +1098,17 @@ static void ui_panel_set_http_running(bool running)
 static void realign_header_pills(void)
 {
     if (!s_btn_ip || !s_af_pill || !s_state_pill || !s_btn_mode) return;
+    bool hide_af = btn_store_get_cfg()->remote.no_audio;
     lv_obj_update_layout(s_btn_ip);
     lv_obj_align(s_btn_ip, LV_ALIGN_RIGHT_MID, 0, 0);
-    lv_obj_align_to(s_af_pill, s_btn_ip, LV_ALIGN_OUT_LEFT_MID, -8, 0);
-    lv_obj_align_to(s_state_pill, s_af_pill, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+    if (hide_af) {
+        lv_obj_add_flag(s_af_pill, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align_to(s_state_pill, s_btn_ip, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+    } else {
+        lv_obj_remove_flag(s_af_pill, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align_to(s_af_pill, s_btn_ip, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+        lv_obj_align_to(s_state_pill, s_af_pill, LV_ALIGN_OUT_LEFT_MID, -8, 0);
+    }
     lv_obj_align_to(s_btn_mode, s_state_pill, LV_ALIGN_OUT_LEFT_MID, -8, 0);
     if (s_btn_wifi) {
         lv_obj_align_to(s_btn_wifi, s_btn_mode, LV_ALIGN_OUT_LEFT_MID, -8, 0);
@@ -4669,6 +4700,19 @@ void ui_panel_set_remote_cfg_cb(ui_remote_cfg_cb_t cb)
     s_remote_cfg_cb = cb;
 }
 
+static void rem_kb_set_visible(bool show)
+{
+    if (!s_rem_kb || !s_rem_card) return;
+    if (show) {
+        lv_obj_align(s_rem_card, LV_ALIGN_TOP_MID, 0, 8);
+        lv_obj_remove_flag(s_rem_kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_rem_kb);
+    } else {
+        lv_obj_add_flag(s_rem_kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_center(s_rem_card);
+    }
+}
+
 static void refresh_rem_modal_draft(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
@@ -4686,20 +4730,39 @@ static void refresh_rem_modal_draft(void)
         lv_obj_set_style_border_color(s_rem_btn_profs[i], lv_color_hex(sel ? 0x80CBC4 : 0x334155), 0);
         lv_obj_set_style_border_width(s_rem_btn_profs[i], sel ? 2 : 1, 0);
     }
+    if (s_rem_btn_no_audio && s_rem_lbl_no_audio) {
+        lv_obj_set_style_bg_color(s_rem_btn_no_audio,
+            lv_color_hex(s_rem_draft_no_audio ? 0x4E342E : 0x1B2333), 0);
+        lv_obj_set_style_border_color(s_rem_btn_no_audio,
+            lv_color_hex(s_rem_draft_no_audio ? 0xFFB300 : 0x334155), 0);
+        lv_obj_set_style_border_width(s_rem_btn_no_audio, s_rem_draft_no_audio ? 2 : 1, 0);
+        lv_obj_set_style_text_color(s_rem_lbl_no_audio,
+            lv_color_hex(s_rem_draft_no_audio ? 0xFFD54F : 0xCFD8DC), 0);
+        lv_label_set_text(s_rem_lbl_no_audio, s_rem_draft_no_audio ? "NO AUDIO: ON" : "NO AUDIO: OFF");
+    }
+    if (s_rem_btn_wifi_cfg) {
+        if (s_net_ops_set) lv_obj_remove_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
+        else               lv_obj_add_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
+    }
     if (s_rem_lbl_target) {
         uint16_t tmo = (s_rem_draft_prof == REMOTE_PROF_WAN)
                            ? cfg->remote.wan_timeout_sec
                            : cfg->remote.lan_timeout_sec;
         unsigned port = (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT);
+        const char *host = (s_rem_ta_ip && lv_textarea_get_text(s_rem_ta_ip)[0])
+                               ? lv_textarea_get_text(s_rem_ta_ip)
+                               : (cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1");
         if (s_rem_draft_role == REMOTE_ROLE_SERVER) {
-            lv_label_set_text_fmt(s_rem_lbl_target, "Listen: 0.0.0.0:%u  |  Timeout: %us",
-                                  port, (unsigned)(tmo ? tmo : 2U));
+            lv_label_set_text_fmt(s_rem_lbl_target, "Listen: 0.0.0.0:%u  |  Timeout: %us%s",
+                                  port, (unsigned)(tmo ? tmo : 2U),
+                                  s_rem_draft_no_audio ? "  |  Control Only" : "");
         } else if (s_rem_draft_role == REMOTE_ROLE_CLIENT) {
-            lv_label_set_text_fmt(s_rem_lbl_target, "Host: %s:%u  |  Timeout: %us",
-                                  cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1",
-                                  port, (unsigned)(tmo ? tmo : 2U));
+            lv_label_set_text_fmt(s_rem_lbl_target, "Host: %s:%u  |  Timeout: %us%s",
+                                  host, port, (unsigned)(tmo ? tmo : 2U),
+                                  s_rem_draft_no_audio ? "  |  Control Only" : "");
         } else {
-            lv_label_set_text(s_rem_lbl_target, "Mode: Local USB (Remote Disabled)");
+            lv_label_set_text(s_rem_lbl_target,
+                s_rem_draft_no_audio ? "Mode: Local USB (Audio Disabled)" : "Mode: Local USB (Remote Disabled)");
         }
     }
 }
@@ -4761,13 +4824,21 @@ void ui_panel_update_remote_state(const remote_status_t *st)
     }
 }
 
+static void wifi_modal_open(void);
+static void wifi_modal_refresh_ui(void);
+
 static void wifi_btn_click_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_rem_modal) return;
     const panel_cfg_t *cfg = btn_store_get_cfg();
-    s_rem_draft_role = cfg->remote.role;
-    s_rem_draft_prof = cfg->remote.profile;
+    s_rem_draft_role     = cfg->remote.role;
+    s_rem_draft_prof     = cfg->remote.profile;
+    s_rem_draft_no_audio = cfg->remote.no_audio;
+    if (s_rem_ta_ip) {
+        lv_textarea_set_text(s_rem_ta_ip, cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1");
+    }
+    rem_kb_set_visible(false);
     refresh_rem_modal_draft();
     ui_panel_update_remote_state(remote_link_get_status());
     lv_obj_remove_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
@@ -4777,12 +4848,14 @@ static void wifi_btn_click_cb(lv_event_t *e)
 static void rem_modal_close_cb(lv_event_t *e)
 {
     (void)e;
+    rem_kb_set_visible(false);
     if (s_rem_modal) lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void rem_modal_backdrop_cb(lv_event_t *e)
 {
     if (lv_event_get_target(e) == s_rem_modal) {
+        rem_kb_set_visible(false);
         lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -4799,12 +4872,73 @@ static void rem_prof_pick_cb(lv_event_t *e)
     refresh_rem_modal_draft();
 }
 
+static void rem_no_audio_toggle_cb(lv_event_t *e)
+{
+    (void)e;
+    s_rem_draft_no_audio = !s_rem_draft_no_audio;
+    refresh_rem_modal_draft();
+}
+
+static void rem_ta_ip_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_CLICKED || code == LV_EVENT_FOCUSED) {
+        if (s_rem_kb && s_rem_ta_ip) {
+            lv_keyboard_set_textarea(s_rem_kb, s_rem_ta_ip);
+            rem_kb_set_visible(true);
+        }
+    } else if (code == LV_EVENT_VALUE_CHANGED) {
+        refresh_rem_modal_draft();
+    }
+}
+
+static void rem_kb_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY || code == LV_EVENT_CANCEL) {
+        rem_kb_set_visible(false);
+        refresh_rem_modal_draft();
+    }
+}
+
+static void rem_open_wifi_cb(lv_event_t *e)
+{
+    (void)e;
+    rem_kb_set_visible(false);
+    if (s_rem_modal) lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
+    wifi_modal_open();
+}
+
+static void trim_copy_str(char *dst, size_t dst_sz, const char *src)
+{
+    if (!dst || dst_sz == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    size_t len = strlen(src);
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' ||
+                       src[len - 1] == '\r' || src[len - 1] == '\n')) {
+        len--;
+    }
+    if (len >= dst_sz) len = dst_sz - 1U;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static void rem_modal_apply_cb(lv_event_t *e)
 {
     (void)e;
     panel_cfg_t *cfg = btn_store_get_cfg();
-    cfg->remote.role    = s_rem_draft_role;
-    cfg->remote.profile = s_rem_draft_prof;
+    cfg->remote.role     = s_rem_draft_role;
+    cfg->remote.profile  = s_rem_draft_prof;
+    cfg->remote.no_audio = s_rem_draft_no_audio;
+    if (s_rem_ta_ip) {
+        char host[sizeof(cfg->remote.server_ip)];
+        trim_copy_str(host, sizeof(host), lv_textarea_get_text(s_rem_ta_ip));
+        if (host[0] != '\0') {
+            snprintf(cfg->remote.server_ip, sizeof(cfg->remote.server_ip), "%s", host);
+        }
+    }
+    rem_kb_set_visible(false);
     if (s_rem_modal) lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
     if (s_remote_cfg_cb) {
         s_remote_cfg_cb();
@@ -4827,28 +4961,28 @@ static void build_remote_modal(lv_obj_t *scr)
     lv_obj_add_event_cb(s_rem_modal, rem_modal_backdrop_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *card = lv_obj_create(s_rem_modal);
-    lv_obj_set_size(card, 560, 360);
-    lv_obj_center(card);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x161D29), 0);
-    lv_obj_set_style_border_width(card, 2, 0);
-    lv_obj_set_style_border_color(card, lv_color_hex(0x3B4A62), 0);
-    lv_obj_set_style_radius(card, 14, 0);
-    lv_obj_set_style_pad_all(card, 16, 0);
-    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    s_rem_card = lv_obj_create(s_rem_modal);
+    lv_obj_set_size(s_rem_card, 620, 356);
+    lv_obj_center(s_rem_card);
+    lv_obj_set_style_bg_color(s_rem_card, lv_color_hex(0x161D29), 0);
+    lv_obj_set_style_border_width(s_rem_card, 2, 0);
+    lv_obj_set_style_border_color(s_rem_card, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_radius(s_rem_card, 14, 0);
+    lv_obj_set_style_pad_all(s_rem_card, 14, 0);
+    lv_obj_remove_flag(s_rem_card, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *ttl = lv_label_create(card);
+    lv_obj_t *ttl = lv_label_create(s_rem_card);
     lv_label_set_text(ttl, LV_SYMBOL_WIFI "  REMOTE OPERATION (TCP/UDP :9911)");
     lv_obj_set_style_text_color(ttl, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(ttl, UI_FONT_18, 0);
     lv_obj_align(ttl, LV_ALIGN_TOP_MID, 0, 0);
 
-    /* Role selector row */
+    /* Row 1: Role selector */
     static const char *const k_rnames[3] = { "LOCAL", "SERVER", "CLIENT" };
     for (int i = 0; i < 3; i++) {
-        lv_obj_t *b = lv_button_create(card);
-        lv_obj_set_size(b, 164, 46);
-        lv_obj_set_pos(b, 4 + i * 176, 40);
+        lv_obj_t *b = lv_button_create(s_rem_card);
+        lv_obj_set_size(b, 186, 42);
+        lv_obj_set_pos(b, 4 + i * 196, 32);
         lv_obj_set_style_radius(b, 8, 0);
         lv_obj_add_event_cb(b, rem_role_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         lv_obj_t *l = lv_label_create(b);
@@ -4859,12 +4993,12 @@ static void build_remote_modal(lv_obj_t *scr)
         s_rem_btn_roles[i] = b;
     }
 
-    /* Profile selector row */
+    /* Row 2: Profile selector + NO AUDIO toggle */
     static const char *const k_pnames[2] = { "LAN (PCM16)", "WAN (OPUS)" };
     for (int i = 0; i < 2; i++) {
-        lv_obj_t *b = lv_button_create(card);
-        lv_obj_set_size(b, 254, 42);
-        lv_obj_set_pos(b, 4 + i * 266, 98);
+        lv_obj_t *b = lv_button_create(s_rem_card);
+        lv_obj_set_size(b, 186, 40);
+        lv_obj_set_pos(b, 4 + i * 196, 82);
         lv_obj_set_style_radius(b, 8, 0);
         lv_obj_add_event_cb(b, rem_prof_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         lv_obj_t *l = lv_label_create(b);
@@ -4875,38 +5009,74 @@ static void build_remote_modal(lv_obj_t *scr)
         s_rem_btn_profs[i] = b;
     }
 
-    /* Target / Stats box */
-    lv_obj_t *sbox = lv_obj_create(card);
-    lv_obj_set_size(sbox, 520, 108);
-    lv_obj_set_pos(sbox, 4, 154);
+    s_rem_btn_no_audio = lv_button_create(s_rem_card);
+    lv_obj_set_size(s_rem_btn_no_audio, 186, 40);
+    lv_obj_set_pos(s_rem_btn_no_audio, 4 + 2 * 196, 82);
+    lv_obj_set_style_radius(s_rem_btn_no_audio, 8, 0);
+    lv_obj_add_event_cb(s_rem_btn_no_audio, rem_no_audio_toggle_cb, LV_EVENT_CLICKED, NULL);
+    s_rem_lbl_no_audio = lv_label_create(s_rem_btn_no_audio);
+    lv_label_set_text(s_rem_lbl_no_audio, "NO AUDIO: OFF");
+    lv_obj_set_style_text_font(s_rem_lbl_no_audio, UI_FONT_14, 0);
+    lv_obj_set_style_text_color(s_rem_lbl_no_audio, lv_color_hex(0xCFD8DC), 0);
+    lv_obj_center(s_rem_lbl_no_audio);
+
+    /* Row 3: Editable Server Host / IP */
+    lv_obj_t *lbl_srv = lv_label_create(s_rem_card);
+    lv_label_set_text(lbl_srv, "Server Host/IP:");
+    lv_obj_set_style_text_color(lbl_srv, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(lbl_srv, UI_FONT_14, 0);
+    lv_obj_set_pos(lbl_srv, 6, 141);
+
+    s_rem_ta_ip = lv_textarea_create(s_rem_card);
+    lv_obj_set_size(s_rem_ta_ip, 456, 38);
+    lv_obj_set_pos(s_rem_ta_ip, 126, 130);
+    lv_textarea_set_one_line(s_rem_ta_ip, true);
+    lv_textarea_set_max_length(s_rem_ta_ip, 63);
+    lv_textarea_set_placeholder_text(s_rem_ta_ip, "IP or hostname (e.g. 172.16.6.179)");
+    lv_obj_set_style_bg_color(s_rem_ta_ip, lv_color_hex(0x0D121A), 0);
+    lv_obj_set_style_text_color(s_rem_ta_ip, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_color(s_rem_ta_ip, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_border_color(s_rem_ta_ip, lv_color_hex(0x42A5F5), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(s_rem_ta_ip, 1, 0);
+    lv_obj_set_style_radius(s_rem_ta_ip, 6, 0);
+    lv_obj_set_style_text_font(s_rem_ta_ip, UI_FONT_18, 0);
+    lv_obj_set_style_pad_ver(s_rem_ta_ip, 6, 0);
+    lv_obj_add_event_cb(s_rem_ta_ip, rem_ta_ip_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_rem_ta_ip, rem_ta_ip_event_cb, LV_EVENT_FOCUSED, NULL);
+    lv_obj_add_event_cb(s_rem_ta_ip, rem_ta_ip_event_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    /* Row 4: Target / Stats box */
+    lv_obj_t *sbox = lv_obj_create(s_rem_card);
+    lv_obj_set_size(sbox, 578, 86);
+    lv_obj_set_pos(sbox, 4, 178);
     lv_obj_set_style_bg_color(sbox, lv_color_hex(0x0D121A), 0);
     lv_obj_set_style_border_width(sbox, 1, 0);
     lv_obj_set_style_border_color(sbox, lv_color_hex(0x232E40), 0);
     lv_obj_set_style_radius(sbox, 8, 0);
-    lv_obj_set_style_pad_all(sbox, 10, 0);
+    lv_obj_set_style_pad_all(sbox, 8, 0);
     lv_obj_remove_flag(sbox, LV_OBJ_FLAG_SCROLLABLE);
 
     s_rem_lbl_target = lv_label_create(sbox);
     lv_label_set_text(s_rem_lbl_target, "Host: 127.0.0.1:9911  |  Timeout: 2s");
     lv_obj_set_style_text_color(s_rem_lbl_target, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(s_rem_lbl_target, UI_FONT_14, 0);
-    lv_obj_set_pos(s_rem_lbl_target, 0, 2);
+    lv_obj_set_pos(s_rem_lbl_target, 2, 0);
 
     s_rem_lbl_stats1 = lv_label_create(sbox);
     lv_label_set_text(s_rem_lbl_stats1, "Link: DISABLED (Local USB)");
     lv_obj_set_style_text_color(s_rem_lbl_stats1, lv_color_hex(0xECEFF1), 0);
     lv_obj_set_style_text_font(s_rem_lbl_stats1, UI_FONT_14, 0);
-    lv_obj_set_pos(s_rem_lbl_stats1, 0, 32);
+    lv_obj_set_pos(s_rem_lbl_stats1, 2, 24);
 
     s_rem_lbl_stats2 = lv_label_create(sbox);
     lv_label_set_text(s_rem_lbl_stats2, "RTT: --  |  Loss: --  |  Jit: --");
     lv_obj_set_style_text_color(s_rem_lbl_stats2, lv_color_hex(0xCFD8DC), 0);
     lv_obj_set_style_text_font(s_rem_lbl_stats2, UI_FONT_14, 0);
-    lv_obj_set_pos(s_rem_lbl_stats2, 0, 62);
+    lv_obj_set_pos(s_rem_lbl_stats2, 2, 48);
 
-    /* Action buttons */
-    lv_obj_t *btn_ap = lv_button_create(card);
-    lv_obj_set_size(btn_ap, 220, 44);
+    /* Row 5: Action buttons (APPLY & SAVE | WI-FI | CLOSE) */
+    lv_obj_t *btn_ap = lv_button_create(s_rem_card);
+    lv_obj_set_size(btn_ap, 186, 44);
     lv_obj_align(btn_ap, LV_ALIGN_BOTTOM_LEFT, 4, 0);
     lv_obj_set_style_radius(btn_ap, 8, 0);
     lv_obj_set_style_bg_color(btn_ap, lv_color_hex(0x00C853), 0);
@@ -4917,8 +5087,25 @@ static void build_remote_modal(lv_obj_t *scr)
     lv_obj_set_style_text_font(lbl_ap, UI_FONT_18, 0);
     lv_obj_center(lbl_ap);
 
-    lv_obj_t *btn_cl = lv_button_create(card);
-    lv_obj_set_size(btn_cl, 150, 44);
+    s_rem_btn_wifi_cfg = lv_button_create(s_rem_card);
+    lv_obj_set_size(s_rem_btn_wifi_cfg, 186, 44);
+    lv_obj_align(s_rem_btn_wifi_cfg, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_radius(s_rem_btn_wifi_cfg, 8, 0);
+    lv_obj_set_style_bg_color(s_rem_btn_wifi_cfg, lv_color_hex(0x1565C0), 0);
+    lv_obj_set_style_border_width(s_rem_btn_wifi_cfg, 1, 0);
+    lv_obj_set_style_border_color(s_rem_btn_wifi_cfg, lv_color_hex(0x42A5F5), 0);
+    lv_obj_add_event_cb(s_rem_btn_wifi_cfg, rem_open_wifi_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbl_wc = lv_label_create(s_rem_btn_wifi_cfg);
+    lv_label_set_text(lbl_wc, LV_SYMBOL_WIFI " WI-FI");
+    lv_obj_set_style_text_color(lbl_wc, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl_wc, UI_FONT_18, 0);
+    lv_obj_center(lbl_wc);
+    if (!s_net_ops_set) {
+        lv_obj_add_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    lv_obj_t *btn_cl = lv_button_create(s_rem_card);
+    lv_obj_set_size(btn_cl, 186, 44);
     lv_obj_align(btn_cl, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
     lv_obj_set_style_radius(btn_cl, 8, 0);
     lv_obj_set_style_bg_color(btn_cl, lv_color_hex(0x263238), 0);
@@ -4930,6 +5117,460 @@ static void build_remote_modal(lv_obj_t *scr)
     lv_obj_set_style_text_color(lbl_cl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_text_font(lbl_cl, UI_FONT_18, 0);
     lv_obj_center(lbl_cl);
+
+    /* Docked on-screen keyboard for Server Host/IP editing */
+    s_rem_kb = lv_keyboard_create(s_rem_modal);
+    lv_obj_set_size(s_rem_kb, 1004, 224);
+    lv_obj_align(s_rem_kb, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_add_event_cb(s_rem_kb, rem_kb_event_cb, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(s_rem_kb, rem_kb_event_cb, LV_EVENT_CANCEL, NULL);
+    lv_obj_add_flag(s_rem_kb, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* --- Embedded Network & Wi-Fi Configuration Modal --- */
+static void wifi_kb_set_visible(bool show)
+{
+    if (!s_wifi_kb) return;
+    if (show) {
+        lv_obj_remove_flag(s_wifi_kb, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_wifi_kb);
+    } else {
+        lv_obj_add_flag(s_wifi_kb, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void wifi_ap_item_click_cb(lv_event_t *e)
+{
+    const char *ssid = (const char *)lv_event_get_user_data(e);
+    if (ssid && s_wifi_ta_ssid) {
+        lv_textarea_set_text(s_wifi_ta_ssid, ssid);
+        if (s_wifi_ta_pass && s_wifi_kb) {
+            lv_keyboard_set_textarea(s_wifi_kb, s_wifi_ta_pass);
+            wifi_kb_set_visible(true);
+        }
+    }
+}
+
+static ui_wifi_ap_t s_wifi_ap_cache[UI_WIFI_SCAN_MAX];
+
+static void wifi_populate_ap_list(void)
+{
+    if (!s_wifi_ap_list) return;
+    lv_obj_clean(s_wifi_ap_list);
+
+    int cnt = 0;
+    if (s_net_ops_set && s_net_ops.get_scan_results) {
+        cnt = s_net_ops.get_scan_results(s_wifi_ap_cache, UI_WIFI_SCAN_MAX, s_net_ops.ctx);
+    }
+    if (cnt <= 0) {
+        lv_obj_t *empty = lv_label_create(s_wifi_ap_list);
+        lv_label_set_text(empty, s_net_state.wifi_scanning ? "Scanning nearby networks..."
+                                 : (s_net_state.wifi_enabled ? "Tap SCAN to list Wi-Fi APs"
+                                                             : "Turn Wi-Fi ON to scan"));
+        lv_obj_set_style_text_color(empty, lv_color_hex(0x78909C), 0);
+        lv_obj_set_style_text_font(empty, UI_FONT_14, 0);
+        return;
+    }
+
+    for (int i = 0; i < cnt && i < UI_WIFI_SCAN_MAX; i++) {
+        lv_obj_t *row = lv_button_create(s_wifi_ap_list);
+        lv_obj_set_size(row, 412, 36);
+        lv_obj_set_style_radius(row, 6, 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x1B2434), 0);
+        lv_obj_set_style_bg_color(row, lv_color_hex(0x283852), LV_STATE_PRESSED);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_color(row, lv_color_hex(0x2B374B), 0);
+        lv_obj_set_style_pad_hor(row, 10, 0);
+        lv_obj_add_event_cb(row, wifi_ap_item_click_cb, LV_EVENT_CLICKED, s_wifi_ap_cache[i].ssid);
+
+        lv_obj_t *ls = lv_label_create(row);
+        lv_label_set_text(ls, s_wifi_ap_cache[i].ssid);
+        lv_obj_set_style_text_color(ls, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_font(ls, UI_FONT_14, 0);
+        lv_obj_align(ls, LV_ALIGN_LEFT_MID, 0, 0);
+
+        lv_obj_t *lr = lv_label_create(row);
+        lv_label_set_text_fmt(lr, "%s%d dBm",
+                              s_wifi_ap_cache[i].secure ? "* " : "",
+                              (int)s_wifi_ap_cache[i].rssi);
+        lv_obj_set_style_text_color(lr,
+            lv_color_hex((s_wifi_ap_cache[i].rssi >= -65) ? 0x00E676 :
+                         ((s_wifi_ap_cache[i].rssi >= -78) ? 0xFFD54F : 0xFF7043)), 0);
+        lv_obj_set_style_text_font(lr, UI_FONT_14, 0);
+        lv_obj_align(lr, LV_ALIGN_RIGHT_MID, 0, 0);
+    }
+}
+
+static void wifi_modal_refresh_ui(void)
+{
+    if (!s_wifi_modal) return;
+    if (s_wifi_lbl_eth) {
+        if (s_net_state.eth_has_ip && s_net_state.eth_ip[0]) {
+            lv_label_set_text_fmt(s_wifi_lbl_eth, "ETH: %s", s_net_state.eth_ip);
+            lv_obj_set_style_text_color(s_wifi_lbl_eth, lv_color_hex(0x00E676), 0);
+        } else if (s_net_state.eth_link_up) {
+            lv_label_set_text(s_wifi_lbl_eth, "ETH: LINK UP (DHCP...)");
+            lv_obj_set_style_text_color(s_wifi_lbl_eth, lv_color_hex(0xFFD54F), 0);
+        } else {
+            lv_label_set_text(s_wifi_lbl_eth, "ETH: UNPLUGGED");
+            lv_obj_set_style_text_color(s_wifi_lbl_eth, lv_color_hex(0x78909C), 0);
+        }
+    }
+    if (s_wifi_sw_en) {
+        s_wifi_ui_syncing = true;
+        if (s_net_state.wifi_enabled) lv_obj_add_state(s_wifi_sw_en, LV_STATE_CHECKED);
+        else                          lv_obj_remove_state(s_wifi_sw_en, LV_STATE_CHECKED);
+        s_wifi_ui_syncing = false;
+    }
+    if (s_wifi_lbl_status) {
+        if (!s_net_state.wifi_enabled) {
+            lv_label_set_text(s_wifi_lbl_status, "Wi-Fi: DISABLED (Radio Off)");
+            lv_obj_set_style_text_color(s_wifi_lbl_status, lv_color_hex(0x90A4AE), 0);
+        } else if (s_net_state.wifi_connected && s_net_state.wifi_ip[0]) {
+            lv_label_set_text_fmt(s_wifi_lbl_status, "Wi-Fi: %s (%s) %d dBm",
+                                  s_net_state.wifi_ssid, s_net_state.wifi_ip,
+                                  (int)s_net_state.wifi_rssi);
+            lv_obj_set_style_text_color(s_wifi_lbl_status, lv_color_hex(0x00E676), 0);
+        } else if (s_net_state.wifi_status[0]) {
+            lv_label_set_text_fmt(s_wifi_lbl_status, "Wi-Fi: %s", s_net_state.wifi_status);
+            lv_obj_set_style_text_color(s_wifi_lbl_status, lv_color_hex(0xFFD54F), 0);
+        } else {
+            lv_label_set_text(s_wifi_lbl_status, "Wi-Fi: IDLE");
+            lv_obj_set_style_text_color(s_wifi_lbl_status, lv_color_hex(0x90CAF9), 0);
+        }
+    }
+    if (s_wifi_btn_scan) {
+        if (!s_net_state.wifi_enabled || s_net_state.wifi_scanning) {
+            lv_obj_add_state(s_wifi_btn_scan, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(s_wifi_btn_scan, LV_OPA_50, 0);
+        } else {
+            lv_obj_remove_state(s_wifi_btn_scan, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(s_wifi_btn_scan, LV_OPA_COVER, 0);
+        }
+    }
+    wifi_populate_ap_list();
+}
+
+static void wifi_modal_open(void)
+{
+    if (!s_wifi_modal) return;
+    if (s_net_ops_set && s_net_ops.get_saved_creds && s_wifi_ta_ssid && s_wifi_ta_pass) {
+        char ssid[33] = "";
+        char pass[65] = "";
+        s_net_ops.get_saved_creds(ssid, sizeof(ssid), pass, sizeof(pass), s_net_ops.ctx);
+        lv_textarea_set_text(s_wifi_ta_ssid, ssid);
+        lv_textarea_set_text(s_wifi_ta_pass, pass);
+    }
+    s_wifi_pass_shown = false;
+    if (s_wifi_ta_pass) lv_textarea_set_password_mode(s_wifi_ta_pass, true);
+    if (s_wifi_lbl_show) lv_label_set_text(s_wifi_lbl_show, "SHOW");
+    wifi_kb_set_visible(false);
+    wifi_modal_refresh_ui();
+    lv_obj_remove_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_wifi_modal);
+}
+
+static void wifi_modal_close_cb(lv_event_t *e)
+{
+    (void)e;
+    wifi_kb_set_visible(false);
+    if (s_wifi_modal) lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void wifi_modal_back_to_rem_cb(lv_event_t *e)
+{
+    (void)e;
+    wifi_kb_set_visible(false);
+    if (s_wifi_modal) lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+    if (s_rem_modal) {
+        lv_obj_remove_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(s_rem_modal);
+    }
+}
+
+static void wifi_modal_backdrop_cb(lv_event_t *e)
+{
+    if (lv_event_get_target(e) == s_wifi_modal) {
+        wifi_kb_set_visible(false);
+        lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void wifi_switch_cb(lv_event_t *e)
+{
+    if (s_wifi_ui_syncing) return;
+    lv_obj_t *sw = lv_event_get_target(e);
+    bool en = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    if (s_net_ops_set && s_net_ops.set_wifi_enabled) {
+        s_net_ops.set_wifi_enabled(en, s_net_ops.ctx);
+    }
+}
+
+static void wifi_scan_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_net_ops_set && s_net_ops.start_scan) {
+        s_net_ops.start_scan(s_net_ops.ctx);
+    }
+}
+
+static void wifi_ta_focus_cb(lv_event_t *e)
+{
+    lv_obj_t *ta = lv_event_get_target(e);
+    if (s_wifi_kb && ta) {
+        lv_keyboard_set_textarea(s_wifi_kb, ta);
+        wifi_kb_set_visible(true);
+    }
+}
+
+static void wifi_kb_event_cb(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_READY || code == LV_EVENT_CANCEL) {
+        wifi_kb_set_visible(false);
+    }
+}
+
+static void wifi_show_pass_cb(lv_event_t *e)
+{
+    (void)e;
+    s_wifi_pass_shown = !s_wifi_pass_shown;
+    if (s_wifi_ta_pass) lv_textarea_set_password_mode(s_wifi_ta_pass, !s_wifi_pass_shown);
+    if (s_wifi_lbl_show) lv_label_set_text(s_wifi_lbl_show, s_wifi_pass_shown ? "HIDE" : "SHOW");
+}
+
+static void wifi_connect_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    wifi_kb_set_visible(false);
+    if (!s_net_ops_set || !s_net_ops.connect_wifi || !s_wifi_ta_ssid || !s_wifi_ta_pass) return;
+    char ssid[33];
+    trim_copy_str(ssid, sizeof(ssid), lv_textarea_get_text(s_wifi_ta_ssid));
+    if (ssid[0] == '\0') return;
+    const char *pass = lv_textarea_get_text(s_wifi_ta_pass);
+    s_net_ops.connect_wifi(ssid, pass ? pass : "", s_net_ops.ctx);
+}
+
+static void build_wifi_modal(lv_obj_t *scr)
+{
+    s_wifi_modal = lv_obj_create(scr);
+    lv_obj_set_size(s_wifi_modal, 1024, 600);
+    lv_obj_center(s_wifi_modal);
+    lv_obj_set_style_bg_color(s_wifi_modal, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(s_wifi_modal, LV_OPA_70, 0);
+    lv_obj_set_style_border_width(s_wifi_modal, 0, 0);
+    lv_obj_set_style_radius(s_wifi_modal, 0, 0);
+    lv_obj_set_style_pad_all(s_wifi_modal, 0, 0);
+    lv_obj_remove_flag(s_wifi_modal, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_wifi_modal, wifi_modal_backdrop_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *card = lv_obj_create(s_wifi_modal);
+    lv_obj_set_size(card, 980, 352);
+    lv_obj_align(card, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x161D29), 0);
+    lv_obj_set_style_border_width(card, 2, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_radius(card, 14, 0);
+    lv_obj_set_style_pad_all(card, 14, 0);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Top bar: Title + Ethernet status + Wi-Fi flip switch + Close */
+    lv_obj_t *ttl = lv_label_create(card);
+    lv_label_set_text(ttl, LV_SYMBOL_WIFI "  NETWORK & WI-FI");
+    lv_obj_set_style_text_color(ttl, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(ttl, UI_FONT_18, 0);
+    lv_obj_set_pos(ttl, 4, 6);
+
+    s_wifi_lbl_eth = lv_label_create(card);
+    lv_label_set_text(s_wifi_lbl_eth, "ETH: UNPLUGGED");
+    lv_obj_set_style_text_color(s_wifi_lbl_eth, lv_color_hex(0x78909C), 0);
+    lv_obj_set_style_text_font(s_wifi_lbl_eth, UI_FONT_14, 0);
+    lv_obj_set_pos(s_wifi_lbl_eth, 250, 8);
+
+    lv_obj_t *lbl_sw = lv_label_create(card);
+    lv_label_set_text(lbl_sw, "WI-FI RADIO");
+    lv_obj_set_style_text_color(lbl_sw, lv_color_hex(0xCFD8DC), 0);
+    lv_obj_set_style_text_font(lbl_sw, UI_FONT_14, 0);
+    lv_obj_align(lbl_sw, LV_ALIGN_TOP_RIGHT, -190, 8);
+
+    s_wifi_sw_en = lv_switch_create(card);
+    lv_obj_set_size(s_wifi_sw_en, 62, 32);
+    lv_obj_align(s_wifi_sw_en, LV_ALIGN_TOP_RIGHT, -114, 0);
+    lv_obj_set_style_bg_color(s_wifi_sw_en, lv_color_hex(0x2B3547), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_wifi_sw_en, lv_color_hex(0x00C853), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_add_event_cb(s_wifi_sw_en, wifi_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+    lv_obj_t *btn_x = lv_button_create(card);
+    lv_obj_set_size(btn_x, 96, 34);
+    lv_obj_align(btn_x, LV_ALIGN_TOP_RIGHT, -2, 0);
+    lv_obj_set_style_bg_color(btn_x, lv_color_hex(0x263238), 0);
+    lv_obj_set_style_border_width(btn_x, 1, 0);
+    lv_obj_set_style_border_color(btn_x, lv_color_hex(0x546E7A), 0);
+    lv_obj_set_style_radius(btn_x, 8, 0);
+    lv_obj_add_event_cb(btn_x, wifi_modal_close_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lx = lv_label_create(btn_x);
+    lv_label_set_text(lx, LV_SYMBOL_CLOSE " CLOSE");
+    lv_obj_set_style_text_color(lx, lv_color_hex(0xCFD8DC), 0);
+    lv_obj_set_style_text_font(lx, UI_FONT_14, 0);
+    lv_obj_center(lx);
+
+    /* Left column: Wi-Fi status + Scan button + Scrollable AP list */
+    s_wifi_lbl_status = lv_label_create(card);
+    lv_label_set_text(s_wifi_lbl_status, "Wi-Fi: DISABLED (Radio Off)");
+    lv_obj_set_style_text_color(s_wifi_lbl_status, lv_color_hex(0x90A4AE), 0);
+    lv_obj_set_style_text_font(s_wifi_lbl_status, UI_FONT_14, 0);
+    lv_obj_set_pos(s_wifi_lbl_status, 4, 46);
+
+    lv_obj_t *lbl_aps = lv_label_create(card);
+    lv_label_set_text(lbl_aps, "NEARBY NETWORKS");
+    lv_obj_set_style_text_color(lbl_aps, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(lbl_aps, UI_FONT_14, 0);
+    lv_obj_set_pos(lbl_aps, 4, 78);
+
+    s_wifi_btn_scan = lv_button_create(card);
+    lv_obj_set_size(s_wifi_btn_scan, 108, 32);
+    lv_obj_set_pos(s_wifi_btn_scan, 336, 70);
+    lv_obj_set_style_radius(s_wifi_btn_scan, 6, 0);
+    lv_obj_set_style_bg_color(s_wifi_btn_scan, lv_color_hex(0x1E88E5), 0);
+    lv_obj_add_event_cb(s_wifi_btn_scan, wifi_scan_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lsc = lv_label_create(s_wifi_btn_scan);
+    lv_label_set_text(lsc, LV_SYMBOL_REFRESH " SCAN");
+    lv_obj_set_style_text_color(lsc, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lsc, UI_FONT_14, 0);
+    lv_obj_center(lsc);
+
+    s_wifi_ap_list = lv_obj_create(card);
+    lv_obj_set_size(s_wifi_ap_list, 440, 210);
+    lv_obj_set_pos(s_wifi_ap_list, 4, 108);
+    lv_obj_set_style_bg_color(s_wifi_ap_list, lv_color_hex(0x0D121A), 0);
+    lv_obj_set_style_border_width(s_wifi_ap_list, 1, 0);
+    lv_obj_set_style_border_color(s_wifi_ap_list, lv_color_hex(0x232E40), 0);
+    lv_obj_set_style_radius(s_wifi_ap_list, 8, 0);
+    lv_obj_set_style_pad_all(s_wifi_ap_list, 8, 0);
+    lv_obj_set_style_pad_row(s_wifi_ap_list, 6, 0);
+    lv_obj_set_flex_flow(s_wifi_ap_list, LV_FLEX_FLOW_COLUMN);
+
+    /* Right column: SSID + Password inputs + Connect / Back buttons */
+    lv_obj_t *lbl_ssid = lv_label_create(card);
+    lv_label_set_text(lbl_ssid, "SSID (Network Name)");
+    lv_obj_set_style_text_color(lbl_ssid, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(lbl_ssid, UI_FONT_14, 0);
+    lv_obj_set_pos(lbl_ssid, 466, 74);
+
+    s_wifi_ta_ssid = lv_textarea_create(card);
+    lv_obj_set_size(s_wifi_ta_ssid, 480, 42);
+    lv_obj_set_pos(s_wifi_ta_ssid, 466, 98);
+    lv_textarea_set_one_line(s_wifi_ta_ssid, true);
+    lv_textarea_set_max_length(s_wifi_ta_ssid, 32);
+    lv_textarea_set_placeholder_text(s_wifi_ta_ssid, "Tap network on left or enter SSID");
+    lv_obj_set_style_bg_color(s_wifi_ta_ssid, lv_color_hex(0x0D121A), 0);
+    lv_obj_set_style_text_color(s_wifi_ta_ssid, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_color(s_wifi_ta_ssid, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_border_color(s_wifi_ta_ssid, lv_color_hex(0x42A5F5), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(s_wifi_ta_ssid, 1, 0);
+    lv_obj_set_style_radius(s_wifi_ta_ssid, 6, 0);
+    lv_obj_set_style_text_font(s_wifi_ta_ssid, UI_FONT_18, 0);
+    lv_obj_set_style_pad_ver(s_wifi_ta_ssid, 8, 0);
+    lv_obj_add_event_cb(s_wifi_ta_ssid, wifi_ta_focus_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_wifi_ta_ssid, wifi_ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+
+    lv_obj_t *lbl_pw = lv_label_create(card);
+    lv_label_set_text(lbl_pw, "Password (leave blank for Open AP)");
+    lv_obj_set_style_text_color(lbl_pw, lv_color_hex(0x90CAF9), 0);
+    lv_obj_set_style_text_font(lbl_pw, UI_FONT_14, 0);
+    lv_obj_set_pos(lbl_pw, 466, 152);
+
+    s_wifi_ta_pass = lv_textarea_create(card);
+    lv_obj_set_size(s_wifi_ta_pass, 396, 42);
+    lv_obj_set_pos(s_wifi_ta_pass, 466, 176);
+    lv_textarea_set_one_line(s_wifi_ta_pass, true);
+    lv_textarea_set_password_mode(s_wifi_ta_pass, true);
+    lv_textarea_set_max_length(s_wifi_ta_pass, 63);
+    lv_textarea_set_placeholder_text(s_wifi_ta_pass, "Wi-Fi Password");
+    lv_obj_set_style_bg_color(s_wifi_ta_pass, lv_color_hex(0x0D121A), 0);
+    lv_obj_set_style_text_color(s_wifi_ta_pass, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_color(s_wifi_ta_pass, lv_color_hex(0x3B4A62), 0);
+    lv_obj_set_style_border_color(s_wifi_ta_pass, lv_color_hex(0x42A5F5), LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(s_wifi_ta_pass, 1, 0);
+    lv_obj_set_style_radius(s_wifi_ta_pass, 6, 0);
+    lv_obj_set_style_text_font(s_wifi_ta_pass, UI_FONT_18, 0);
+    lv_obj_set_style_pad_ver(s_wifi_ta_pass, 8, 0);
+    lv_obj_add_event_cb(s_wifi_ta_pass, wifi_ta_focus_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_wifi_ta_pass, wifi_ta_focus_cb, LV_EVENT_FOCUSED, NULL);
+
+    lv_obj_t *btn_show = lv_button_create(card);
+    lv_obj_set_size(btn_show, 74, 42);
+    lv_obj_set_pos(btn_show, 872, 176);
+    lv_obj_set_style_radius(btn_show, 6, 0);
+    lv_obj_set_style_bg_color(btn_show, lv_color_hex(0x263238), 0);
+    lv_obj_set_style_border_width(btn_show, 1, 0);
+    lv_obj_set_style_border_color(btn_show, lv_color_hex(0x546E7A), 0);
+    lv_obj_add_event_cb(btn_show, wifi_show_pass_cb, LV_EVENT_CLICKED, NULL);
+    s_wifi_lbl_show = lv_label_create(btn_show);
+    lv_label_set_text(s_wifi_lbl_show, "SHOW");
+    lv_obj_set_style_text_color(s_wifi_lbl_show, lv_color_hex(0xCFD8DC), 0);
+    lv_obj_set_style_text_font(s_wifi_lbl_show, UI_FONT_14, 0);
+    lv_obj_center(s_wifi_lbl_show);
+
+    lv_obj_t *btn_conn = lv_button_create(card);
+    lv_obj_set_size(btn_conn, 232, 48);
+    lv_obj_set_pos(btn_conn, 466, 268);
+    lv_obj_set_style_radius(btn_conn, 8, 0);
+    lv_obj_set_style_bg_color(btn_conn, lv_color_hex(0x00C853), 0);
+    lv_obj_add_event_cb(btn_conn, wifi_connect_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lco = lv_label_create(btn_conn);
+    lv_label_set_text(lco, "CONNECT & SAVE");
+    lv_obj_set_style_text_color(lco, lv_color_hex(0x081C0F), 0);
+    lv_obj_set_style_text_font(lco, UI_FONT_18, 0);
+    lv_obj_center(lco);
+
+    lv_obj_t *btn_bk = lv_button_create(card);
+    lv_obj_set_size(btn_bk, 232, 48);
+    lv_obj_set_pos(btn_bk, 714, 268);
+    lv_obj_set_style_radius(btn_bk, 8, 0);
+    lv_obj_set_style_bg_color(btn_bk, lv_color_hex(0x263238), 0);
+    lv_obj_set_style_border_width(btn_bk, 1, 0);
+    lv_obj_set_style_border_color(btn_bk, lv_color_hex(0x546E7A), 0);
+    lv_obj_add_event_cb(btn_bk, wifi_modal_back_to_rem_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *lbk = lv_label_create(btn_bk);
+    lv_label_set_text(lbk, "BACK TO REMOTE");
+    lv_obj_set_style_text_color(lbk, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbk, UI_FONT_18, 0);
+    lv_obj_center(lbk);
+
+    /* Docked full-width QWERTY keyboard */
+    s_wifi_kb = lv_keyboard_create(s_wifi_modal);
+    lv_obj_set_size(s_wifi_kb, 1004, 228);
+    lv_obj_align(s_wifi_kb, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_add_event_cb(s_wifi_kb, wifi_kb_event_cb, LV_EVENT_READY, NULL);
+    lv_obj_add_event_cb(s_wifi_kb, wifi_kb_event_cb, LV_EVENT_CANCEL, NULL);
+    lv_obj_add_flag(s_wifi_kb, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_panel_set_net_ops(const ui_net_ops_t *ops)
+{
+    if (ops) {
+        s_net_ops = *ops;
+        s_net_ops_set = true;
+    } else {
+        memset(&s_net_ops, 0, sizeof(s_net_ops));
+        s_net_ops_set = false;
+    }
+    if (s_rem_btn_wifi_cfg) {
+        if (s_net_ops_set) lv_obj_remove_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
+        else               lv_obj_add_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void ui_panel_update_net_state(const ui_net_state_t *st)
+{
+    if (!st) return;
+    s_net_state = *st;
+    if (s_wifi_modal && !lv_obj_has_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN)) {
+        wifi_modal_refresh_ui();
+    }
 }
 
 
@@ -7082,8 +7723,9 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_center(s_lbl_ameter_btn);
     realign_footer_pills();
 
-    /* --- 5. Top-Layer Full-Screen Overlays (CFG IP Modal + Clarifier + High-SWR Alarm + Sleep Shield) --- */
+    /* --- 5. Top-Layer Full-Screen Overlays (Remote/Wi-Fi + CFG IP + Clarifier + High-SWR Alarm + Sleep Shield) --- */
     build_remote_modal(scr);
+    build_wifi_modal(scr);
     build_cfg_ip_modal(scr);
     build_clar_modal(scr);
     build_swr_alarm_overlay(scr);

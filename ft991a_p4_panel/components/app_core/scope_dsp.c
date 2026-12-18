@@ -12,27 +12,33 @@ static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 #define SCOPE_LOCK()   pthread_mutex_lock(&s_lock)
 #define SCOPE_UNLOCK() pthread_mutex_unlock(&s_lock)
 #elif defined(ESP_PLATFORM)
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 static StaticSemaphore_t s_lock_buf;
 static SemaphoreHandle_t s_lock = NULL;
 #define SCOPE_LOCK()   do { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); } while (0)
 #define SCOPE_UNLOCK() do { if (s_lock) xSemaphoreGive(s_lock); } while (0)
+#define SCOPE_EXT_BSS  EXT_RAM_BSS_ATTR
 #else
 #define SCOPE_LOCK()   ((void)0)
 #define SCOPE_UNLOCK() ((void)0)
 #endif
 
-static float    s_hann[SCOPE_FFT_SIZE];
-static float    s_fft_re[SCOPE_FFT_SIZE];
-static float    s_fft_im[SCOPE_FFT_SIZE];
-static float    s_avg_db[SCOPE_FFT_SIZE];
+#ifndef SCOPE_EXT_BSS
+#define SCOPE_EXT_BSS
+#endif
+
+static SCOPE_EXT_BSS float s_hann[SCOPE_FFT_SIZE];
+static SCOPE_EXT_BSS float s_fft_re[SCOPE_FFT_SIZE];
+static SCOPE_EXT_BSS float s_fft_im[SCOPE_FFT_SIZE];
+static SCOPE_EXT_BSS float s_avg_db[SCOPE_FFT_SIZE];
 static uint16_t s_lut565[256];
 static bool     s_inited = false;
 static bool     s_avg_valid = false;
 #define SCOPE_AVG_ALPHA_MED 0.42f
 
-static scope_spectrum_t s_latest;
+static SCOPE_EXT_BSS scope_spectrum_t s_latest;
 
 static uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b)
 {

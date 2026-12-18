@@ -391,6 +391,9 @@ static void codecs_init_for_active(void)
 
 static remote_codec_t negotiate_codec(remote_profile_t prof, uint8_t peer_caps)
 {
+    if (s_rl.cfg.no_audio || peer_caps == 0U) {
+        return REMOTE_CODEC_NONE;
+    }
     if (prof == REMOTE_PROF_LAN) {
         return REMOTE_CODEC_PCM16;
     }
@@ -398,14 +401,15 @@ static remote_codec_t negotiate_codec(remote_profile_t prof, uint8_t peer_caps)
     if (peer_caps & RL_CAP_OPUS) {
         return REMOTE_CODEC_OPUS;
     }
-#else
-    (void)peer_caps;
 #endif
     return REMOTE_CODEC_ADPCM;
 }
 
 static uint8_t local_codec_caps(void)
 {
+    if (s_rl.cfg.no_audio) {
+        return 0U;
+    }
     uint8_t c = RL_CAP_PCM16 | RL_CAP_ADPCM;
 #if defined(HAVE_OPUS)
     c |= RL_CAP_OPUS;
@@ -869,7 +873,8 @@ static void pump_server_scope(uint32_t now_ms)
 
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
 {
-    if (!s_rl.inited || !s_rl.st.connected || !s_rl.rig_online || !pcm || frames == 0U) return;
+    if (!s_rl.inited || !s_rl.st.connected || !s_rl.rig_online ||
+        s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE || !pcm || frames == 0U) return;
 
     RL_LOCK(s_rl.aud_lock);
     for (size_t i = 0; i < frames; i++) {
@@ -920,7 +925,8 @@ static void push_decoded_16k_mono_to_bridge(const int16_t *mono, size_t n_smps)
 
 static void pump_outgoing_audio(void)
 {
-    if (!s_rl.st.connected || !s_rl.peer_udp_valid || !s_rl.rig_online) return;
+    if (!s_rl.st.connected || !s_rl.peer_udp_valid || !s_rl.rig_online ||
+        s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE) return;
 
     size_t frame_smps = (s_rl.st.codec == REMOTE_CODEC_PCM16)
                             ? RL_LAN_FRAME_SMPS
@@ -1078,12 +1084,12 @@ static void handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uin
                 drop_active_session(false);
                 return;
             }
-            if (pl[2] < (uint8_t)REMOTE_CODEC_PCM16 || pl[2] > (uint8_t)REMOTE_CODEC_ADPCM) {
+            if (pl[2] > (uint8_t)REMOTE_CODEC_ADPCM) {
                 drop_active_session(false);
                 return;
             }
             s_rl.st.profile            = (pl[1] == 1U) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
-            s_rl.st.codec              = (remote_codec_t)pl[2];
+            s_rl.st.codec              = s_rl.cfg.no_audio ? REMOTE_CODEC_NONE : (remote_codec_t)pl[2];
 #if !defined(HAVE_OPUS)
             if (s_rl.st.codec == REMOTE_CODEC_OPUS) {
                 s_rl.st.codec = REMOTE_CODEC_ADPCM;
@@ -1274,7 +1280,7 @@ static void poll_udp_rx(uint32_t now_ms)
             }
             recompute_quality();
         } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && (plen & 1U) == 0U) {
-            if (!s_rl.rig_online) continue;
+            if (!s_rl.rig_online || s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE) continue;
             size_t n_smps = plen / 2U;
             if (n_smps <= RL_WAN_FRAME_SMPS) {
                 int16_t *mono = s_rl.audio_mono_tmp;
@@ -1297,7 +1303,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #if defined(HAVE_OPUS)
         else if (type == RL_UDP_AUDIO_OPUS && s_rl.opus_dec && plen > 0) {
-            if (!s_rl.rig_online) continue;
+            if (!s_rl.rig_online || s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE) continue;
             int16_t *mono = s_rl.audio_mono_tmp;
             if (missed > 0 && missed <= 2U) {
                 int n_plc = opus_decode(s_rl.opus_dec, NULL, 0, mono, (int)RL_WAN_FRAME_SMPS, 0);
@@ -1320,7 +1326,7 @@ static void poll_udp_rx(uint32_t now_ms)
         }
 #endif
         else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U) {
-            if (!s_rl.rig_online) continue;
+            if (!s_rl.rig_online || s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE) continue;
             int16_t *mono = s_rl.audio_mono_tmp;
             size_t n_dec = ima_decode_block(pl, plen, mono, RL_WAN_FRAME_SMPS);
             if (n_dec > 0) {
@@ -1524,6 +1530,7 @@ void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms)
 
     bool changed = (cfg->role != s_rl.cfg.role) ||
                    (cfg->profile != s_rl.cfg.profile) ||
+                   (cfg->no_audio != s_rl.cfg.no_audio) ||
                    (cfg->port != s_rl.cfg.port) ||
                    (strncmp(cfg->server_ip, s_rl.cfg.server_ip, sizeof(s_rl.cfg.server_ip)) != 0);
 
@@ -1546,14 +1553,14 @@ void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms)
     close_all_sockets();
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
-        audio_bridge_set_rx_tap(audio_tap_adapter, NULL);
+        audio_bridge_set_rx_tap(s_rl.cfg.no_audio ? NULL : audio_tap_adapter, NULL);
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
         amp_client_set_remote_client_mode(false);
         (void)open_server_sockets(s_rl.cfg.port);
     } else if (s_rl.cfg.role == REMOTE_ROLE_CLIENT) {
         audio_bridge_set_rx_tap(NULL, NULL);
-        audio_bridge_set_tx_tap(audio_tap_adapter, NULL);
+        audio_bridge_set_tx_tap(s_rl.cfg.no_audio ? NULL : audio_tap_adapter, NULL);
         cat_engine_set_remote_client_mode(true);
         amp_client_set_remote_client_mode(true);
         start_client_connect(now_ms);
@@ -1841,6 +1848,7 @@ const char *remote_link_codec_str(remote_codec_t codec)
         case REMOTE_CODEC_PCM16: return "PCM16";
         case REMOTE_CODEC_OPUS:  return "OPUS";
         case REMOTE_CODEC_ADPCM: return "ADPCM";
+        case REMOTE_CODEC_NONE:  return "NO AUDIO";
         default:                 return "---";
     }
 }

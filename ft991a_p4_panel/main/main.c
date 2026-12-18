@@ -20,6 +20,7 @@
 #include "cat_engine.h"
 #include "panel_json.h"
 #include "p4_display.h"
+#include "p4_net.h"
 #include "remote_link.h"
 #include "ui_panel.h"
 #include "web_ui_html.h"
@@ -35,8 +36,10 @@ static const char *TAG = "ft991a_p4";
 #define HTTP_MAX_POST_SZ    262144U /* 256 KB for multi-bank decks */
 #define HTTP_RECV_MAX_TMO   5
 #define CFG_APPLY_TMO_MS    3000U
+#define HTTP_SERVER_PORT    8080U
 
 static httpd_handle_t s_httpd = NULL;
+static bool           s_net_has_ip = false;
 
 /* Synchronizes btn_store/cat_engine access between httpd task and app_main */
 static SemaphoreHandle_t s_state_lock = NULL;
@@ -210,6 +213,7 @@ void ft991a_start_http_server(void)
     if (s_httpd != NULL) return;
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = HTTP_SERVER_PORT;
     if (httpd_start(&s_httpd, &config) == ESP_OK) {
         const httpd_uri_t u_root = { .uri = "/",           .method = HTTP_GET,  .handler = http_root_get_handler };
         const httpd_uri_t u_get  = { .uri = "/api/config", .method = HTTP_GET,  .handler = http_cfg_get_handler };
@@ -233,7 +237,9 @@ void ft991a_stop_http_server(void)
 static void on_esp_http_toggle(bool enable)
 {
     if (enable) {
-        ft991a_start_http_server();
+        if (s_net_has_ip) {
+            ft991a_start_http_server();
+        }
     } else {
         ft991a_stop_http_server();
     }
@@ -365,6 +371,10 @@ void app_main(void)
     btn_store_init_defaults();
     init_spiffs_storage();
     ESP_ERROR_CHECK(p4_display_init());
+    ESP_ERROR_CHECK_WITHOUT_ABORT(p4_net_init());
+
+    ui_net_ops_t net_ops;
+    p4_net_get_ui_ops(&net_ops);
 
     /* Lock order invariant: p4_display_lock() is always OUTER, s_state_lock INNER. */
     p4_display_lock(0);
@@ -372,6 +382,8 @@ void app_main(void)
         xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
     }
     ui_panel_init(on_esp_ui_cat_tx);
+    ui_panel_set_net_ops(&net_ops);
+    ui_panel_set_net_status("NO LINK");
     ui_panel_set_http_toggle_cb(on_esp_http_toggle);
     ui_panel_set_standby_cb(on_esp_standby);
     ui_panel_set_remote_cfg_cb(on_esp_remote_cfg_changed);
@@ -397,8 +409,6 @@ void app_main(void)
 
     ft991a_set_backlight(true);
 
-    /* Call ft991a_init_sntp() and (if cfg->http_enabled) ft991a_start_http_server()
-     * once your Ethernet / Wi-Fi netif obtains an IP address. */
     uint8_t rx_buf[128];
     while (1) {
         int n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(10));
@@ -407,6 +417,26 @@ void app_main(void)
         p4_display_lock(0);
         if (s_state_lock) {
             xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+        }
+
+        ui_net_state_t nst;
+        char active_ip[24];
+        if (p4_net_poll_state(&nst, active_ip, sizeof(active_ip))) {
+            ui_panel_update_net_state(&nst);
+            bool has_ip = (active_ip[0] != '\0');
+            s_net_has_ip = has_ip;
+            if (has_ip) {
+                char url[40];
+                snprintf(url, sizeof(url), "%s:%u", active_ip, (unsigned)HTTP_SERVER_PORT);
+                ui_panel_set_net_status(url);
+                ft991a_init_sntp();
+                if (btn_store_get_cfg()->http_enabled) {
+                    ft991a_start_http_server();
+                }
+            } else {
+                ui_panel_set_net_status("NO LINK");
+                ft991a_stop_http_server();
+            }
         }
 
         if (n > 0) {

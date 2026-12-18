@@ -125,6 +125,7 @@ typedef enum {
 typedef struct {
     remote_role_t    role;
     remote_profile_t profile;
+    bool             no_audio;
     char             server_ip[64];
     uint16_t         port;
     uint16_t         lan_timeout_sec;

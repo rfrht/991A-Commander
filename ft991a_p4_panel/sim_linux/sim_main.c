@@ -262,7 +262,7 @@ static void on_sim_remote_cfg_changed(void)
     sim_amp_ws_configure(local_amp, cfg->amp.ip);
     remote_link_apply_config(&cfg->remote, sim_now_ms());
     update_dvs_rx_mute(cat_engine_get_state());
-    sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
+    sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
     panel_json_save_file(SIM_JSON_PATH);
 }
 
@@ -371,7 +371,7 @@ int main(int argc, char **argv)
     {
         const panel_cfg_t *cfg = btn_store_get_cfg();
         sim_amp_ws_configure(false, cfg->amp.ip);
-        sim_audio_init(cfg->headset.enabled, cfg->remote.role);
+        sim_audio_init(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
         if (!s_headless) {
             sim_hid_sc60_init(on_sc60_phone_toggle);
         }
@@ -436,7 +436,7 @@ int main(int argc, char **argv)
             sim_amp_ws_configure(local_amp, cfg->amp.ip);
             remote_link_apply_config(&cfg->remote, now_ms);
             update_dvs_rx_mute(cat_engine_get_state());
-            sim_audio_configure(cfg->headset.enabled, cfg->remote.role);
+            sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
             if (!s_headless) {
                 ui_panel_reload_all();
             }

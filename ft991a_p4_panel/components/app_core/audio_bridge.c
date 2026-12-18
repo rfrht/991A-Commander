@@ -8,6 +8,7 @@ typedef pthread_mutex_t ab_mutex_t;
 #define AB_LOCK(m)         pthread_mutex_lock(&(m))
 #define AB_UNLOCK(m)       pthread_mutex_unlock(&(m))
 #elif defined(ESP_PLATFORM)
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 typedef struct {
@@ -17,6 +18,7 @@ typedef struct {
 #define AB_MUTEX_INIT(m)   do { (m).h = xSemaphoreCreateMutexStatic(&(m).buf); } while (0)
 #define AB_LOCK(m)         do { if ((m).h) xSemaphoreTake((m).h, portMAX_DELAY); } while (0)
 #define AB_UNLOCK(m)       do { if ((m).h) xSemaphoreGive((m).h); } while (0)
+#define AB_EXT_BSS         EXT_RAM_BSS_ATTR
 #else
 typedef int ab_mutex_t;
 #define AB_MUTEX_INIT(m)   ((void)(m))
@@ -24,15 +26,20 @@ typedef int ab_mutex_t;
 #define AB_UNLOCK(m)       ((void)(m))
 #endif
 
+#ifndef AB_EXT_BSS
+#define AB_EXT_BSS
+#endif
+
 /* 16384 stereo frames (~341 ms @ 48 kHz); target fill = 2048 frames (~42.6 ms) */
 #define AB_RING_FRAMES       16384U
 #define AB_RING_MASK         (AB_RING_FRAMES - 1U)
 #define AB_TARGET_FILL       2048U
 #define AB_ZERO_CHUNK_FRAMES 256U
+#define AB_RING_SAMPLES      (AB_RING_FRAMES * AUDIO_BRIDGE_CHANNELS)
 
 typedef struct {
     ab_mutex_t lock;
-    int16_t    ring[AB_RING_FRAMES * AUDIO_BRIDGE_CHANNELS];
+    int16_t   *ring;
     uint32_t   wr_idx;
     uint32_t   rd_idx;
     double     frac_pos;
@@ -41,6 +48,8 @@ typedef struct {
     bool       primed;
 } ab_stream_t;
 
+static AB_EXT_BSS int16_t s_rx_ring[AB_RING_SAMPLES];
+static AB_EXT_BSS int16_t s_tx_ring[AB_RING_SAMPLES];
 static ab_stream_t s_rx;
 static ab_stream_t s_tx;
 static bool s_inited = false;
@@ -61,7 +70,9 @@ static void stream_reset(ab_stream_t *st)
     st->prev_l = 0;
     st->prev_r = 0;
     st->primed = false;
-    memset(st->ring, 0, sizeof(st->ring));
+    if (st->ring) {
+        memset(st->ring, 0, AB_RING_SAMPLES * sizeof(int16_t));
+    }
     AB_UNLOCK(st->lock);
 }
 
@@ -143,6 +154,10 @@ void audio_bridge_init(void)
     if (s_inited) return;
     memset(&s_rx, 0, sizeof(s_rx));
     memset(&s_tx, 0, sizeof(s_tx));
+    memset(s_rx_ring, 0, sizeof(s_rx_ring));
+    memset(s_tx_ring, 0, sizeof(s_tx_ring));
+    s_rx.ring = s_rx_ring;
+    s_tx.ring = s_tx_ring;
     AB_MUTEX_INIT(s_rx.lock);
     AB_MUTEX_INIT(s_tx.lock);
     s_inited = true;

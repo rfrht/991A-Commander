@@ -108,6 +108,11 @@ void btn_store_init_defaults(void)
 
     s_cfg.remote.role = REMOTE_ROLE_LOCAL;
     s_cfg.remote.profile = REMOTE_PROF_LAN;
+#if defined(ESP_PLATFORM)
+    s_cfg.remote.no_audio = true;
+#else
+    s_cfg.remote.no_audio = false;
+#endif
     snprintf(s_cfg.remote.server_ip, sizeof(s_cfg.remote.server_ip), "127.0.0.1");
     s_cfg.remote.port = REMOTE_DEFAULT_PORT;
     s_cfg.remote.lan_timeout_sec = REMOTE_DEFAULT_LAN_TMO_SEC;

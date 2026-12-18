@@ -2,3 +2,6 @@ dependencies:
   espressif/esp_lcd_jd9165: "^2.0.0"
   espressif/esp_lcd_touch_gt911: "^1.1.0"
   espressif/esp_lvgl_port: "^2.9.3"
+  espressif/ip101: "^1.1.0"
+  espressif/esp_hosted: "^3.0.7"
+  espressif/esp_wifi_remote: "^1.6.4"

@@ -198,6 +198,7 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
     cJSON *rem = cJSON_AddObjectToObject(root, "remote");
     cJSON_AddStringToObject(rem, "role", remote_link_role_str(cfg->remote.role));
     cJSON_AddStringToObject(rem, "profile", remote_link_profile_str(cfg->remote.profile));
+    cJSON_AddBoolToObject(rem, "no_audio", cfg->remote.no_audio);
     cJSON_AddStringToObject(rem, "server_ip", cfg->remote.server_ip);
     cJSON_AddNumberToObject(rem, "port", (double)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT));
     cJSON_AddNumberToObject(rem, "lan_timeout_sec", (double)(cfg->remote.lan_timeout_sec ? cfg->remote.lan_timeout_sec : REMOTE_DEFAULT_LAN_TMO_SEC));
@@ -395,6 +396,10 @@ bool panel_json_apply_config(const char *json_str)
         rv = cJSON_GetObjectItemCaseSensitive(j_rem, "profile");
         if (cJSON_IsString(rv) && rv->valuestring) {
             cfg->remote.profile = (strcmp(rv->valuestring, "wan") == 0) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
+        }
+        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "no_audio");
+        if (cJSON_IsBool(rv)) {
+            cfg->remote.no_audio = cJSON_IsTrue(rv);
         }
         safe_copy_str(cfg->remote.server_ip, sizeof(cfg->remote.server_ip),
                       cJSON_GetObjectItemCaseSensitive(j_rem, "server_ip"));
