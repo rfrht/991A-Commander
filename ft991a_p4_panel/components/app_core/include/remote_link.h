@@ -91,6 +91,7 @@ void remote_link_set_scope_hw_cb(remote_scope_hw_cb_t cb, void *ctx);
 void remote_link_set_local_sdr_present(bool present);
 
 void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms);
+void remote_link_force_reconnect(uint32_t now_ms);
 void remote_link_tick(uint32_t now_ms);
 void remote_link_shutdown(void);
 

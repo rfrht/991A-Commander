@@ -540,6 +540,10 @@ static void drop_active_session(bool disarm_if_server)
         close(s_rl.tcp_fd);
         s_rl.tcp_fd = -1;
     }
+    if (s_rl.cfg.role == REMOTE_ROLE_CLIENT && s_rl.udp_fd >= 0) {
+        close(s_rl.udp_fd);
+        s_rl.udp_fd = -1;
+    }
     s_rl.tcp_connecting = false;
     s_rl.tcp_rx_len = 0;
     s_rl.peer_udp_valid = false;
@@ -1147,24 +1151,39 @@ static void poll_tcp_rx(uint32_t now_ms)
     if (s_rl.tcp_fd < 0) return;
 
     if (s_rl.tcp_connecting) {
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(s_rl.tcp_fd, &wfds);
+        FD_SET(s_rl.tcp_fd, &efds);
+        struct timeval tv = { 0, 0 };
+        int r = select(s_rl.tcp_fd + 1, NULL, &wfds, &efds, &tv);
+        if (r < 0) {
+            if (errno != EINTR) {
+                drop_active_session(false);
+            }
+            return;
+        }
+        if (r == 0) {
+            return; /* SYN/SYN-ACK still in flight */
+        }
         int err = 0;
         socklen_t elen = sizeof(err);
-        if (getsockopt(s_rl.tcp_fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-            struct sockaddr_in peer;
-            socklen_t plen = sizeof(peer);
-            if (getpeername(s_rl.tcp_fd, (struct sockaddr *)&peer, &plen) == 0) {
-                s_rl.tcp_connecting = false;
-                set_tcp_opts(s_rl.tcp_fd);
-                uint8_t hello[8];
-                hello[0] = (uint8_t)s_rl.cfg.profile;
-                hello[1] = local_codec_caps();
-                wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
-                wr_u32(hello + 4, 0U);
-                tcp_send_frame(s_rl.tcp_fd, RL_TCP_HELLO, hello, sizeof(hello));
-                s_rl.last_rx_ms = now_ms;
-            }
-        } else if (err != 0 && err != EINPROGRESS) {
+        if (FD_ISSET(s_rl.tcp_fd, &efds) ||
+            getsockopt(s_rl.tcp_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
+            err != 0) {
             drop_active_session(false);
+            return;
+        }
+        s_rl.tcp_connecting = false;
+        set_tcp_opts(s_rl.tcp_fd);
+        uint8_t hello[8];
+        hello[0] = (uint8_t)s_rl.cfg.profile;
+        hello[1] = local_codec_caps();
+        wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
+        wr_u32(hello + 4, 0U);
+        if (tcp_send_frame(s_rl.tcp_fd, RL_TCP_HELLO, hello, sizeof(hello))) {
+            s_rl.last_rx_ms = now_ms;
         }
         return;
     }
@@ -1574,6 +1593,24 @@ void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms)
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
         amp_client_set_remote_client_mode(false);
+    }
+
+    recompute_quality();
+    notify_status();
+}
+
+void remote_link_force_reconnect(uint32_t now_ms)
+{
+    if (!s_rl.inited || s_rl.cfg.role == REMOTE_ROLE_LOCAL) return;
+
+    server_safety_disarm_if_tx();
+    close_all_sockets();
+    s_rl.resolved_valid = false;
+
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        (void)open_server_sockets(s_rl.cfg.port);
+    } else if (s_rl.cfg.role == REMOTE_ROLE_CLIENT) {
+        start_client_connect(now_ms);
     }
 
     recompute_quality();

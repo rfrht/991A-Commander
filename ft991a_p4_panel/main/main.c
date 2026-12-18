@@ -41,6 +41,7 @@ static const char *TAG = "ft991a_p4";
 
 static httpd_handle_t s_httpd = NULL;
 static bool           s_net_has_ip = false;
+static char           s_active_ip[24] = "";
 
 /* Synchronizes btn_store/cat_engine access between httpd task and app_main */
 static SemaphoreHandle_t s_state_lock = NULL;
@@ -447,9 +448,11 @@ void app_main(void)
         char active_ip[24];
         if (p4_net_poll_state(&nst, active_ip, sizeof(active_ip))) {
             ui_panel_update_net_state(&nst);
-            bool prev_ip = s_net_has_ip;
+            bool prev_has_ip = s_net_has_ip;
             bool has_ip = (active_ip[0] != '\0');
+            bool ip_changed = (strcmp(active_ip, s_active_ip) != 0);
             s_net_has_ip = has_ip;
+            snprintf(s_active_ip, sizeof(s_active_ip), "%s", active_ip);
             if (has_ip) {
                 char url[40];
                 snprintf(url, sizeof(url), "%s:%u", active_ip, (unsigned)HTTP_SERVER_PORT);
@@ -462,8 +465,10 @@ void app_main(void)
                 ui_panel_set_net_status("NO LINK");
                 ft991a_stop_http_server();
             }
-            if (has_ip != prev_ip) {
+            if (has_ip != prev_has_ip) {
                 apply_esp_remote_config(now_ms);
+            } else if (has_ip && ip_changed) {
+                remote_link_force_reconnect(now_ms);
             }
         }
 
