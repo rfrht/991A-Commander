@@ -89,7 +89,7 @@ typedef int rl_mutex_t;
 #define RL_HB_LAN_MS        200U
 #define RL_HB_WAN_MS        500U
 #define RL_RECONNECT_MS     2000U
-#define RL_METER_LAN_MS     40U
+#define RL_METER_LAN_MS     20U
 #define RL_METER_WAN_MS     80U
 #define RL_STATE_MIN_MS     60U
 #define RL_STATE_KEEPALIVE_MS 1000U

@@ -329,22 +329,37 @@ static lv_obj_t *s_band_btns[12];
 static bool      s_in_freq_view = false;
 static char      s_freq_digits[8] = "";
 
-/* Dedicated Analog Multi-Scale Meter (RM0; + MS;) */
-#define AMETER_CX          494
-#define AMETER_CY          470
-#define AMETER_START_DEG   225.0f
-#define AMETER_SPAN_DEG    90.0f
-#define AMETER_R_S         412
-#define AMETER_R_PO        348
-#define AMETER_R_SWR       286
-#define AMETER_R_ALC       228
-#define AMETER_MAX_TICKS       48
-#define AMETER_MAX_LBLS        36
-/* Analog Meter PO Snappy PEP envelope + brisk mechanical needle ballistics */
-#define AMETER_PO_PEP_HOLD_MS  150U
-#define AMETER_PO_PEP_DECAY_MS 360.0f
-#define AMETER_PO_ATK_MS       36.0f
-#define AMETER_PO_DEC_MS       120.0f
+/* Dedicated Analog Multi-Scale Meter (RM0; + MS;) with cached RGB565 dial face */
+#define AMETER_CX               494
+#define AMETER_CY               470
+#define AMETER_START_DEG        225.0f
+#define AMETER_SPAN_DEG         90.0f
+#define AMETER_R_S              412
+#define AMETER_R_PO             348
+#define AMETER_R_SWR            286
+#define AMETER_R_ALC            228
+#define AMETER_FB_X0            188
+#define AMETER_FB_Y0            44
+#define AMETER_FB_W             612
+#define AMETER_FB_H             280
+#define AMETER_MAX_LBLS         36
+#define AMETER_BG_HEX           0x090D14U
+
+/* Critically damped zero-overshoot needle ballistics + crest-hold parameters */
+#define AMETER_RX_HOLD_MS       85U
+#define AMETER_RX_ENV_DEC_MS    160.0f
+#define AMETER_RX_ATK_MS        11.0f
+#define AMETER_RX_DEC_MS        50.0f
+
+#define AMETER_TX_HOLD_MS       160U
+#define AMETER_TX_ENV_DEC_MS    280.0f
+#define AMETER_TX_ATK_MS        12.0f
+#define AMETER_TX_DEC_MS        55.0f
+
+#define AMETER_AMP_HOLD_MS      280U
+#define AMETER_AMP_ENV_DEC_MS   380.0f
+#define AMETER_AMP_ATK_MS       15.0f
+#define AMETER_AMP_DEC_MS       65.0f
 #define AMETER_AMP_PEAK_HOLD_MS 2000U
 
 typedef enum {
@@ -355,10 +370,22 @@ typedef enum {
     AMETER_SCALE_AMP = 4
 } ameter_scale_t;
 
+typedef struct {
+    float    pos;
+    float    vel;
+    float    env;
+    uint32_t hold_until_ms;
+    uint32_t last_tick_ms;
+    float    last_drawn_pos;
+} meter_needle_phys_t;
+
 static lv_obj_t *s_btn_ameter = NULL;
 static lv_obj_t *s_lbl_ameter_btn = NULL;
 static lv_obj_t *s_ameter_cont = NULL;
 static lv_obj_t *s_ameter_dial = NULL;
+static lv_obj_t *s_ameter_bg_img = NULL;
+static uint16_t *s_ameter_bg_buf = NULL;
+static lv_image_dsc_t s_ameter_bg_dsc;
 static lv_obj_t *s_ameter_lbl_mode = NULL;
 static lv_obj_t *s_ameter_lbl_val = NULL;
 static lv_obj_t *s_ameter_needle = NULL;
@@ -369,44 +396,37 @@ static lv_obj_t *s_ameter_btn_alc = NULL;
 static lv_obj_t *s_ameter_btn_amp = NULL;
 static lv_obj_t *s_ameter_lbl_amp = NULL;
 
-static lv_obj_t *s_ameter_arcs[12];
-static uint8_t   s_ameter_arc_scale[12];
-static uint32_t  s_ameter_arc_col[12];
-static int       s_ameter_arc_cnt = 0;
-
-static lv_obj_t *s_ameter_tick_objs[AMETER_MAX_TICKS];
-static lv_point_precise_t s_ameter_tick_pts[AMETER_MAX_TICKS][2];
-static uint8_t   s_ameter_tick_scale[AMETER_MAX_TICKS];
-static uint32_t  s_ameter_tick_col[AMETER_MAX_TICKS];
-static int       s_ameter_tick_cnt = 0;
-
 static lv_obj_t *s_ameter_lbl_objs[AMETER_MAX_LBLS];
 static uint8_t   s_ameter_lbl_scale[AMETER_MAX_LBLS];
 static uint32_t  s_ameter_lbl_col[AMETER_MAX_LBLS];
 static int       s_ameter_lbl_cnt = 0;
 
-/* Track PO ring objects so they dynamically switch between Radio (5-150W) and Amp (0-600W) */
-static int       s_ameter_po_arc_idx[3] = { -1, -1, -1 };
+/* Track PO ring labels so they dynamically switch: 0=Radio 5-150W, 1=Amp LOW 0-450W, 2=Amp HIGH 0-550W */
 static int       s_ameter_po_tag_lbl_idx = -1;
-static int       s_ameter_po_tick_idx[7] = { -1, -1, -1, -1, -1, -1, -1 };
 static int       s_ameter_po_lbl_idx[7]  = { -1, -1, -1, -1, -1, -1, -1 };
-static bool      s_ameter_po_ring_amp = false;
+static int       s_ameter_po_ring_mode = 0;
 
 static lv_point_precise_t s_ameter_needle_pts[2];
 static lv_point_precise_t s_ameter_peak_pts[2];
 
 static bool      s_in_ameter_view = false;
 static bool      s_ameter_amp_sel = false;
-static float     s_ameter_needle_s1 = 0.0f;
-static float     s_ameter_needle_pos = 0.0f;
-static uint32_t  s_ameter_last_tick_ms = 0;
+static meter_needle_phys_t s_ameter_phys;
 static uint8_t   s_ameter_target_raw = 0;
 static uint8_t   s_ameter_peak_raw = 0;
+static uint8_t   s_ameter_last_drawn_peak = 255;
+static int       s_ameter_last_peak_scale = -1;
+static uint8_t   s_ameter_last_rx_pk = 0;
 static uint8_t   s_ameter_amp_peak_raw = 0;
 static uint32_t  s_ameter_amp_peak_ms = 0;
+static uint16_t  s_ameter_amp_last_hw_pk_x10 = 0;
 static int       s_ameter_active_scale = -1;
-static float     s_ameter_po_env = 0.0f;
-static uint32_t  s_ameter_po_hold_until_ms = 0;
+static int       s_ameter_bg_rendered_scale = -1;
+static int       s_ameter_bg_rendered_po_mode = -1;
+static char      s_ameter_last_mode_txt[36] = "";
+static uint32_t  s_ameter_last_mode_col = 0;
+static char      s_ameter_last_val_txt[20] = "";
+static uint32_t  s_ameter_last_val_col = 0;
 
 /* Interactive QRM / Passband Console Overlay */
 #define QRM_PLOT_X0        32
@@ -570,23 +590,30 @@ static void realign_footer_pills(void);
 static void reload_scope_buttons(void);
 static void refresh_scope_button_visuals(void);
 
-/* Scope Bezel Mini RX S-Meter (reuses 2-stage S-curve needle physics) */
+/* Scope Bezel Mini RX S-Meter (cached RGB565 dial + critically damped needle) */
 #define SCOPE_SM_CX        135.0f
 #define SCOPE_SM_CY        346.0f
 #define SCOPE_SM_R         320.0f
 #define SCOPE_SM_START_DEG 250.0f
 #define SCOPE_SM_SPAN_DEG  40.0f
+#define SCOPE_SM_FB_X0     18
+#define SCOPE_SM_FB_Y0     16
+#define SCOPE_SM_FB_W      234
+#define SCOPE_SM_FB_H      40
+static lv_obj_t *s_scope_sm_bg_img = NULL;
+static uint16_t *s_scope_sm_bg_buf = NULL;
+static lv_image_dsc_t s_scope_sm_bg_dsc;
 static lv_obj_t *s_scope_sm_needle = NULL;
 static lv_obj_t *s_scope_sm_peak = NULL;
 static lv_point_precise_t s_scope_sm_needle_pts[2];
 static lv_point_precise_t s_scope_sm_peak_pts[2];
-static lv_point_precise_t s_scope_sm_tick_pts[9][2];
-static float     s_scope_sm_s1 = 0.0f;
-static float     s_scope_sm_pos = 0.0f;
-static uint32_t  s_scope_sm_last_tick_ms = 0;
+static meter_needle_phys_t s_scope_sm_phys;
 static uint8_t   s_scope_sm_target_raw = 0;
 static uint8_t   s_scope_sm_peak_raw = 0;
-static void scope_smeter_update_geom(void);
+static uint8_t   s_scope_sm_last_drawn_peak = 255;
+static uint8_t   s_scope_sm_last_rx_pk = 0;
+static void scope_smeter_update_geom(bool force_needle, bool force_peak);
+static void scope_smeter_ensure_bg(void);
 
 static uint16_t *s_scope_spec_buf = NULL;
 static uint16_t *s_scope_wf_buf = NULL;
@@ -755,7 +782,10 @@ void ui_panel_set_standby_cb(ui_standby_cb_t cb)
     s_standby_cb = cb;
 }
 
-static void ameter_update_needle_geom(void);
+static void ameter_update_needle_geom(bool force_needle, bool force_peak);
+static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t now_ms,
+                            uint32_t hold_ms, float env_dec_ms,
+                            float tau_atk, float tau_dec, float min_draw_delta);
 
 static void scope_render_tick(void);
 static void dual_amp_led_tick(uint32_t now_ms);
@@ -798,22 +828,10 @@ void ui_panel_tick(void)
         scope_render_tick();
         if (s_scope_sm_needle) {
             uint32_t now_ms = lv_tick_get();
-            uint32_t dt_ms = now_ms - s_scope_sm_last_tick_ms;
-            if (dt_ms >= 16U) {
-                s_scope_sm_last_tick_ms = now_ms;
-                if (dt_ms > 100U) dt_ms = 100U;
-                float target = (float)s_scope_sm_target_raw;
-                if (fabsf(target - s_scope_sm_pos) > 0.15f || fabsf(target - s_scope_sm_s1) > 0.15f) {
-                    float tau = (target > s_scope_sm_pos) ? 45.0f : 140.0f;
-                    float a = 1.0f - expf(-((float)dt_ms) / (tau * 0.5f));
-                    s_scope_sm_s1  += (target - s_scope_sm_s1) * a;
-                    s_scope_sm_pos += (s_scope_sm_s1 - s_scope_sm_pos) * a;
-                    scope_smeter_update_geom();
-                } else if (s_scope_sm_pos != target) {
-                    s_scope_sm_s1  = target;
-                    s_scope_sm_pos = target;
-                    scope_smeter_update_geom();
-                }
+            if (meter_phys_step(&s_scope_sm_phys, (float)s_scope_sm_target_raw, now_ms,
+                                AMETER_RX_HOLD_MS, AMETER_RX_ENV_DEC_MS,
+                                AMETER_RX_ATK_MS, AMETER_RX_DEC_MS, 0.50f)) {
+                scope_smeter_update_geom(false, false);
             }
         }
     }
@@ -826,57 +844,38 @@ void ui_panel_tick(void)
     }
     if (s_in_ameter_view && s_ameter_needle) {
         uint32_t now_ms = lv_tick_get();
-        uint32_t dt_ms = now_ms - s_ameter_last_tick_ms;
-        if (dt_ms >= 16U) {
-            s_ameter_last_tick_ms = now_ms;
-            if (dt_ms > 100U) dt_ms = 100U;
+        bool peak_dirty = false;
+        if (s_ameter_active_scale == AMETER_SCALE_AMP &&
+            s_ameter_amp_peak_raw > s_ameter_target_raw &&
+            (now_ms - s_ameter_amp_peak_ms) >= AMETER_AMP_PEAK_HOLD_MS) {
+            s_ameter_amp_peak_raw = s_ameter_target_raw;
+            s_ameter_amp_peak_ms = now_ms;
+            s_ameter_peak_raw = s_ameter_amp_peak_raw;
+            peak_dirty = true;
+        }
 
-            float raw_f = (float)s_ameter_target_raw;
-            float target = raw_f;
-            float tau_atk = 45.0f;
-            float tau_dec = 140.0f;
+        uint32_t hold_ms = AMETER_RX_HOLD_MS;
+        float env_dec = AMETER_RX_ENV_DEC_MS;
+        float tau_atk = AMETER_RX_ATK_MS;
+        float tau_dec = AMETER_RX_DEC_MS;
+        if (s_ameter_active_scale == AMETER_SCALE_AMP) {
+            hold_ms = AMETER_AMP_HOLD_MS;
+            env_dec = AMETER_AMP_ENV_DEC_MS;
+            tau_atk = AMETER_AMP_ATK_MS;
+            tau_dec = AMETER_AMP_DEC_MS;
+        } else if (s_ameter_active_scale == AMETER_SCALE_PO ||
+                   s_ameter_active_scale == AMETER_SCALE_SWR ||
+                   s_ameter_active_scale == AMETER_SCALE_ALC) {
+            hold_ms = AMETER_TX_HOLD_MS;
+            env_dec = AMETER_TX_ENV_DEC_MS;
+            tau_atk = AMETER_TX_ATK_MS;
+            tau_dec = AMETER_TX_DEC_MS;
+        }
 
-            if (s_ameter_active_scale == AMETER_SCALE_AMP &&
-                s_ameter_amp_peak_raw > s_ameter_target_raw &&
-                (now_ms - s_ameter_amp_peak_ms) >= AMETER_AMP_PEAK_HOLD_MS) {
-                s_ameter_amp_peak_raw = s_ameter_target_raw;
-                s_ameter_amp_peak_ms = now_ms;
-                s_ameter_peak_raw = s_ameter_amp_peak_raw;
-                ameter_update_needle_geom();
-            }
-
-            if (s_ameter_active_scale == AMETER_SCALE_PO ||
-                s_ameter_active_scale == AMETER_SCALE_AMP) {
-                /* Snappy PEP envelope catcher: hold crest briefly so needle kisses peak, then glide down */
-                if (raw_f >= s_ameter_po_env) {
-                    s_ameter_po_env = raw_f;
-                    s_ameter_po_hold_until_ms = now_ms + AMETER_PO_PEP_HOLD_MS;
-                } else if ((int32_t)(now_ms - s_ameter_po_hold_until_ms) >= 0) {
-                    float a_env = 1.0f - expf(-((float)dt_ms) / AMETER_PO_PEP_DECAY_MS);
-                    s_ameter_po_env += (raw_f - s_ameter_po_env) * a_env;
-                    if (fabsf(s_ameter_po_env - raw_f) < 0.2f) {
-                        s_ameter_po_env = raw_f;
-                    }
-                }
-                target  = s_ameter_po_env;
-                tau_atk = AMETER_PO_ATK_MS;
-                tau_dec = AMETER_PO_DEC_MS;
-            }
-
-            float diff_pos = target - s_ameter_needle_pos;
-            float diff_s1  = target - s_ameter_needle_s1;
-            if (fabsf(diff_pos) > 0.15f || fabsf(diff_s1) > 0.15f) {
-                /* Time constants (ms) for 2-stage S-curve mechanical needle inertia */
-                float tau = (target > s_ameter_needle_pos) ? tau_atk : tau_dec;
-                float a = 1.0f - expf(-((float)dt_ms) / (tau * 0.5f));
-                s_ameter_needle_s1  += (target - s_ameter_needle_s1) * a;
-                s_ameter_needle_pos += (s_ameter_needle_s1 - s_ameter_needle_pos) * a;
-                ameter_update_needle_geom();
-            } else if (s_ameter_needle_pos != target) {
-                s_ameter_needle_s1  = target;
-                s_ameter_needle_pos = target;
-                ameter_update_needle_geom();
-            }
+        bool moved = meter_phys_step(&s_ameter_phys, (float)s_ameter_target_raw, now_ms,
+                                     hold_ms, env_dec, tau_atk, tau_dec, 0.20f);
+        if (moved || peak_dirty) {
+            ameter_update_needle_geom(false, peak_dirty);
         }
     }
 
@@ -1940,12 +1939,248 @@ static void build_freq_keypad(lv_obj_t *scr)
     }
 }
 
-static float ameter_raw_to_rad(float raw)
+/* Portable anti-aliased RGB565 dial rasterizer + critically damped needle physics */
+static inline uint16_t dial_rgb565(uint32_t hex)
+{
+    uint32_t r = (hex >> 16) & 0xFFU;
+    uint32_t g = (hex >> 8)  & 0xFFU;
+    uint32_t b = hex & 0xFFU;
+    return (uint16_t)(((r & 0xF8U) << 8) | ((g & 0xFCU) << 3) | (b >> 3));
+}
+
+static void dial_fb_fill(uint16_t *fb, int w, int h, uint32_t bg_hex)
+{
+    uint16_t px = dial_rgb565(bg_hex);
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < n; i++) {
+        fb[i] = px;
+    }
+}
+
+static inline void dial_blend_px(uint16_t *fb, int w, int h, int x, int y,
+                                 uint32_t fg_hex, float alpha)
+{
+    if (x < 0 || x >= w || y < 0 || y >= h || alpha <= 0.01f) return;
+    uint16_t *dst = &fb[(size_t)y * (size_t)w + (size_t)x];
+    if (alpha >= 0.99f) {
+        *dst = dial_rgb565(fg_hex);
+        return;
+    }
+    uint32_t a = (uint32_t)(alpha * 256.0f + 0.5f);
+    if (a > 256U) a = 256U;
+    uint32_t ia = 256U - a;
+    uint16_t bg = *dst;
+    uint32_t br = ((uint32_t)(bg >> 11) * 255U) / 31U;
+    uint32_t bgc = ((uint32_t)((bg >> 5) & 0x3FU) * 255U) / 63U;
+    uint32_t bb = ((uint32_t)(bg & 0x1FU) * 255U) / 31U;
+    uint32_t fr = (fg_hex >> 16) & 0xFFU;
+    uint32_t fg = (fg_hex >> 8)  & 0xFFU;
+    uint32_t fb_b = fg_hex & 0xFFU;
+    uint32_t rr = (br * ia + fr * a) >> 8;
+    uint32_t rg = (bgc * ia + fg * a) >> 8;
+    uint32_t rb = (bb * ia + fb_b * a) >> 8;
+    *dst = (uint16_t)(((rr & 0xF8U) << 8) | ((rg & 0xFCU) << 3) | (rb >> 3));
+}
+
+static void dial_fb_draw_arc(uint16_t *fb, int w, int h, int ox, int oy,
+                             float cx, float cy, float r_mid, float stroke_w,
+                             float deg0, float deg1, uint32_t col_hex)
+{
+    if (!fb || deg1 <= deg0) return;
+    float half_w = stroke_w * 0.5f;
+    float r_in  = r_mid - half_w - 1.5f;
+    float r_out = r_mid + half_w + 1.5f;
+    if (r_in < 0.0f) r_in = 0.0f;
+    float r_in2  = r_in * r_in;
+    float r_out2 = r_out * r_out;
+
+    float rad0 = deg0 * 0.0174532925f;
+    float rad1 = deg1 * 0.0174532925f;
+    float xs[3] = { cx + r_out * cosf(rad0), cx + r_out * cosf(rad1), cx };
+    float ys[3] = { cy + r_out * sinf(rad0), cy + r_out * sinf(rad1), cy - r_out };
+    float xi[2] = { cx + r_in * cosf(rad0),  cx + r_in * cosf(rad1) };
+    float yi[2] = { cy + r_in * sinf(rad0),  cy + r_in * sinf(rad1) };
+
+    float fmin_x = xs[0], fmax_x = xs[0], fmin_y = ys[0], fmax_y = ys[0];
+    int n_ext = (deg0 <= 270.0f && deg1 >= 270.0f) ? 3 : 2;
+    for (int i = 1; i < n_ext; i++) {
+        if (xs[i] < fmin_x) fmin_x = xs[i];
+        if (xs[i] > fmax_x) fmax_x = xs[i];
+        if (ys[i] < fmin_y) fmin_y = ys[i];
+        if (ys[i] > fmax_y) fmax_y = ys[i];
+    }
+    for (int i = 0; i < 2; i++) {
+        if (xi[i] < fmin_x) fmin_x = xi[i];
+        if (xi[i] > fmax_x) fmax_x = xi[i];
+        if (yi[i] < fmin_y) fmin_y = yi[i];
+        if (yi[i] > fmax_y) fmax_y = yi[i];
+    }
+
+    int x0 = (int)floorf(fmin_x) - ox - 1;
+    int x1 = (int)ceilf(fmax_x)  - ox + 1;
+    int y0 = (int)floorf(fmin_y) - oy - 1;
+    int y1 = (int)ceilf(fmax_y)  - oy + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= w) x1 = w - 1;
+    if (y1 >= h) y1 = h - 1;
+
+    for (int py = y0; py <= y1; py++) {
+        float dy = (float)(oy + py) + 0.5f - cy;
+        float dy2 = dy * dy;
+        for (int px = x0; px <= x1; px++) {
+            float dx = (float)(ox + px) + 0.5f - cx;
+            float d2 = dx * dx + dy2;
+            if (d2 < r_in2 || d2 > r_out2) continue;
+            float ang = atan2f(dy, dx) * 57.2957795f;
+            if (ang < 0.0f) ang += 360.0f;
+            if (ang < deg0 || ang > deg1) continue;
+            float dist = sqrtf(d2);
+            float dr = fabsf(dist - r_mid) - half_w;
+            if (dr >= 0.6f) continue;
+            float alpha = (dr <= -0.5f) ? 1.0f : (0.5f - dr);
+            dial_blend_px(fb, w, h, px, py, col_hex, alpha);
+        }
+    }
+}
+
+static void dial_fb_draw_seg(uint16_t *fb, int w, int h, int ox, int oy,
+                             float ax, float ay, float bx, float by,
+                             float stroke_w, uint32_t col_hex)
+{
+    if (!fb) return;
+    float half_w = stroke_w * 0.5f;
+    float vx = bx - ax;
+    float vy = by - ay;
+    float len2 = vx * vx + vy * vy;
+    if (len2 < 1e-4f) return;
+
+    int x0 = (int)floorf(((ax < bx) ? ax : bx) - half_w - 2.0f) - ox;
+    int x1 = (int)ceilf(((ax > bx) ? ax : bx) + half_w + 2.0f) - ox;
+    int y0 = (int)floorf(((ay < by) ? ay : by) - half_w - 2.0f) - oy;
+    int y1 = (int)ceilf(((ay > by) ? ay : by) + half_w + 2.0f) - oy;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= w) x1 = w - 1;
+    if (y1 >= h) y1 = h - 1;
+
+    float inv_len2 = 1.0f / len2;
+    for (int py = y0; py <= y1; py++) {
+        float y = (float)(oy + py) + 0.5f;
+        for (int px = x0; px <= x1; px++) {
+            float x = (float)(ox + px) + 0.5f;
+            float t = ((x - ax) * vx + (y - ay) * vy) * inv_len2;
+            if (t < 0.0f) t = 0.0f;
+            else if (t > 1.0f) t = 1.0f;
+            float ex = x - (ax + t * vx);
+            float ey = y - (ay + t * vy);
+            float d = sqrtf(ex * ex + ey * ey) - half_w;
+            if (d >= 0.6f) continue;
+            float alpha = (d <= -0.5f) ? 1.0f : (0.5f - d);
+            dial_blend_px(fb, w, h, px, py, col_hex, alpha);
+        }
+    }
+}
+
+static void meter_set_tight_line(lv_obj_t *line, lv_point_precise_t pts[2],
+                                 float x0, float y0, float x1, float y1, int pad)
+{
+    int min_x = (int)floorf((x0 < x1) ? x0 : x1) - pad;
+    int min_y = (int)floorf((y0 < y1) ? y0 : y1) - pad;
+    if (min_x < 0) min_x = 0;
+    if (min_y < 0) min_y = 0;
+    pts[0].x = (lv_value_precise_t)(x0 - (float)min_x);
+    pts[0].y = (lv_value_precise_t)(y0 - (float)min_y);
+    pts[1].x = (lv_value_precise_t)(x1 - (float)min_x);
+    pts[1].y = (lv_value_precise_t)(y1 - (float)min_y);
+    lv_obj_set_pos(line, min_x, min_y);
+    lv_line_set_points(line, pts, 2);
+}
+
+static void meter_phys_reset(meter_needle_phys_t *p, float val, uint32_t now_ms)
+{
+    p->pos = val;
+    p->vel = 0.0f;
+    p->env = val;
+    p->hold_until_ms = now_ms;
+    p->last_tick_ms = now_ms;
+    p->last_drawn_pos = -999.0f;
+}
+
+static void meter_phys_kick(meter_needle_phys_t *p, float val, uint32_t now_ms, uint32_t hold_ms)
+{
+    if (val >= p->env) {
+        p->env = val;
+        p->hold_until_ms = now_ms + hold_ms;
+    }
+}
+
+static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t now_ms,
+                            uint32_t hold_ms, float env_dec_ms,
+                            float tau_atk, float tau_dec, float min_draw_delta)
+{
+    uint32_t dt_ms = now_ms - p->last_tick_ms;
+    if (dt_ms < 16U) return false;
+    p->last_tick_ms = now_ms;
+    if (dt_ms > 100U) dt_ms = 100U;
+    float dt = (float)dt_ms;
+
+    if (raw_target > p->env + 0.05f) {
+        p->env = raw_target;
+        p->hold_until_ms = now_ms + hold_ms;
+    } else if ((int32_t)(now_ms - p->hold_until_ms) >= 0) {
+        float a_env = 1.0f - expf(-dt / env_dec_ms);
+        p->env += (raw_target - p->env) * a_env;
+        if (fabsf(p->env - raw_target) < 0.25f) {
+            p->env = raw_target;
+        }
+    }
+
+    float target = p->env;
+    float dx = p->pos - target;
+    if (fabsf(dx) <= 0.12f && fabsf(p->vel) <= 0.02f) {
+        p->pos = target;
+        p->vel = 0.0f;
+    } else {
+        float tau = (target >= p->pos) ? tau_atk : tau_dec;
+        float w = 1.0f / tau;
+        if ((dx < 0.0f && p->vel < 0.0f) || (dx > 0.0f && p->vel > 0.0f)) {
+            p->vel *= 0.25f;
+        }
+        float e = expf(-w * dt);
+        float c2 = p->vel + w * dx;
+        float next_pos = target + (dx + c2 * dt) * e;
+        float next_vel = (p->vel - w * c2 * dt) * e;
+        if (dx < 0.0f && next_pos > target) {
+            next_pos = target;
+            next_vel = 0.0f;
+        } else if (dx > 0.0f && next_pos < target) {
+            next_pos = target;
+            next_vel = 0.0f;
+        }
+        if (next_pos < 0.0f)   { next_pos = 0.0f;   next_vel = 0.0f; }
+        if (next_pos > 255.0f) { next_pos = 255.0f; next_vel = 0.0f; }
+        p->pos = next_pos;
+        p->vel = next_vel;
+    }
+
+    if (fabsf(p->pos - p->last_drawn_pos) >= min_draw_delta ||
+        (p->pos == target && fabsf(p->pos - p->last_drawn_pos) > 0.01f)) {
+        return true;
+    }
+    return false;
+}
+
+static float ameter_raw_to_deg(float raw)
 {
     if (raw < 0.0f) raw = 0.0f;
     if (raw > 255.0f) raw = 255.0f;
-    float deg = AMETER_START_DEG + (raw / 255.0f) * AMETER_SPAN_DEG;
-    return deg * 0.0174532925f;
+    return AMETER_START_DEG + (raw / 255.0f) * AMETER_SPAN_DEG;
+}
+
+static float ameter_raw_to_rad(float raw)
+{
+    return ameter_raw_to_deg(raw) * 0.0174532925f;
 }
 
 static int ameter_scale_radius(int scale)
@@ -1959,29 +2194,223 @@ static int ameter_scale_radius(int scale)
     }
 }
 
-static void ameter_update_needle_geom(void)
+typedef struct {
+    uint8_t     raw;
+    bool        major;
+    const char *lbl;
+    uint32_t    col;
+} ameter_pt_t;
+
+typedef struct {
+    uint8_t  raw0;
+    uint8_t  raw1;
+    uint32_t col;
+} ameter_arc_def_t;
+
+static const ameter_pt_t k_ameter_s_pts[15] = {
+    {  10, true,  "S1",  0x00E676 },
+    {  23, false, NULL,  0x00E676 },
+    {  40, true,  "S3",  0x00E676 },
+    {  50, false, NULL,  0x00E676 },
+    {  65, true,  "S5",  0x00E676 },
+    {  80, false, NULL,  0x00E676 },
+    {  95, true,  "S7",  0x00E676 },
+    { 114, false, NULL,  0x00E676 },
+    { 130, true,  "S9",  0x00E676 },
+    { 150, false, NULL,  0xFF3B30 },
+    { 170, true,  "+20", 0xFF3B30 },
+    { 190, false, NULL,  0xFF3B30 },
+    { 215, true,  "+40", 0xFF3B30 },
+    { 235, false, NULL,  0xFF3B30 },
+    { 255, true,  "+60", 0xFF3B30 },
+};
+
+static const ameter_arc_def_t k_ameter_po_arcs[3][3] = {
+    /* 0: Radio PO (5-150W) */
+    { {   0, 111, 0x00E676 }, { 111, 204, 0xFFD54F }, { 204, 255, 0xFF3B30 } },
+    /* 1: Amp LOW (0-450W: Green 0-360W, Amber 360-420W, Red 420-450W) */
+    { {   0, 204, 0x00E676 }, { 204, 238, 0xFFD54F }, { 238, 255, 0xFF3B30 } },
+    /* 2: Amp HIGH (0-550W: Green 0-420W, Amber 420-500W, Red 500-550W) */
+    { {   0, 195, 0x00E676 }, { 195, 232, 0xFFD54F }, { 232, 255, 0xFF3B30 } },
+};
+
+static const ameter_pt_t k_ameter_po_pts[3][7] = {
+    /* 0: Radio PO (6 points) */
+    {
+        {  35, true, "5",   0x00E676 },
+        {  61, true, "10",  0x00E676 },
+        { 111, true, "30",  0x00E676 },
+        { 150, true, "50",  0xFFD54F },
+        { 204, true, "100", 0xFFD54F },
+        { 255, true, "150", 0xFF3B30 },
+        { 255, false, NULL, 0xFF3B30 },
+    },
+    /* 1: Amp LOW (0-450W, 7 points) */
+    {
+        {  28, true, "50",  0x00E676 },
+        {  57, true, "100", 0x00E676 },
+        { 113, true, "200", 0x00E676 },
+        { 170, true, "300", 0x00E676 },
+        { 204, true, "360", 0xFFD54F },
+        { 238, true, "420", 0xFF3B30 },
+        { 255, true, "450", 0xFF3B30 },
+    },
+    /* 2: Amp HIGH (0-550W, 7 points) */
+    {
+        {  23, true, "50",  0x00E676 },
+        {  46, true, "100", 0x00E676 },
+        {  93, true, "200", 0x00E676 },
+        { 139, true, "300", 0x00E676 },
+        { 195, true, "420", 0xFFD54F },
+        { 232, true, "500", 0xFF3B30 },
+        { 255, true, "550", 0xFF3B30 },
+    },
+};
+
+static const ameter_pt_t k_ameter_swr_pts[7] = {
+    {   0, true, "1.0", 0x00E676 },
+    {  35, true, "1.3", 0x00E676 },
+    {  52, true, "1.5", 0xFFD54F },
+    {  89, true, "2.0", 0xFF3B30 },
+    { 130, true, "3.0", 0xFF3B30 },
+    { 170, true, "5.0", 0xFF3B30 },
+    { 213, true, "INF", 0xFF3B30 },
+};
+
+static const ameter_pt_t k_ameter_alc_pts[3] = {
+    {   0, true, "0",   0x42A5F5 },
+    {  70, true, "MAX", 0x42A5F5 },
+    { 255, true, "OVR", 0xFF3B30 },
+};
+
+static void ameter_fb_draw_ring_ticks(uint16_t *fb, int r, const ameter_pt_t *pts, int count,
+                                      bool active, uint32_t dim_col)
+{
+    for (int i = 0; i < count; i++) {
+        float rad = ameter_raw_to_rad((float)pts[i].raw);
+        float c = cosf(rad);
+        float sn = sinf(rad);
+        float half = pts[i].major ? 9.0f : 5.0f;
+        float x0 = (float)AMETER_CX + ((float)r - half) * c;
+        float y0 = (float)AMETER_CY + ((float)r - half) * sn;
+        float x1 = (float)AMETER_CX + ((float)r + half) * c;
+        float y1 = (float)AMETER_CY + ((float)r + half) * sn;
+        dial_fb_draw_seg(fb, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                         x0, y0, x1, y1, pts[i].major ? 3.0f : 2.0f,
+                         active ? pts[i].col : dim_col);
+    }
+}
+
+static void ameter_render_bg_bitmap(int active_scale, int po_mode)
+{
+    if (!s_ameter_bg_img) return;
+    if (po_mode < 0 || po_mode > 2) po_mode = 0;
+    if (s_ameter_bg_buf &&
+        active_scale == s_ameter_bg_rendered_scale &&
+        po_mode == s_ameter_bg_rendered_po_mode) {
+        return;
+    }
+
+    if (!s_ameter_bg_buf) {
+        s_ameter_bg_buf = (uint16_t *)scope_buf_calloc((size_t)AMETER_FB_W * AMETER_FB_H, sizeof(uint16_t));
+        if (!s_ameter_bg_buf) return;
+        memset(&s_ameter_bg_dsc, 0, sizeof(s_ameter_bg_dsc));
+        s_ameter_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+        s_ameter_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+        s_ameter_bg_dsc.header.w = AMETER_FB_W;
+        s_ameter_bg_dsc.header.h = AMETER_FB_H;
+        s_ameter_bg_dsc.header.stride = AMETER_FB_W * 2U;
+        s_ameter_bg_dsc.data_size = (uint32_t)((size_t)AMETER_FB_W * AMETER_FB_H * 2U);
+        s_ameter_bg_dsc.data = (const uint8_t *)s_ameter_bg_buf;
+        lv_image_set_src(s_ameter_bg_img, &s_ameter_bg_dsc);
+    }
+
+    int ring_scale = (active_scale == AMETER_SCALE_AMP) ? AMETER_SCALE_PO : active_scale;
+    const uint32_t dim_arc = 0x2A3240U;
+
+    dial_fb_fill(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_BG_HEX);
+
+    /* 1. S-Meter ring */
+    bool s_on = (ring_scale == AMETER_SCALE_S);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_S, 6.0f,
+                     ameter_raw_to_deg(0.0f), ameter_raw_to_deg(130.0f), s_on ? 0x00E676U : dim_arc);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_S, 6.0f,
+                     ameter_raw_to_deg(130.0f), ameter_raw_to_deg(255.0f), s_on ? 0xFF3B30U : dim_arc);
+    ameter_fb_draw_ring_ticks(s_ameter_bg_buf, AMETER_R_S, k_ameter_s_pts, 15, s_on, dim_arc);
+
+    /* 2. PO / AMP ring (Radio 5-150W, Amp LOW 0-450W, or Amp HIGH 0-550W) */
+    bool po_on = (ring_scale == AMETER_SCALE_PO);
+    for (int i = 0; i < 3; i++) {
+        const ameter_arc_def_t *seg = &k_ameter_po_arcs[po_mode][i];
+        dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                         (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_PO, 5.0f,
+                         ameter_raw_to_deg((float)seg->raw0), ameter_raw_to_deg((float)seg->raw1),
+                         po_on ? seg->col : dim_arc);
+    }
+    ameter_fb_draw_ring_ticks(s_ameter_bg_buf, AMETER_R_PO, k_ameter_po_pts[po_mode],
+                              (po_mode == 0) ? 6 : 7, po_on, dim_arc);
+
+    /* 3. SWR ring */
+    bool swr_on = (ring_scale == AMETER_SCALE_SWR);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_SWR, 5.0f,
+                     ameter_raw_to_deg(0.0f), ameter_raw_to_deg(35.0f), swr_on ? 0x00E676U : dim_arc);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_SWR, 5.0f,
+                     ameter_raw_to_deg(35.0f), ameter_raw_to_deg(52.0f), swr_on ? 0xFFD54FU : dim_arc);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_SWR, 5.0f,
+                     ameter_raw_to_deg(52.0f), ameter_raw_to_deg(213.0f), swr_on ? 0xFF3B30U : dim_arc);
+    ameter_fb_draw_ring_ticks(s_ameter_bg_buf, AMETER_R_SWR, k_ameter_swr_pts, 7, swr_on, dim_arc);
+
+    /* 4. ALC ring */
+    bool alc_on = (ring_scale == AMETER_SCALE_ALC);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_ALC, 5.0f,
+                     ameter_raw_to_deg(0.0f), ameter_raw_to_deg(70.0f), alc_on ? 0x42A5F5U : dim_arc);
+    dial_fb_draw_arc(s_ameter_bg_buf, AMETER_FB_W, AMETER_FB_H, AMETER_FB_X0, AMETER_FB_Y0,
+                     (float)AMETER_CX, (float)AMETER_CY, (float)AMETER_R_ALC, 5.0f,
+                     ameter_raw_to_deg(70.0f), ameter_raw_to_deg(255.0f), alc_on ? 0xFF3B30U : dim_arc);
+    ameter_fb_draw_ring_ticks(s_ameter_bg_buf, AMETER_R_ALC, k_ameter_alc_pts, 3, alc_on, dim_arc);
+
+    s_ameter_bg_rendered_scale = active_scale;
+    s_ameter_bg_rendered_po_mode = po_mode;
+    lv_obj_invalidate(s_ameter_bg_img);
+}
+
+static void ameter_update_needle_geom(bool force_needle, bool force_peak)
 {
     if (!s_ameter_needle) return;
-    float rad = ameter_raw_to_rad(s_ameter_needle_pos);
-    float c = cosf(rad);
-    float sn = sinf(rad);
-    s_ameter_needle_pts[0].x = (lv_value_precise_t)(AMETER_CX + 120.0f * c);
-    s_ameter_needle_pts[0].y = (lv_value_precise_t)(AMETER_CY + 120.0f * sn);
-    s_ameter_needle_pts[1].x = (lv_value_precise_t)(AMETER_CX + (AMETER_R_S + 8.0f) * c);
-    s_ameter_needle_pts[1].y = (lv_value_precise_t)(AMETER_CY + (AMETER_R_S + 8.0f) * sn);
-    lv_line_set_points(s_ameter_needle, s_ameter_needle_pts, 2);
 
-    if (s_ameter_peak) {
+    if (force_needle || fabsf(s_ameter_phys.pos - s_ameter_phys.last_drawn_pos) > 0.01f) {
+        s_ameter_phys.last_drawn_pos = s_ameter_phys.pos;
+        float rad = ameter_raw_to_rad(s_ameter_phys.pos);
+        float c = cosf(rad);
+        float sn = sinf(rad);
+        float x0 = (float)AMETER_CX + 120.0f * c;
+        float y0 = (float)AMETER_CY + 120.0f * sn;
+        float x1 = (float)AMETER_CX + (float)(AMETER_R_S + 8) * c;
+        float y1 = (float)AMETER_CY + (float)(AMETER_R_S + 8) * sn;
+        meter_set_tight_line(s_ameter_needle, s_ameter_needle_pts, x0, y0, x1, y1, 4);
+    }
+
+    int cur_scale = (s_ameter_active_scale >= 0) ? s_ameter_active_scale : AMETER_SCALE_S;
+    if (s_ameter_peak &&
+        (force_peak || s_ameter_peak_raw != s_ameter_last_drawn_peak || cur_scale != s_ameter_last_peak_scale)) {
+        s_ameter_last_drawn_peak = s_ameter_peak_raw;
+        s_ameter_last_peak_scale = cur_scale;
         if (s_ameter_peak_raw > 2U) {
-            int r = ameter_scale_radius((s_ameter_active_scale >= 0) ? s_ameter_active_scale : AMETER_SCALE_S);
+            int r = ameter_scale_radius(cur_scale);
             float prad = ameter_raw_to_rad((float)s_ameter_peak_raw);
             float pc = cosf(prad);
             float ps = sinf(prad);
-            s_ameter_peak_pts[0].x = (lv_value_precise_t)(AMETER_CX + (r - 12.0f) * pc);
-            s_ameter_peak_pts[0].y = (lv_value_precise_t)(AMETER_CY + (r - 12.0f) * ps);
-            s_ameter_peak_pts[1].x = (lv_value_precise_t)(AMETER_CX + (r + 12.0f) * pc);
-            s_ameter_peak_pts[1].y = (lv_value_precise_t)(AMETER_CY + (r + 12.0f) * ps);
-            lv_line_set_points(s_ameter_peak, s_ameter_peak_pts, 2);
+            float px0 = (float)AMETER_CX + (float)(r - 12) * pc;
+            float py0 = (float)AMETER_CY + (float)(r - 12) * ps;
+            float px1 = (float)AMETER_CX + (float)(r + 12) * pc;
+            float py1 = (float)AMETER_CY + (float)(r + 12) * ps;
+            meter_set_tight_line(s_ameter_peak, s_ameter_peak_pts, px0, py0, px1, py1, 4);
             lv_obj_remove_flag(s_ameter_peak, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_ameter_peak, LV_OBJ_FLAG_HIDDEN);
@@ -1995,117 +2424,48 @@ static void ameter_apply_active_scale(int active_scale)
     s_ameter_active_scale = active_scale;
 
     int ring_scale = (active_scale == AMETER_SCALE_AMP) ? AMETER_SCALE_PO : active_scale;
-    const uint32_t dim_arc = 0x2A3240;
-    const uint32_t dim_txt = 0x455064;
+    const uint32_t dim_txt = 0x455064U;
 
-    for (int i = 0; i < s_ameter_arc_cnt; i++) {
-        bool on = ((int)s_ameter_arc_scale[i] == ring_scale);
-        lv_obj_set_style_arc_color(s_ameter_arcs[i],
-            lv_color_hex(on ? s_ameter_arc_col[i] : dim_arc), LV_PART_MAIN);
-    }
-    for (int i = 0; i < s_ameter_tick_cnt; i++) {
-        bool on = ((int)s_ameter_tick_scale[i] == ring_scale);
-        lv_obj_set_style_line_color(s_ameter_tick_objs[i],
-            lv_color_hex(on ? s_ameter_tick_col[i] : dim_arc), 0);
-    }
     for (int i = 0; i < s_ameter_lbl_cnt; i++) {
         bool on = ((int)s_ameter_lbl_scale[i] == ring_scale);
         lv_obj_set_style_text_color(s_ameter_lbl_objs[i],
             lv_color_hex(on ? s_ameter_lbl_col[i] : dim_txt), 0);
     }
-    ameter_update_needle_geom();
+    ameter_render_bg_bitmap(active_scale, s_ameter_po_ring_mode);
+    ameter_update_needle_geom(false, true);
 }
 
-static void ameter_set_po_ring_mode(bool amp_mode)
+static void ameter_set_po_ring_mode(int po_mode)
 {
-    if (amp_mode == s_ameter_po_ring_amp) return;
-    s_ameter_po_ring_amp = amp_mode;
+    if (po_mode < 0 || po_mode > 2) po_mode = 0;
+    if (po_mode == s_ameter_po_ring_mode) return;
+    s_ameter_po_ring_mode = po_mode;
 
-    /* 1. Arc color zones: Radio (0-30/30-100/100-150W) vs Amp (0-380/380-500/500-600W) */
-    static const struct { uint8_t raw0; uint8_t raw1; uint32_t col; } radio_arcs[3] = {
-        {   0, 111, 0x00E676 },
-        { 111, 204, 0xFFD54F },
-        { 204, 255, 0xFF3B30 },
-    };
-    static const struct { uint8_t raw0; uint8_t raw1; uint32_t col; } amp_arcs[3] = {
-        {   0, 162, 0x00E676 },
-        { 162, 213, 0xFFD54F },
-        { 213, 255, 0xFF3B30 },
-    };
-    for (int i = 0; i < 3; i++) {
-        int aidx = s_ameter_po_arc_idx[i];
-        if (aidx < 0 || aidx >= s_ameter_arc_cnt || !s_ameter_arcs[aidx]) continue;
-        uint8_t r0 = amp_mode ? amp_arcs[i].raw0 : radio_arcs[i].raw0;
-        uint8_t r1 = amp_mode ? amp_arcs[i].raw1 : radio_arcs[i].raw1;
-        uint32_t col = amp_mode ? amp_arcs[i].col : radio_arcs[i].col;
-        int deg0 = (int)(AMETER_START_DEG + ((float)r0 / 255.0f) * AMETER_SPAN_DEG + 0.5f);
-        int deg1 = (int)(AMETER_START_DEG + ((float)r1 / 255.0f) * AMETER_SPAN_DEG + 0.5f);
-        lv_arc_set_bg_angles(s_ameter_arcs[aidx], deg0, deg1);
-        s_ameter_arc_col[aidx] = col;
-    }
-
-    /* 2. Ring tag: "PO" vs "AMP" */
+    bool amp_mode = (po_mode > 0);
     if (s_ameter_po_tag_lbl_idx >= 0 && s_ameter_po_tag_lbl_idx < s_ameter_lbl_cnt) {
         lv_label_set_text(s_ameter_lbl_objs[s_ameter_po_tag_lbl_idx], amp_mode ? "AMP" : "PO");
-        s_ameter_lbl_col[s_ameter_po_tag_lbl_idx] = amp_mode ? 0x00E676 : 0xFFD54F;
+        s_ameter_lbl_col[s_ameter_po_tag_lbl_idx] = amp_mode ? 0x00E676U : 0xFFD54FU;
     }
-
-    /* 3. Scale ticks & labels: 6 Radio PO ticks vs 7 linear Amp ticks (50..600W) */
-    static const struct { uint8_t raw; const char *lbl; uint32_t col; } radio_pts[6] = {
-        {  35, "5",   0x00E676 },
-        {  61, "10",  0x00E676 },
-        { 111, "30",  0x00E676 },
-        { 150, "50",  0xFFD54F },
-        { 204, "100", 0xFFD54F },
-        { 255, "150", 0xFF3B30 },
-    };
-    static const struct { uint8_t raw; const char *lbl; uint32_t col; } amp_pts[7] = {
-        {  21, "50",  0x00E676 },
-        {  43, "100", 0x00E676 },
-        {  85, "200", 0x00E676 },
-        { 128, "300", 0x00E676 },
-        { 170, "400", 0xFFD54F },
-        { 213, "500", 0xFFD54F },
-        { 255, "600", 0xFF3B30 },
-    };
 
     int npts = amp_mode ? 7 : 6;
     for (int i = 0; i < 7; i++) {
-        int tidx = s_ameter_po_tick_idx[i];
         int lidx = s_ameter_po_lbl_idx[i];
+        if (lidx < 0 || lidx >= s_ameter_lbl_cnt) continue;
         if (i >= npts) {
-            if (tidx >= 0 && tidx < s_ameter_tick_cnt) lv_obj_add_flag(s_ameter_tick_objs[tidx], LV_OBJ_FLAG_HIDDEN);
-            if (lidx >= 0 && lidx < s_ameter_lbl_cnt)  lv_obj_add_flag(s_ameter_lbl_objs[lidx],  LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_ameter_lbl_objs[lidx], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
-        uint8_t raw    = amp_mode ? amp_pts[i].raw : radio_pts[i].raw;
-        const char *tx = amp_mode ? amp_pts[i].lbl : radio_pts[i].lbl;
-        uint32_t col   = amp_mode ? amp_pts[i].col : radio_pts[i].col;
-
-        float rad = ameter_raw_to_rad((float)raw);
+        const ameter_pt_t *pt = &k_ameter_po_pts[po_mode][i];
+        float rad = ameter_raw_to_rad((float)pt->raw);
         float c = cosf(rad);
         float sn = sinf(rad);
-
-        if (tidx >= 0 && tidx < s_ameter_tick_cnt) {
-            float r_in  = (float)(AMETER_R_PO - 9);
-            float r_out = (float)(AMETER_R_PO + 9);
-            s_ameter_tick_pts[tidx][0].x = (lv_value_precise_t)(AMETER_CX + r_in * c);
-            s_ameter_tick_pts[tidx][0].y = (lv_value_precise_t)(AMETER_CY + r_in * sn);
-            s_ameter_tick_pts[tidx][1].x = (lv_value_precise_t)(AMETER_CX + r_out * c);
-            s_ameter_tick_pts[tidx][1].y = (lv_value_precise_t)(AMETER_CY + r_out * sn);
-            lv_line_set_points(s_ameter_tick_objs[tidx], s_ameter_tick_pts[tidx], 2);
-            s_ameter_tick_col[tidx] = col;
-            lv_obj_remove_flag(s_ameter_tick_objs[tidx], LV_OBJ_FLAG_HIDDEN);
-        }
-        if (lidx >= 0 && lidx < s_ameter_lbl_cnt) {
-            float r_lbl = (float)(AMETER_R_PO + 22);
-            int lx = (int)(AMETER_CX + r_lbl * c) - 20;
-            int ly = (int)(AMETER_CY + r_lbl * sn) - 9;
-            lv_label_set_text(s_ameter_lbl_objs[lidx], tx);
-            lv_obj_set_pos(s_ameter_lbl_objs[lidx], lx, ly);
-            s_ameter_lbl_col[lidx] = col;
-            lv_obj_remove_flag(s_ameter_lbl_objs[lidx], LV_OBJ_FLAG_HIDDEN);
-        }
+        float r_lbl = (float)(AMETER_R_PO + 22);
+        int lx = (int)(AMETER_CX + r_lbl * c) - 20;
+        int ly = (int)(AMETER_CY + r_lbl * sn) - 9;
+        lv_label_set_text(s_ameter_lbl_objs[lidx], pt->lbl ? pt->lbl : "");
+        lv_obj_set_pos(s_ameter_lbl_objs[lidx], lx, ly);
+        s_ameter_lbl_col[lidx] = pt->col;
+        lv_obj_remove_flag(s_ameter_lbl_objs[lidx], LV_OBJ_FLAG_HIDDEN);
     }
 
     if (s_ameter_active_scale >= 0) {
@@ -2156,6 +2516,39 @@ static void ameter_refresh_buttons(uint8_t meter_sel, bool amp_oper)
     }
 }
 
+static void ameter_set_corner_labels(const char *mode_txt, uint32_t mode_col,
+                                     const char *val_txt, uint32_t val_col)
+{
+    if (s_ameter_lbl_mode && mode_txt) {
+        if (strcmp(s_ameter_last_mode_txt, mode_txt) != 0) {
+            snprintf(s_ameter_last_mode_txt, sizeof(s_ameter_last_mode_txt), "%s", mode_txt);
+            lv_label_set_text(s_ameter_lbl_mode, s_ameter_last_mode_txt);
+        }
+        if (s_ameter_last_mode_col != mode_col) {
+            s_ameter_last_mode_col = mode_col;
+            lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(mode_col), 0);
+        }
+    }
+    if (s_ameter_lbl_val && val_txt) {
+        if (strcmp(s_ameter_last_val_txt, val_txt) != 0) {
+            snprintf(s_ameter_last_val_txt, sizeof(s_ameter_last_val_txt), "%s", val_txt);
+            lv_label_set_text(s_ameter_lbl_val, s_ameter_last_val_txt);
+        }
+        if (s_ameter_last_val_col != val_col) {
+            s_ameter_last_val_col = val_col;
+            lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(val_col), 0);
+        }
+    }
+}
+
+static uint8_t ameter_amp_watts_x10_to_raw(uint16_t w_x10, bool high_mode)
+{
+    uint32_t max_w_x10 = high_mode ? 5500U : 4500U;
+    uint32_t r = ((uint32_t)w_x10 * 255U + max_w_x10 / 2U) / max_w_x10;
+    if (r > 255U) r = 255U;
+    return (uint8_t)r;
+}
+
 static void ameter_update_ui(const cat_rig_state_t *st)
 {
     if (!st || !s_in_ameter_view) return;
@@ -2171,7 +2564,10 @@ static void ameter_update_ui(const cat_rig_state_t *st)
     }
 
     bool amp_active = amp_oper && s_ameter_amp_sel;
-    ameter_set_po_ring_mode(amp_active);
+    bool amp_high   = (amp_st && amp_st->power_level != 0U);
+    int want_po_mode = !amp_active ? 0 : (amp_high ? 2 : 1);
+    bool po_mode_changed = (want_po_mode != s_ameter_po_ring_mode);
+    ameter_set_po_ring_mode(want_po_mode);
 
     int scale = AMETER_SCALE_S;
     if (st->is_tx) {
@@ -2181,39 +2577,55 @@ static void ameter_update_ui(const cat_rig_state_t *st)
         else                          scale = AMETER_SCALE_PO;
     }
 
-    bool scale_changed = (scale != s_ameter_active_scale);
+    bool scale_changed = (scale != s_ameter_active_scale) || (scale == AMETER_SCALE_AMP && po_mode_changed);
     ameter_apply_active_scale(scale);
     ameter_refresh_buttons(st->meter_sel, amp_oper);
 
     uint32_t now_ms = lv_tick_get();
     uint8_t cur_raw = st->rm0_raw;
     uint8_t cur_pk  = st->rm0_peak_raw;
+    uint8_t kick_raw = cur_raw;
 
     if (scale_changed) {
-        s_ameter_po_env = 0.0f;
-        s_ameter_po_hold_until_ms = now_ms;
+        meter_phys_reset(&s_ameter_phys, 0.0f, now_ms);
+        s_ameter_last_rx_pk = 0;
         s_ameter_amp_peak_raw = 0;
         s_ameter_amp_peak_ms = now_ms;
+        s_ameter_amp_last_hw_pk_x10 = 0;
+        s_ameter_peak_raw = 0;
+        ameter_update_needle_geom(true, true);
     }
 
     if (scale == AMETER_SCALE_AMP && amp_st) {
-        uint32_t r = ((uint32_t)amp_st->out_fwd_x10 * 255U + 3000U) / 6000U;
-        if (r > 255U) r = 255U;
-        cur_raw = (uint8_t)r;
-        if (cur_raw >= s_ameter_amp_peak_raw) {
-            s_ameter_amp_peak_raw = cur_raw;
+        cur_raw = ameter_amp_watts_x10_to_raw(amp_st->out_fwd_x10, amp_high);
+        kick_raw = cur_raw;
+        /* Recover SSB syllable crests captured by the amp between 150 ms Wi-Fi frames */
+        if (amp_st->out_fwd_peak_x10 > s_ameter_amp_last_hw_pk_x10) {
+            uint8_t hw_pk_raw = ameter_amp_watts_x10_to_raw(amp_st->out_fwd_peak_x10, amp_high);
+            if (hw_pk_raw > kick_raw) kick_raw = hw_pk_raw;
+        }
+        s_ameter_amp_last_hw_pk_x10 = amp_st->out_fwd_peak_x10;
+
+        if (kick_raw >= s_ameter_amp_peak_raw) {
+            s_ameter_amp_peak_raw = kick_raw;
             s_ameter_amp_peak_ms = now_ms;
         }
         cur_pk = s_ameter_amp_peak_raw;
+        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, AMETER_AMP_HOLD_MS);
+    } else {
+        /* If SERVER/rig latched a higher peak between UDP packets, kick needle so it kisses the pip */
+        if (cur_pk > s_ameter_last_rx_pk && cur_pk > kick_raw) {
+            kick_raw = cur_pk;
+        }
+        s_ameter_last_rx_pk = cur_pk;
+        uint32_t hold_ms = (scale == AMETER_SCALE_S) ? AMETER_RX_HOLD_MS : AMETER_TX_HOLD_MS;
+        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, hold_ms);
     }
 
     s_ameter_target_raw = cur_raw;
-    s_ameter_peak_raw   = cur_pk;
-
-    if ((scale == AMETER_SCALE_PO || scale == AMETER_SCALE_AMP) &&
-        (float)cur_raw >= s_ameter_po_env) {
-        s_ameter_po_env = (float)cur_raw;
-        s_ameter_po_hold_until_ms = now_ms + AMETER_PO_PEP_HOLD_MS;
+    if (cur_pk != s_ameter_peak_raw) {
+        s_ameter_peak_raw = cur_pk;
+        ameter_update_needle_geom(false, true);
     }
 
     if (s_ameter_lbl_mode && s_ameter_lbl_val) {
@@ -2222,51 +2634,46 @@ static void ameter_update_ui(const cat_rig_state_t *st)
             txt_peak_hold_reset(&s_ph_ameter_val, 0.0f, now_ms);
         }
 
+        char vbuf[20];
         if (scale == AMETER_SCALE_AMP && amp_st) {
-            uint16_t out_w  = (uint16_t)((amp_st->out_fwd_x10 + 5U) / 10U);
-            uint16_t held_w = txt_peak_hold_update(&s_ph_ameter_val, out_w, now_ms);
-            uint32_t col = (held_w > 500U) ? 0xFF3B30 : ((held_w > 380U) ? 0xFFD54F : 0x00E676);
-            lv_label_set_text(s_ameter_lbl_mode, "TX  " LV_SYMBOL_CHARGE "  AMP POWER");
-            lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(0x00E676), 0);
-            lv_label_set_text_fmt(s_ameter_lbl_val, "%u W", (unsigned)held_w);
-            lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(col), 0);
+            uint16_t out_w = (uint16_t)((amp_st->out_fwd_x10 + 5U) / 10U);
+            uint16_t pk_w  = (uint16_t)((amp_st->out_fwd_peak_x10 + 5U) / 10U);
+            uint16_t txt_in = (kick_raw > cur_raw && pk_w > out_w) ? pk_w : out_w;
+            uint16_t held_w = txt_peak_hold_update(&s_ph_ameter_val, txt_in, now_ms);
+            uint16_t amb_w = amp_high ? 420U : 360U;
+            uint16_t red_w = amp_high ? 500U : 420U;
+            uint32_t col = (held_w > red_w) ? 0xFF3B30U : ((held_w > amb_w) ? 0xFFD54FU : 0x00E676U);
+            snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)held_w);
+            ameter_set_corner_labels(amp_high ? "TX  " LV_SYMBOL_CHARGE "  AMP HIGH"
+                                              : "TX  " LV_SYMBOL_CHARGE "  AMP LOW",
+                                     0x00E676U, vbuf, col);
         } else {
-            uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, cur_raw, now_ms);
+            uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, kick_raw, now_ms);
 
             if (scale == AMETER_SCALE_S) {
-                char sbuf[16];
-                cat_format_smeter(held_raw, sbuf, sizeof(sbuf));
-                uint32_t col = (held_raw > 130U) ? 0xFF5252 : 0x00E676;
-                lv_label_set_text(s_ameter_lbl_mode, "RX  " LV_SYMBOL_VOLUME_MAX "  S-METER");
-                lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(0x00E676), 0);
-                lv_label_set_text(s_ameter_lbl_val, sbuf);
-                lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(col), 0);
+                cat_format_smeter(held_raw, vbuf, sizeof(vbuf));
+                uint32_t col = (held_raw > 130U) ? 0xFF5252U : 0x00E676U;
+                ameter_set_corner_labels("RX  " LV_SYMBOL_VOLUME_MAX "  S-METER", 0x00E676U, vbuf, col);
             } else if (scale == AMETER_SCALE_PO) {
                 uint16_t w = cat_meter_po_watts(held_raw);
-                uint32_t col = (held_raw > 204U) ? 0xFF3B30 : ((held_raw > 111U) ? 0xFFD54F : 0x00E676);
-                lv_label_set_text(s_ameter_lbl_mode, "TX  " LV_SYMBOL_WIFI "  RF POWER");
-                lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(0xFF5252), 0);
-                lv_label_set_text_fmt(s_ameter_lbl_val, "%u W", (unsigned)w);
-                lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(col), 0);
+                uint32_t col = (held_raw > 204U) ? 0xFF3B30U : ((held_raw > 111U) ? 0xFFD54FU : 0x00E676U);
+                snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)w);
+                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  RF POWER", 0xFF5252U, vbuf, col);
             } else if (scale == AMETER_SCALE_SWR) {
                 uint16_t swr10 = cat_meter_swr_x10(held_raw);
-                uint32_t col = (held_raw > 52U) ? 0xFF3B30 : ((held_raw > 35U) ? 0xFFD54F : 0x00E676);
-                lv_label_set_text(s_ameter_lbl_mode, "TX  " LV_SYMBOL_WIFI "  SWR");
-                lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(0xFF5252), 0);
+                uint32_t col = (held_raw > 52U) ? 0xFF3B30U : ((held_raw > 35U) ? 0xFFD54FU : 0x00E676U);
                 if (swr10 >= 999U) {
-                    lv_label_set_text(s_ameter_lbl_val, "INF");
+                    snprintf(vbuf, sizeof(vbuf), "INF");
                 } else {
-                    lv_label_set_text_fmt(s_ameter_lbl_val, "%u.%u : 1",
-                                          (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
+                    snprintf(vbuf, sizeof(vbuf), "%u.%u : 1",
+                             (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
                 }
-                lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(col), 0);
+                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  SWR", 0xFF5252U, vbuf, col);
             } else {
                 uint32_t pct = ((uint32_t)alc_to_log(held_raw) * 100U) / 255U;
-                uint32_t col = (held_raw > 70U) ? 0xFF3B30 : 0x42A5F5;
-                lv_label_set_text(s_ameter_lbl_mode, "TX  " LV_SYMBOL_WIFI "  ALC");
-                lv_obj_set_style_text_color(s_ameter_lbl_mode, lv_color_hex(0x42A5F5), 0);
-                lv_label_set_text_fmt(s_ameter_lbl_val, "%u%%", (unsigned)pct);
-                lv_obj_set_style_text_color(s_ameter_lbl_val, lv_color_hex(col), 0);
+                uint32_t col = (held_raw > 70U) ? 0xFF3B30U : 0x42A5F5U;
+                snprintf(vbuf, sizeof(vbuf), "%u%%", (unsigned)pct);
+                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  ALC", 0x42A5F5U, vbuf, col);
             }
         }
     }
@@ -2296,24 +2703,27 @@ static void set_ameter_overlay(bool open)
         lv_obj_add_flag(s_grid_cont, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_ameter_cont, LV_OBJ_FLAG_HIDDEN);
 
+        uint32_t now_ms = lv_tick_get();
         s_ameter_amp_sel = false;
-        ameter_set_po_ring_mode(false);
-        s_ameter_needle_s1 = 0.0f;
-        s_ameter_needle_pos = 0.0f;
-        s_ameter_last_tick_ms = lv_tick_get();
+        ameter_set_po_ring_mode(0);
+        meter_phys_reset(&s_ameter_phys, 0.0f, now_ms);
         s_ameter_target_raw = 0;
         s_ameter_peak_raw = 0;
+        s_ameter_last_drawn_peak = 255;
+        s_ameter_last_peak_scale = -1;
+        s_ameter_last_rx_pk = 0;
         s_ameter_amp_peak_raw = 0;
-        s_ameter_amp_peak_ms = s_ameter_last_tick_ms;
+        s_ameter_amp_peak_ms = now_ms;
+        s_ameter_amp_last_hw_pk_x10 = 0;
         s_ameter_active_scale = -1;
-        s_ameter_po_env = 0.0f;
-        s_ameter_po_hold_until_ms = s_ameter_last_tick_ms;
+        s_ameter_last_mode_txt[0] = '\0';
+        s_ameter_last_val_txt[0] = '\0';
         cat_engine_set_analog_meter_mode(true);
         ameter_update_ui(cat_engine_get_state());
-        ameter_update_needle_geom();
+        ameter_update_needle_geom(true, true);
     } else {
         s_ameter_amp_sel = false;
-        ameter_set_po_ring_mode(false);
+        ameter_set_po_ring_mode(0);
         lv_obj_add_flag(s_ameter_cont, LV_OBJ_FLAG_HIDDEN);
         cat_engine_set_analog_meter_mode(false);
         if (!s_in_tx_view && !s_in_qrm_view && !s_in_mode_view && !s_in_freq_view) {
@@ -2362,71 +2772,27 @@ static void ameter_back_cb(lv_event_t *e)
     set_ameter_overlay(false);
 }
 
-static void ameter_add_arc_seg(uint8_t scale, int r, int width, uint8_t raw0, uint8_t raw1, uint32_t col)
+static void ameter_add_tick_lbl(uint8_t scale, int r, uint8_t raw, const char *txt, uint32_t col)
 {
-    if (s_ameter_arc_cnt >= 12) return;
-    lv_obj_t *a = lv_arc_create(s_ameter_dial);
-    lv_obj_set_size(a, r * 2, r * 2);
-    lv_obj_set_pos(a, AMETER_CX - r, AMETER_CY - r);
-    int deg0 = (int)(AMETER_START_DEG + ((float)raw0 / 255.0f) * AMETER_SPAN_DEG + 0.5f);
-    int deg1 = (int)(AMETER_START_DEG + ((float)raw1 / 255.0f) * AMETER_SPAN_DEG + 0.5f);
-    lv_arc_set_bg_angles(a, deg0, deg1);
-    lv_arc_set_range(a, 0, 100);
-    lv_arc_set_value(a, 0);
-    lv_obj_set_style_arc_width(a, width, LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(a, false, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(a, lv_color_hex(col), LV_PART_MAIN);
-    lv_obj_set_style_arc_opa(a, LV_OPA_TRANSP, LV_PART_INDICATOR);
-    lv_obj_set_style_opa(a, LV_OPA_TRANSP, LV_PART_KNOB);
-    lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
-
-    int idx = s_ameter_arc_cnt++;
-    s_ameter_arcs[idx] = a;
-    s_ameter_arc_scale[idx] = scale;
-    s_ameter_arc_col[idx] = col;
-}
-
-static void ameter_add_tick(uint8_t scale, int r, uint8_t raw, bool major, const char *txt, uint32_t col)
-{
+    if (!txt || !txt[0] || s_ameter_lbl_cnt >= AMETER_MAX_LBLS) return;
     float rad = ameter_raw_to_rad((float)raw);
     float c = cosf(rad);
     float sn = sinf(rad);
+    float r_lbl = (float)(r + 22);
+    int lx = (int)(AMETER_CX + r_lbl * c) - 20;
+    int ly = (int)(AMETER_CY + r_lbl * sn) - 9;
 
-    if (s_ameter_tick_cnt < AMETER_MAX_TICKS) {
-        int idx = s_ameter_tick_cnt++;
-        float r_in  = (float)(r - (major ? 9 : 5));
-        float r_out = (float)(r + (major ? 9 : 5));
-        s_ameter_tick_pts[idx][0].x = (lv_value_precise_t)(AMETER_CX + r_in * c);
-        s_ameter_tick_pts[idx][0].y = (lv_value_precise_t)(AMETER_CY + r_in * sn);
-        s_ameter_tick_pts[idx][1].x = (lv_value_precise_t)(AMETER_CX + r_out * c);
-        s_ameter_tick_pts[idx][1].y = (lv_value_precise_t)(AMETER_CY + r_out * sn);
-
-        lv_obj_t *ln = lv_line_create(s_ameter_dial);
-        lv_line_set_points(ln, s_ameter_tick_pts[idx], 2);
-        lv_obj_set_style_line_width(ln, major ? 3 : 2, 0);
-        lv_obj_set_style_line_color(ln, lv_color_hex(col), 0);
-        s_ameter_tick_objs[idx] = ln;
-        s_ameter_tick_scale[idx] = scale;
-        s_ameter_tick_col[idx] = col;
-    }
-
-    if (txt && txt[0] && s_ameter_lbl_cnt < AMETER_MAX_LBLS) {
-        int idx = s_ameter_lbl_cnt++;
-        float r_lbl = (float)(r + 22);
-        int lx = (int)(AMETER_CX + r_lbl * c) - 20;
-        int ly = (int)(AMETER_CY + r_lbl * sn) - 9;
-
-        lv_obj_t *lbl = lv_label_create(s_ameter_dial);
-        lv_label_set_text(lbl, txt);
-        lv_obj_set_width(lbl, 40);
-        lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
-        lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
-        lv_obj_set_pos(lbl, lx, ly);
-        s_ameter_lbl_objs[idx] = lbl;
-        s_ameter_lbl_scale[idx] = scale;
-        s_ameter_lbl_col[idx] = col;
-    }
+    lv_obj_t *lbl = lv_label_create(s_ameter_dial);
+    lv_label_set_text(lbl, txt);
+    lv_obj_set_width(lbl, 40);
+    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
+    lv_obj_set_style_text_font(lbl, UI_FONT_14, 0);
+    lv_obj_set_pos(lbl, lx, ly);
+    int idx = s_ameter_lbl_cnt++;
+    s_ameter_lbl_objs[idx] = lbl;
+    s_ameter_lbl_scale[idx] = scale;
+    s_ameter_lbl_col[idx] = col;
 }
 
 static void ameter_add_scale_tag(uint8_t scale, int r, const char *txt, uint32_t col)
@@ -2483,92 +2849,52 @@ static void build_analog_meter_overlay(lv_obj_t *scr)
     s_ameter_dial = lv_obj_create(s_ameter_cont);
     lv_obj_set_size(s_ameter_dial, 988, 386);
     lv_obj_set_pos(s_ameter_dial, 8, 2);
-    lv_obj_set_style_bg_color(s_ameter_dial, lv_color_hex(0x090D14), 0);
+    lv_obj_set_style_bg_color(s_ameter_dial, lv_color_hex(AMETER_BG_HEX), 0);
     lv_obj_set_style_border_width(s_ameter_dial, 2, 0);
     lv_obj_set_style_border_color(s_ameter_dial, lv_color_hex(0x232E40), 0);
     lv_obj_set_style_radius(s_ameter_dial, 14, 0);
     lv_obj_set_style_pad_all(s_ameter_dial, 0, 0);
     lv_obj_remove_flag(s_ameter_dial, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 1. S-Meter Arc (outermost) + exact RM0 calibration points */
-    ameter_add_arc_seg(AMETER_SCALE_S, AMETER_R_S, 6,   0, 130, 0x00E676);
-    ameter_add_arc_seg(AMETER_SCALE_S, AMETER_R_S, 6, 130, 255, 0xFF3B30);
+    /* Pre-rendered RGB565 dial arcs + ticks (eliminates per-frame lv_arc rasterization) */
+    s_ameter_bg_img = lv_image_create(s_ameter_dial);
+    lv_obj_set_size(s_ameter_bg_img, AMETER_FB_W, AMETER_FB_H);
+    lv_obj_set_pos(s_ameter_bg_img, AMETER_FB_X0, AMETER_FB_Y0);
+    lv_obj_remove_flag(s_ameter_bg_img, LV_OBJ_FLAG_CLICKABLE);
+
+    /* 1. S-Meter labels */
     ameter_add_scale_tag(AMETER_SCALE_S, AMETER_R_S, "S", 0x00E676);
-    static const struct { uint8_t raw; bool major; const char *lbl; uint32_t col; } s_pts[] = {
-        {  10, true,  "S1",  0x00E676 },
-        {  23, false, NULL,  0x00E676 },
-        {  40, true,  "S3",  0x00E676 },
-        {  50, false, NULL,  0x00E676 },
-        {  65, true,  "S5",  0x00E676 },
-        {  80, false, NULL,  0x00E676 },
-        {  95, true,  "S7",  0x00E676 },
-        { 114, false, NULL,  0x00E676 },
-        { 130, true,  "S9",  0x00E676 },
-        { 150, false, NULL,  0xFF3B30 },
-        { 170, true,  "+20", 0xFF3B30 },
-        { 190, false, NULL,  0xFF3B30 },
-        { 215, true,  "+40", 0xFF3B30 },
-        { 235, false, NULL,  0xFF3B30 },
-        { 255, true,  "+60", 0xFF3B30 },
-    };
-    for (size_t i = 0; i < sizeof(s_pts) / sizeof(s_pts[0]); i++) {
-        ameter_add_tick(AMETER_SCALE_S, AMETER_R_S, s_pts[i].raw, s_pts[i].major, s_pts[i].lbl, s_pts[i].col);
+    for (int i = 0; i < 15; i++) {
+        ameter_add_tick_lbl(AMETER_SCALE_S, AMETER_R_S, k_ameter_s_pts[i].raw,
+                            k_ameter_s_pts[i].lbl, k_ameter_s_pts[i].col);
     }
 
-    /* 2. PO Arc (Watts - dynamically relabels to 0-600W when AMP mode is active) */
-    s_ameter_po_arc_idx[0] = s_ameter_arc_cnt;
-    ameter_add_arc_seg(AMETER_SCALE_PO, AMETER_R_PO, 5,   0, 111, 0x00E676);
-    s_ameter_po_arc_idx[1] = s_ameter_arc_cnt;
-    ameter_add_arc_seg(AMETER_SCALE_PO, AMETER_R_PO, 5, 111, 204, 0xFFD54F);
-    s_ameter_po_arc_idx[2] = s_ameter_arc_cnt;
-    ameter_add_arc_seg(AMETER_SCALE_PO, AMETER_R_PO, 5, 204, 255, 0xFF3B30);
+    /* 2. PO / AMP labels (dynamically switches between Radio 5-150W, Amp LOW 0-450W, Amp HIGH 0-550W) */
     s_ameter_po_tag_lbl_idx = s_ameter_lbl_cnt;
     ameter_add_scale_tag(AMETER_SCALE_PO, AMETER_R_PO, "PO", 0xFFD54F);
-    static const struct { uint8_t raw; const char *lbl; uint32_t col; } po_pts[6] = {
-        {  35, "5",   0x00E676 },
-        {  61, "10",  0x00E676 },
-        { 111, "30",  0x00E676 },
-        { 150, "50",  0xFFD54F },
-        { 204, "100", 0xFFD54F },
-        { 255, "150", 0xFF3B30 },
-    };
-    for (size_t i = 0; i < 6; i++) {
-        s_ameter_po_tick_idx[i] = s_ameter_tick_cnt;
-        s_ameter_po_lbl_idx[i]  = s_ameter_lbl_cnt;
-        ameter_add_tick(AMETER_SCALE_PO, AMETER_R_PO, po_pts[i].raw, true, po_pts[i].lbl, po_pts[i].col);
+    for (int i = 0; i < 6; i++) {
+        s_ameter_po_lbl_idx[i] = s_ameter_lbl_cnt;
+        ameter_add_tick_lbl(AMETER_SCALE_PO, AMETER_R_PO, k_ameter_po_pts[0][i].raw,
+                            k_ameter_po_pts[0][i].lbl, k_ameter_po_pts[0][i].col);
     }
-    /* 7th PO tick/label slot used in AMP 0-600W mode (hidden in Radio PO mode) */
-    s_ameter_po_tick_idx[6] = s_ameter_tick_cnt;
-    s_ameter_po_lbl_idx[6]  = s_ameter_lbl_cnt;
-    ameter_add_tick(AMETER_SCALE_PO, AMETER_R_PO, 255, true, "600", 0xFF3B30);
-    lv_obj_add_flag(s_ameter_tick_objs[s_ameter_po_tick_idx[6]], LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(s_ameter_lbl_objs[s_ameter_po_lbl_idx[6]],   LV_OBJ_FLAG_HIDDEN);
+    /* 7th PO label slot used in AMP LOW (450W) / HIGH (550W) modes */
+    s_ameter_po_lbl_idx[6] = s_ameter_lbl_cnt;
+    ameter_add_tick_lbl(AMETER_SCALE_PO, AMETER_R_PO, 255, "550", 0xFF3B30);
+    lv_obj_add_flag(s_ameter_lbl_objs[s_ameter_po_lbl_idx[6]], LV_OBJ_FLAG_HIDDEN);
 
-    /* 3. SWR Arc */
-    ameter_add_arc_seg(AMETER_SCALE_SWR, AMETER_R_SWR, 5,  0,  35, 0x00E676);
-    ameter_add_arc_seg(AMETER_SCALE_SWR, AMETER_R_SWR, 5, 35,  52, 0xFFD54F);
-    ameter_add_arc_seg(AMETER_SCALE_SWR, AMETER_R_SWR, 5, 52, 213, 0xFF3B30);
+    /* 3. SWR labels */
     ameter_add_scale_tag(AMETER_SCALE_SWR, AMETER_R_SWR, "SWR", 0xFF5252);
-    static const struct { uint8_t raw; const char *lbl; uint32_t col; } swr_pts[] = {
-        {   0, "1.0", 0x00E676 },
-        {  35, "1.3", 0x00E676 },
-        {  52, "1.5", 0xFFD54F },
-        {  89, "2.0", 0xFF3B30 },
-        { 130, "3.0", 0xFF3B30 },
-        { 170, "5.0", 0xFF3B30 },
-        { 213, "INF", 0xFF3B30 },
-    };
-    for (size_t i = 0; i < sizeof(swr_pts) / sizeof(swr_pts[0]); i++) {
-        ameter_add_tick(AMETER_SCALE_SWR, AMETER_R_SWR, swr_pts[i].raw, true, swr_pts[i].lbl, swr_pts[i].col);
+    for (int i = 0; i < 7; i++) {
+        ameter_add_tick_lbl(AMETER_SCALE_SWR, AMETER_R_SWR, k_ameter_swr_pts[i].raw,
+                            k_ameter_swr_pts[i].lbl, k_ameter_swr_pts[i].col);
     }
 
-    /* 4. ALC Arc */
-    ameter_add_arc_seg(AMETER_SCALE_ALC, AMETER_R_ALC, 5,  0,  70, 0x42A5F5);
-    ameter_add_arc_seg(AMETER_SCALE_ALC, AMETER_R_ALC, 5, 70, 255, 0xFF3B30);
+    /* 4. ALC labels */
     ameter_add_scale_tag(AMETER_SCALE_ALC, AMETER_R_ALC, "ALC", 0x42A5F5);
-    ameter_add_tick(AMETER_SCALE_ALC, AMETER_R_ALC,   0, true, "0",   0x42A5F5);
-    ameter_add_tick(AMETER_SCALE_ALC, AMETER_R_ALC,  70, true, "MAX", 0x42A5F5);
-    ameter_add_tick(AMETER_SCALE_ALC, AMETER_R_ALC, 255, true, "OVR", 0xFF3B30);
+    for (int i = 0; i < 3; i++) {
+        ameter_add_tick_lbl(AMETER_SCALE_ALC, AMETER_R_ALC, k_ameter_alc_pts[i].raw,
+                            k_ameter_alc_pts[i].lbl, k_ameter_alc_pts[i].col);
+    }
 
     /* Corner Digital Readouts */
     s_ameter_lbl_mode = lv_label_create(s_ameter_dial);
@@ -2583,14 +2909,14 @@ static void build_analog_meter_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_font(s_ameter_lbl_val, UI_FONT_36, 0);
     lv_obj_align(s_ameter_lbl_val, LV_ALIGN_TOP_RIGHT, -24, 12);
 
-    /* Peak-Hold Marker on Active Arc */
+    /* Peak-Hold Marker on Active Arc (tight bounding box) */
     s_ameter_peak = lv_line_create(s_ameter_dial);
     lv_obj_set_style_line_width(s_ameter_peak, 4, 0);
     lv_obj_set_style_line_color(s_ameter_peak, lv_color_hex(0x00E5FF), 0);
     lv_obj_set_style_line_rounded(s_ameter_peak, true, 0);
     lv_obj_add_flag(s_ameter_peak, LV_OBJ_FLAG_HIDDEN);
 
-    /* Single Mechanical Needle */
+    /* Single Mechanical Needle (tight bounding box) */
     s_ameter_needle = lv_line_create(s_ameter_dial);
     lv_obj_set_style_line_width(s_ameter_needle, 4, 0);
     lv_obj_set_style_line_color(s_ameter_needle, lv_color_hex(0xFF5252), 0);
@@ -4181,12 +4507,13 @@ static void set_scope_overlay(bool open)
 
         s_scope_wf_acc_has_data = false;
         s_scope_wf_last_ms = lv_tick_get();
-        s_scope_sm_s1 = 0.0f;
-        s_scope_sm_pos = 0.0f;
+        scope_smeter_ensure_bg();
+        meter_phys_reset(&s_scope_sm_phys, 0.0f, s_scope_wf_last_ms);
         s_scope_sm_target_raw = 0;
         s_scope_sm_peak_raw = 0;
-        s_scope_sm_last_tick_ms = s_scope_wf_last_ms;
-        scope_smeter_update_geom();
+        s_scope_sm_last_drawn_peak = 255;
+        s_scope_sm_last_rx_pk = 0;
+        scope_smeter_update_geom(true, true);
         cat_engine_set_scope_mode(true);
         if (!s_scope_hi_res_inited) {
             s_scope_hi_res = (btn_store_get_cfg()->remote.profile == REMOTE_PROF_LAN);
@@ -4213,29 +4540,78 @@ static void set_scope_overlay(bool open)
     scope_refresh_pill_style();
 }
 
-static void scope_smeter_update_geom(void)
+static void scope_smeter_ensure_bg(void)
+{
+    if (!s_scope_sm_bg_img || s_scope_sm_bg_buf) return;
+    s_scope_sm_bg_buf = (uint16_t *)scope_buf_calloc((size_t)SCOPE_SM_FB_W * SCOPE_SM_FB_H, sizeof(uint16_t));
+    if (!s_scope_sm_bg_buf) return;
+
+    dial_fb_fill(s_scope_sm_bg_buf, SCOPE_SM_FB_W, SCOPE_SM_FB_H, AMETER_BG_HEX);
+
+    float d0 = SCOPE_SM_START_DEG;
+    float d_mid = SCOPE_SM_START_DEG + (130.0f / 255.0f) * SCOPE_SM_SPAN_DEG;
+    float d1 = SCOPE_SM_START_DEG + SCOPE_SM_SPAN_DEG;
+    dial_fb_draw_arc(s_scope_sm_bg_buf, SCOPE_SM_FB_W, SCOPE_SM_FB_H, SCOPE_SM_FB_X0, SCOPE_SM_FB_Y0,
+                     SCOPE_SM_CX, SCOPE_SM_CY, SCOPE_SM_R, 4.0f, d0, d_mid, 0x00E676U);
+    dial_fb_draw_arc(s_scope_sm_bg_buf, SCOPE_SM_FB_W, SCOPE_SM_FB_H, SCOPE_SM_FB_X0, SCOPE_SM_FB_Y0,
+                     SCOPE_SM_CX, SCOPE_SM_CY, SCOPE_SM_R, 4.0f, d_mid, d1, 0xFF3B30U);
+
+    static const struct { uint8_t raw; uint32_t col; } k_sm_t[9] = {
+        {  10, 0x00E676U }, {  40, 0x00E676U }, {  65, 0x00E676U },
+        {  95, 0x00E676U }, { 130, 0x00E676U }, { 150, 0xFF3B30U },
+        { 170, 0xFF3B30U }, { 215, 0xFF3B30U }, { 255, 0xFF3B30U }
+    };
+    for (int i = 0; i < 9; i++) {
+        float deg = SCOPE_SM_START_DEG + ((float)k_sm_t[i].raw / 255.0f) * SCOPE_SM_SPAN_DEG;
+        float rad = deg * 0.0174532925f;
+        float c = cosf(rad), sn = sinf(rad);
+        float x0 = SCOPE_SM_CX + (SCOPE_SM_R - 5.0f) * c;
+        float y0 = SCOPE_SM_CY + (SCOPE_SM_R - 5.0f) * sn;
+        float x1 = SCOPE_SM_CX + (SCOPE_SM_R + 5.0f) * c;
+        float y1 = SCOPE_SM_CY + (SCOPE_SM_R + 5.0f) * sn;
+        dial_fb_draw_seg(s_scope_sm_bg_buf, SCOPE_SM_FB_W, SCOPE_SM_FB_H, SCOPE_SM_FB_X0, SCOPE_SM_FB_Y0,
+                         x0, y0, x1, y1, (k_sm_t[i].raw == 130U) ? 3.0f : 2.0f, k_sm_t[i].col);
+    }
+
+    memset(&s_scope_sm_bg_dsc, 0, sizeof(s_scope_sm_bg_dsc));
+    s_scope_sm_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_scope_sm_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+    s_scope_sm_bg_dsc.header.w = SCOPE_SM_FB_W;
+    s_scope_sm_bg_dsc.header.h = SCOPE_SM_FB_H;
+    s_scope_sm_bg_dsc.header.stride = SCOPE_SM_FB_W * 2U;
+    s_scope_sm_bg_dsc.data_size = (uint32_t)((size_t)SCOPE_SM_FB_W * SCOPE_SM_FB_H * 2U);
+    s_scope_sm_bg_dsc.data = (const uint8_t *)s_scope_sm_bg_buf;
+    lv_image_set_src(s_scope_sm_bg_img, &s_scope_sm_bg_dsc);
+    lv_obj_invalidate(s_scope_sm_bg_img);
+}
+
+static void scope_smeter_update_geom(bool force_needle, bool force_peak)
 {
     if (!s_scope_sm_needle) return;
-    float raw = s_scope_sm_pos;
-    if (raw < 0.0f) raw = 0.0f;
-    if (raw > 255.0f) raw = 255.0f;
-    float rad = (SCOPE_SM_START_DEG + (raw / 255.0f) * SCOPE_SM_SPAN_DEG) * 0.0174532925f;
-    float c = cosf(rad), sn = sinf(rad);
-    s_scope_sm_needle_pts[0].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R - 40.0f) * c);
-    s_scope_sm_needle_pts[0].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R - 40.0f) * sn);
-    s_scope_sm_needle_pts[1].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R + 6.0f) * c);
-    s_scope_sm_needle_pts[1].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R + 6.0f) * sn);
-    lv_line_set_points(s_scope_sm_needle, s_scope_sm_needle_pts, 2);
+    if (force_needle || fabsf(s_scope_sm_phys.pos - s_scope_sm_phys.last_drawn_pos) > 0.01f) {
+        s_scope_sm_phys.last_drawn_pos = s_scope_sm_phys.pos;
+        float raw = s_scope_sm_phys.pos;
+        if (raw < 0.0f) raw = 0.0f;
+        if (raw > 255.0f) raw = 255.0f;
+        float rad = (SCOPE_SM_START_DEG + (raw / 255.0f) * SCOPE_SM_SPAN_DEG) * 0.0174532925f;
+        float c = cosf(rad), sn = sinf(rad);
+        float x0 = SCOPE_SM_CX + (SCOPE_SM_R - 40.0f) * c;
+        float y0 = SCOPE_SM_CY + (SCOPE_SM_R - 40.0f) * sn;
+        float x1 = SCOPE_SM_CX + (SCOPE_SM_R + 6.0f) * c;
+        float y1 = SCOPE_SM_CY + (SCOPE_SM_R + 6.0f) * sn;
+        meter_set_tight_line(s_scope_sm_needle, s_scope_sm_needle_pts, x0, y0, x1, y1, 3);
+    }
 
-    if (s_scope_sm_peak) {
+    if (s_scope_sm_peak && (force_peak || s_scope_sm_peak_raw != s_scope_sm_last_drawn_peak)) {
+        s_scope_sm_last_drawn_peak = s_scope_sm_peak_raw;
         if (s_scope_sm_peak_raw > 2U) {
             float prad = (SCOPE_SM_START_DEG + ((float)s_scope_sm_peak_raw / 255.0f) * SCOPE_SM_SPAN_DEG) * 0.0174532925f;
             float pc = cosf(prad), ps = sinf(prad);
-            s_scope_sm_peak_pts[0].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R - 8.0f) * pc);
-            s_scope_sm_peak_pts[0].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R - 8.0f) * ps);
-            s_scope_sm_peak_pts[1].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R + 8.0f) * pc);
-            s_scope_sm_peak_pts[1].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R + 8.0f) * ps);
-            lv_line_set_points(s_scope_sm_peak, s_scope_sm_peak_pts, 2);
+            float px0 = SCOPE_SM_CX + (SCOPE_SM_R - 8.0f) * pc;
+            float py0 = SCOPE_SM_CY + (SCOPE_SM_R - 8.0f) * ps;
+            float px1 = SCOPE_SM_CX + (SCOPE_SM_R + 8.0f) * pc;
+            float py1 = SCOPE_SM_CY + (SCOPE_SM_R + 8.0f) * ps;
+            meter_set_tight_line(s_scope_sm_peak, s_scope_sm_peak_pts, px0, py0, px1, py1, 3);
             lv_obj_remove_flag(s_scope_sm_peak, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_scope_sm_peak, LV_OBJ_FLAG_HIDDEN);
@@ -4534,64 +4910,38 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_obj_set_style_pad_all(sm_box, 0, 0);
     lv_obj_remove_flag(sm_box, LV_OBJ_FLAG_SCROLLABLE);
 
+    /* Pre-rendered RGB565 mini S-meter arcs + ticks (eliminates 640x640 lv_arc rasterization) */
+    s_scope_sm_bg_img = lv_image_create(sm_box);
+    lv_obj_set_size(s_scope_sm_bg_img, SCOPE_SM_FB_W, SCOPE_SM_FB_H);
+    lv_obj_set_pos(s_scope_sm_bg_img, SCOPE_SM_FB_X0, SCOPE_SM_FB_Y0);
+    lv_obj_remove_flag(s_scope_sm_bg_img, LV_OBJ_FLAG_CLICKABLE);
+
     lv_obj_t *sm_tag = lv_label_create(sm_box);
     lv_label_set_text(sm_tag, "S");
     lv_obj_set_style_text_color(sm_tag, lv_color_hex(0x00E676), 0);
     lv_obj_set_style_text_font(sm_tag, UI_FONT_14, 0);
     lv_obj_set_pos(sm_tag, 8, 4);
 
-    /* Green S1..S9 arc (raw 0..130) and Red +20..+60 arc (raw 130..255) */
-    for (int seg = 0; seg < 2; seg++) {
-        lv_obj_t *a = lv_arc_create(sm_box);
-        int r = (int)SCOPE_SM_R;
-        lv_obj_set_size(a, r * 2, r * 2);
-        lv_obj_set_pos(a, (int)SCOPE_SM_CX - r, (int)SCOPE_SM_CY - r);
-        float r0 = (seg == 0) ? 0.0f : 130.0f;
-        float r1 = (seg == 0) ? 130.0f : 255.0f;
-        int d0 = (int)(SCOPE_SM_START_DEG + (r0 / 255.0f) * SCOPE_SM_SPAN_DEG + 0.5f);
-        int d1 = (int)(SCOPE_SM_START_DEG + (r1 / 255.0f) * SCOPE_SM_SPAN_DEG + 0.5f);
-        lv_arc_set_bg_angles(a, d0, d1);
-        lv_arc_set_range(a, 0, 100);
-        lv_arc_set_value(a, 0);
-        lv_obj_set_style_arc_width(a, 4, LV_PART_MAIN);
-        lv_obj_set_style_arc_rounded(a, false, LV_PART_MAIN);
-        lv_obj_set_style_arc_color(a, lv_color_hex(seg == 0 ? 0x00E676 : 0xFF3B30), LV_PART_MAIN);
-        lv_obj_set_style_arc_opa(a, LV_OPA_TRANSP, LV_PART_INDICATOR);
-        lv_obj_set_style_opa(a, LV_OPA_TRANSP, LV_PART_KNOB);
-        lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
-    }
-
-    static const struct { uint8_t raw; const char *lbl; uint32_t col; } k_sm_ticks[9] = {
-        {  10, NULL,  0x00E676 }, {  40, "3",   0x00E676 }, {  65, "5",   0x00E676 },
-        {  95, "7",   0x00E676 }, { 130, "9",   0x00E676 }, { 150, NULL,  0xFF3B30 },
-        { 170, "+20", 0xFF3B30 }, { 215, "+40", 0xFF3B30 }, { 255, "+60", 0xFF3B30 }
+    static const struct { uint8_t raw; const char *lbl; uint32_t col; } k_sm_lbls[7] = {
+        {  40, "3",   0x00E676 }, {  65, "5",   0x00E676 }, {  95, "7",   0x00E676 },
+        { 130, "9",   0x00E676 }, { 170, "+20", 0xFF3B30 }, { 215, "+40", 0xFF3B30 },
+        { 255, "+60", 0xFF3B30 }
     };
-    for (int i = 0; i < 9; i++) {
-        float deg = SCOPE_SM_START_DEG + ((float)k_sm_ticks[i].raw / 255.0f) * SCOPE_SM_SPAN_DEG;
+    for (int i = 0; i < 7; i++) {
+        float deg = SCOPE_SM_START_DEG + ((float)k_sm_lbls[i].raw / 255.0f) * SCOPE_SM_SPAN_DEG;
         float rad = deg * 0.0174532925f;
         float c = cosf(rad), sn = sinf(rad);
-        s_scope_sm_tick_pts[i][0].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R - 5.0f) * c);
-        s_scope_sm_tick_pts[i][0].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R - 5.0f) * sn);
-        s_scope_sm_tick_pts[i][1].x = (lv_value_precise_t)(SCOPE_SM_CX + (SCOPE_SM_R + 5.0f) * c);
-        s_scope_sm_tick_pts[i][1].y = (lv_value_precise_t)(SCOPE_SM_CY + (SCOPE_SM_R + 5.0f) * sn);
-        lv_obj_t *tk = lv_line_create(sm_box);
-        lv_line_set_points(tk, s_scope_sm_tick_pts[i], 2);
-        lv_obj_set_style_line_width(tk, (k_sm_ticks[i].raw == 130) ? 3 : 2, 0);
-        lv_obj_set_style_line_color(tk, lv_color_hex(k_sm_ticks[i].col), 0);
-
-        if (k_sm_ticks[i].lbl) {
-            int lx = (int)(SCOPE_SM_CX + (SCOPE_SM_R + 14.0f) * c) - 14;
-            int ly = (int)(SCOPE_SM_CY + (SCOPE_SM_R + 14.0f) * sn) - 7;
-            if (lx > 239) lx = 239;
-            if (ly < 2) ly = 2;
-            lv_obj_t *lb = lv_label_create(sm_box);
-            lv_label_set_text(lb, k_sm_ticks[i].lbl);
-            lv_obj_set_width(lb, 28);
-            lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_sm_ticks[i].col), 0);
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_pos(lb, lx, ly);
-        }
+        int lx = (int)(SCOPE_SM_CX + (SCOPE_SM_R + 14.0f) * c) - 14;
+        int ly = (int)(SCOPE_SM_CY + (SCOPE_SM_R + 14.0f) * sn) - 7;
+        if (lx > 239) lx = 239;
+        if (ly < 2) ly = 2;
+        lv_obj_t *lb = lv_label_create(sm_box);
+        lv_label_set_text(lb, k_sm_lbls[i].lbl);
+        lv_obj_set_width(lb, 28);
+        lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(lb, lv_color_hex(k_sm_lbls[i].col), 0);
+        lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
+        lv_obj_set_pos(lb, lx, ly);
     }
 
     s_scope_sm_peak = lv_line_create(sm_box);
@@ -4604,7 +4954,8 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_obj_set_style_line_width(s_scope_sm_needle, 3, 0);
     lv_obj_set_style_line_color(s_scope_sm_needle, lv_color_hex(0xFF5252), 0);
     lv_obj_set_style_line_rounded(s_scope_sm_needle, true, 0);
-    scope_smeter_update_geom();
+    meter_phys_reset(&s_scope_sm_phys, 0.0f, 0U);
+    scope_smeter_update_geom(true, true);
 
     s_scope_btn_row = lv_obj_create(bar);
     lv_obj_set_size(s_scope_btn_row, 562, 62);
@@ -8013,10 +8364,16 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         ameter_update_ui(st);
     }
     if (s_in_scope_view && !st->is_tx) {
+        uint8_t sm_kick = st->rm0_raw;
+        if (st->rm0_peak_raw > s_scope_sm_last_rx_pk && st->rm0_peak_raw > sm_kick) {
+            sm_kick = st->rm0_peak_raw;
+        }
+        s_scope_sm_last_rx_pk = st->rm0_peak_raw;
         s_scope_sm_target_raw = st->rm0_raw;
+        meter_phys_kick(&s_scope_sm_phys, (float)sm_kick, lv_tick_get(), AMETER_RX_HOLD_MS);
         if (s_scope_sm_peak_raw != st->rm0_peak_raw) {
             s_scope_sm_peak_raw = st->rm0_peak_raw;
-            scope_smeter_update_geom();
+            scope_smeter_update_geom(false, true);
         }
     }
     if (s_in_qrm_view && !s_in_tx_view) {

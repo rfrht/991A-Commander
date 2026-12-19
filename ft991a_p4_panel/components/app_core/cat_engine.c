@@ -1354,9 +1354,9 @@ void cat_engine_tick(uint32_t now_ms)
         return;
     }
 
-    /* 4A-4. Scope mode RX polling (~12 Hz RM0; + 4 Hz IF; + 3.3 Hz TX; + 2 Hz BY;) */
+    /* 4A-4. Scope mode RX polling (~15 Hz RM0; + 4 Hz IF; + 3.3 Hz TX; + 2 Hz BY;) */
     if (s_cat.state.scope_mode && s_cat.state.online) {
-        if ((now_ms - s_cat.last_poll_ms) >= 80U) {
+        if ((now_ms - s_cat.last_poll_ms) >= 40U) {
             s_cat.last_poll_ms = now_ms;
             if ((now_ms - s_cat.scope_last_if_ms) >= 250U) {
                 s_cat.scope_last_if_ms = now_ms;
