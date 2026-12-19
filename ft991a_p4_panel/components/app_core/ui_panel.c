@@ -345,21 +345,16 @@ static char      s_freq_digits[8] = "";
 #define AMETER_MAX_LBLS         36
 #define AMETER_BG_HEX           0x090D14U
 
-/* Critically damped zero-overshoot needle ballistics + crest-hold parameters */
-#define AMETER_RX_HOLD_MS       85U
-#define AMETER_RX_ENV_DEC_MS    160.0f
-#define AMETER_RX_ATK_MS        11.0f
-#define AMETER_RX_DEC_MS        50.0f
-
-#define AMETER_TX_HOLD_MS       160U
-#define AMETER_TX_ENV_DEC_MS    280.0f
-#define AMETER_TX_ATK_MS        12.0f
-#define AMETER_TX_DEC_MS        55.0f
-
-#define AMETER_AMP_HOLD_MS      280U
-#define AMETER_AMP_ENV_DEC_MS   380.0f
-#define AMETER_AMP_ATK_MS       15.0f
-#define AMETER_AMP_DEC_MS       65.0f
+/* 2-stage S-curve mechanical needle ballistics (PEP envelope on PO/AMP only) */
+#define AMETER_SCURVE_ATK_MS    28.0f
+#define AMETER_RX_DEC_MS        140.0f
+#define AMETER_SWR_DEC_MS       140.0f
+#define AMETER_ALC_DEC_MS       100.0f
+#define AMETER_PO_DEC_MS        120.0f
+#define AMETER_PO_PEP_HOLD_MS   150U
+#define AMETER_PO_PEP_DECAY_MS  360.0f
+#define AMETER_AMP_PEP_HOLD_MS  260U
+#define AMETER_AMP_PEP_DECAY_MS 400.0f
 #define AMETER_AMP_PEAK_HOLD_MS 2000U
 
 typedef enum {
@@ -371,8 +366,8 @@ typedef enum {
 } ameter_scale_t;
 
 typedef struct {
+    float    s1;
     float    pos;
-    float    vel;
     float    env;
     uint32_t hold_until_ms;
     uint32_t last_tick_ms;
@@ -416,7 +411,6 @@ static uint8_t   s_ameter_target_raw = 0;
 static uint8_t   s_ameter_peak_raw = 0;
 static uint8_t   s_ameter_last_drawn_peak = 255;
 static int       s_ameter_last_peak_scale = -1;
-static uint8_t   s_ameter_last_rx_pk = 0;
 static uint8_t   s_ameter_amp_peak_raw = 0;
 static uint32_t  s_ameter_amp_peak_ms = 0;
 static uint16_t  s_ameter_amp_last_hw_pk_x10 = 0;
@@ -590,7 +584,7 @@ static void realign_footer_pills(void);
 static void reload_scope_buttons(void);
 static void refresh_scope_button_visuals(void);
 
-/* Scope Bezel Mini RX S-Meter (cached RGB565 dial + critically damped needle) */
+/* Scope Bezel Mini RX S-Meter (cached RGB565 dial + 2-stage S-curve needle) */
 #define SCOPE_SM_CX        135.0f
 #define SCOPE_SM_CY        346.0f
 #define SCOPE_SM_R         320.0f
@@ -611,7 +605,6 @@ static meter_needle_phys_t s_scope_sm_phys;
 static uint8_t   s_scope_sm_target_raw = 0;
 static uint8_t   s_scope_sm_peak_raw = 0;
 static uint8_t   s_scope_sm_last_drawn_peak = 255;
-static uint8_t   s_scope_sm_last_rx_pk = 0;
 static void scope_smeter_update_geom(bool force_needle, bool force_peak);
 static void scope_smeter_ensure_bg(void);
 
@@ -784,7 +777,7 @@ void ui_panel_set_standby_cb(ui_standby_cb_t cb)
 
 static void ameter_update_needle_geom(bool force_needle, bool force_peak);
 static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t now_ms,
-                            uint32_t hold_ms, float env_dec_ms,
+                            bool use_pep, uint32_t hold_ms, float env_dec_ms,
                             float tau_atk, float tau_dec, float min_draw_delta);
 
 static void scope_render_tick(void);
@@ -829,8 +822,8 @@ void ui_panel_tick(void)
         if (s_scope_sm_needle) {
             uint32_t now_ms = lv_tick_get();
             if (meter_phys_step(&s_scope_sm_phys, (float)s_scope_sm_target_raw, now_ms,
-                                AMETER_RX_HOLD_MS, AMETER_RX_ENV_DEC_MS,
-                                AMETER_RX_ATK_MS, AMETER_RX_DEC_MS, 0.50f)) {
+                                false, 0U, 0.0f,
+                                AMETER_SCURVE_ATK_MS, AMETER_RX_DEC_MS, 0.45f)) {
                 scope_smeter_update_geom(false, false);
             }
         }
@@ -854,26 +847,29 @@ void ui_panel_tick(void)
             peak_dirty = true;
         }
 
-        uint32_t hold_ms = AMETER_RX_HOLD_MS;
-        float env_dec = AMETER_RX_ENV_DEC_MS;
-        float tau_atk = AMETER_RX_ATK_MS;
-        float tau_dec = AMETER_RX_DEC_MS;
+        bool     use_pep = false;
+        uint32_t hold_ms = 0U;
+        float    env_dec = 0.0f;
+        float    tau_atk = AMETER_SCURVE_ATK_MS;
+        float    tau_dec = AMETER_RX_DEC_MS;
         if (s_ameter_active_scale == AMETER_SCALE_AMP) {
-            hold_ms = AMETER_AMP_HOLD_MS;
-            env_dec = AMETER_AMP_ENV_DEC_MS;
-            tau_atk = AMETER_AMP_ATK_MS;
-            tau_dec = AMETER_AMP_DEC_MS;
-        } else if (s_ameter_active_scale == AMETER_SCALE_PO ||
-                   s_ameter_active_scale == AMETER_SCALE_SWR ||
-                   s_ameter_active_scale == AMETER_SCALE_ALC) {
-            hold_ms = AMETER_TX_HOLD_MS;
-            env_dec = AMETER_TX_ENV_DEC_MS;
-            tau_atk = AMETER_TX_ATK_MS;
-            tau_dec = AMETER_TX_DEC_MS;
+            use_pep = true;
+            hold_ms = AMETER_AMP_PEP_HOLD_MS;
+            env_dec = AMETER_AMP_PEP_DECAY_MS;
+            tau_dec = AMETER_PO_DEC_MS;
+        } else if (s_ameter_active_scale == AMETER_SCALE_PO) {
+            use_pep = true;
+            hold_ms = AMETER_PO_PEP_HOLD_MS;
+            env_dec = AMETER_PO_PEP_DECAY_MS;
+            tau_dec = AMETER_PO_DEC_MS;
+        } else if (s_ameter_active_scale == AMETER_SCALE_ALC) {
+            tau_dec = AMETER_ALC_DEC_MS;
+        } else if (s_ameter_active_scale == AMETER_SCALE_SWR) {
+            tau_dec = AMETER_SWR_DEC_MS;
         }
 
         bool moved = meter_phys_step(&s_ameter_phys, (float)s_ameter_target_raw, now_ms,
-                                     hold_ms, env_dec, tau_atk, tau_dec, 0.20f);
+                                     use_pep, hold_ms, env_dec, tau_atk, tau_dec, 0.20f);
         if (moved || peak_dirty) {
             ameter_update_needle_geom(false, peak_dirty);
         }
@@ -2099,8 +2095,8 @@ static void meter_set_tight_line(lv_obj_t *line, lv_point_precise_t pts[2],
 
 static void meter_phys_reset(meter_needle_phys_t *p, float val, uint32_t now_ms)
 {
+    p->s1 = val;
     p->pos = val;
-    p->vel = 0.0f;
     p->env = val;
     p->hold_until_ms = now_ms;
     p->last_tick_ms = now_ms;
@@ -2116,7 +2112,7 @@ static void meter_phys_kick(meter_needle_phys_t *p, float val, uint32_t now_ms, 
 }
 
 static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t now_ms,
-                            uint32_t hold_ms, float env_dec_ms,
+                            bool use_pep, uint32_t hold_ms, float env_dec_ms,
                             float tau_atk, float tau_dec, float min_draw_delta)
 {
     uint32_t dt_ms = now_ms - p->last_tick_ms;
@@ -2125,43 +2121,35 @@ static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t n
     if (dt_ms > 100U) dt_ms = 100U;
     float dt = (float)dt_ms;
 
-    if (raw_target > p->env + 0.05f) {
-        p->env = raw_target;
-        p->hold_until_ms = now_ms + hold_ms;
-    } else if ((int32_t)(now_ms - p->hold_until_ms) >= 0) {
-        float a_env = 1.0f - expf(-dt / env_dec_ms);
-        p->env += (raw_target - p->env) * a_env;
-        if (fabsf(p->env - raw_target) < 0.25f) {
+    float target = raw_target;
+    if (use_pep) {
+        if (raw_target >= p->env) {
             p->env = raw_target;
+            p->hold_until_ms = now_ms + hold_ms;
+        } else if ((int32_t)(now_ms - p->hold_until_ms) >= 0) {
+            float a_env = 1.0f - expf(-dt / env_dec_ms);
+            p->env += (raw_target - p->env) * a_env;
+            if (fabsf(p->env - raw_target) < 0.2f) {
+                p->env = raw_target;
+            }
         }
+        target = p->env;
+    } else {
+        p->env = raw_target;
     }
 
-    float target = p->env;
-    float dx = p->pos - target;
-    if (fabsf(dx) <= 0.12f && fabsf(p->vel) <= 0.02f) {
+    float diff_pos = target - p->pos;
+    float diff_s1  = target - p->s1;
+    if (fabsf(diff_pos) > 0.15f || fabsf(diff_s1) > 0.15f) {
+        float tau = (target > p->pos) ? tau_atk : tau_dec;
+        float a = 1.0f - expf(-dt / (tau * 0.5f));
+        p->s1  += (target - p->s1) * a;
+        p->pos += (p->s1 - p->pos) * a;
+        if (p->pos < 0.0f)   p->pos = 0.0f;
+        if (p->pos > 255.0f) p->pos = 255.0f;
+    } else if (p->pos != target) {
+        p->s1  = target;
         p->pos = target;
-        p->vel = 0.0f;
-    } else {
-        float tau = (target >= p->pos) ? tau_atk : tau_dec;
-        float w = 1.0f / tau;
-        if ((dx < 0.0f && p->vel < 0.0f) || (dx > 0.0f && p->vel > 0.0f)) {
-            p->vel *= 0.25f;
-        }
-        float e = expf(-w * dt);
-        float c2 = p->vel + w * dx;
-        float next_pos = target + (dx + c2 * dt) * e;
-        float next_vel = (p->vel - w * c2 * dt) * e;
-        if (dx < 0.0f && next_pos > target) {
-            next_pos = target;
-            next_vel = 0.0f;
-        } else if (dx > 0.0f && next_pos < target) {
-            next_pos = target;
-            next_vel = 0.0f;
-        }
-        if (next_pos < 0.0f)   { next_pos = 0.0f;   next_vel = 0.0f; }
-        if (next_pos > 255.0f) { next_pos = 255.0f; next_vel = 0.0f; }
-        p->pos = next_pos;
-        p->vel = next_vel;
     }
 
     if (fabsf(p->pos - p->last_drawn_pos) >= min_draw_delta ||
@@ -2588,7 +2576,6 @@ static void ameter_update_ui(const cat_rig_state_t *st)
 
     if (scale_changed) {
         meter_phys_reset(&s_ameter_phys, 0.0f, now_ms);
-        s_ameter_last_rx_pk = 0;
         s_ameter_amp_peak_raw = 0;
         s_ameter_amp_peak_ms = now_ms;
         s_ameter_amp_last_hw_pk_x10 = 0;
@@ -2611,15 +2598,9 @@ static void ameter_update_ui(const cat_rig_state_t *st)
             s_ameter_amp_peak_ms = now_ms;
         }
         cur_pk = s_ameter_amp_peak_raw;
-        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, AMETER_AMP_HOLD_MS);
-    } else {
-        /* If SERVER/rig latched a higher peak between UDP packets, kick needle so it kisses the pip */
-        if (cur_pk > s_ameter_last_rx_pk && cur_pk > kick_raw) {
-            kick_raw = cur_pk;
-        }
-        s_ameter_last_rx_pk = cur_pk;
-        uint32_t hold_ms = (scale == AMETER_SCALE_S) ? AMETER_RX_HOLD_MS : AMETER_TX_HOLD_MS;
-        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, hold_ms);
+        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, AMETER_AMP_PEP_HOLD_MS);
+    } else if (scale == AMETER_SCALE_PO) {
+        meter_phys_kick(&s_ameter_phys, (float)cur_raw, now_ms, AMETER_PO_PEP_HOLD_MS);
     }
 
     s_ameter_target_raw = cur_raw;
@@ -2648,7 +2629,7 @@ static void ameter_update_ui(const cat_rig_state_t *st)
                                               : "TX  " LV_SYMBOL_CHARGE "  AMP LOW",
                                      0x00E676U, vbuf, col);
         } else {
-            uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, kick_raw, now_ms);
+            uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, cur_raw, now_ms);
 
             if (scale == AMETER_SCALE_S) {
                 cat_format_smeter(held_raw, vbuf, sizeof(vbuf));
@@ -2711,7 +2692,6 @@ static void set_ameter_overlay(bool open)
         s_ameter_peak_raw = 0;
         s_ameter_last_drawn_peak = 255;
         s_ameter_last_peak_scale = -1;
-        s_ameter_last_rx_pk = 0;
         s_ameter_amp_peak_raw = 0;
         s_ameter_amp_peak_ms = now_ms;
         s_ameter_amp_last_hw_pk_x10 = 0;
@@ -4512,7 +4492,6 @@ static void set_scope_overlay(bool open)
         s_scope_sm_target_raw = 0;
         s_scope_sm_peak_raw = 0;
         s_scope_sm_last_drawn_peak = 255;
-        s_scope_sm_last_rx_pk = 0;
         scope_smeter_update_geom(true, true);
         cat_engine_set_scope_mode(true);
         if (!s_scope_hi_res_inited) {
@@ -8364,13 +8343,7 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         ameter_update_ui(st);
     }
     if (s_in_scope_view && !st->is_tx) {
-        uint8_t sm_kick = st->rm0_raw;
-        if (st->rm0_peak_raw > s_scope_sm_last_rx_pk && st->rm0_peak_raw > sm_kick) {
-            sm_kick = st->rm0_peak_raw;
-        }
-        s_scope_sm_last_rx_pk = st->rm0_peak_raw;
         s_scope_sm_target_raw = st->rm0_raw;
-        meter_phys_kick(&s_scope_sm_phys, (float)sm_kick, lv_tick_get(), AMETER_RX_HOLD_MS);
         if (s_scope_sm_peak_raw != st->rm0_peak_raw) {
             s_scope_sm_peak_raw = st->rm0_peak_raw;
             scope_smeter_update_geom(false, true);

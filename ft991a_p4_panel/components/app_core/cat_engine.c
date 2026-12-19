@@ -92,6 +92,7 @@ static struct {
     cat_rx_frame_cb_t    rx_frame_cb;
     void                *rx_frame_ctx;
     uint32_t             remote_last_poll_ms;
+    uint32_t             remote_fast_meter_ms;
 
     cat_rig_state_t state;
 } s_cat;
@@ -1190,26 +1191,28 @@ void cat_engine_tick(uint32_t now_ms)
             need_ui_push = true;
         }
 
-        if ((s_cat.state.analog_meter_mode || s_cat.state.scope_mode) &&
-            s_cat.state.rm0_peak_raw > s_cat.state.rm0_raw &&
-            (now_ms - s_cat.rm0_peak_ms) >= PEAK_HOLD_AGE_MS) {
-            s_cat.state.rm0_peak_raw = s_cat.state.rm0_raw;
-            s_cat.rm0_peak_ms = now_ms;
-            need_ui_push = true;
-        }
-
-        if (s_cat.state.trx_state == CAT_TRX_TX) {
-            if (s_cat.state.po_peak_raw > s_cat.state.po_raw &&
-                (now_ms - s_cat.po_peak_ms) >= PEAK_HOLD_AGE_MS) {
-                s_cat.state.po_peak_raw = s_cat.state.po_raw;
-                s_cat.po_peak_ms = now_ms;
+        if (!s_cat.remote_client_mode) {
+            if ((s_cat.state.analog_meter_mode || s_cat.state.scope_mode) &&
+                s_cat.state.rm0_peak_raw > s_cat.state.rm0_raw &&
+                (now_ms - s_cat.rm0_peak_ms) >= PEAK_HOLD_AGE_MS) {
+                s_cat.state.rm0_peak_raw = s_cat.state.rm0_raw;
+                s_cat.rm0_peak_ms = now_ms;
                 need_ui_push = true;
             }
-            if (s_cat.state.alc_peak_raw > s_cat.state.alc_raw &&
-                (now_ms - s_cat.alc_peak_ms) >= PEAK_HOLD_AGE_MS) {
-                s_cat.state.alc_peak_raw = s_cat.state.alc_raw;
-                s_cat.alc_peak_ms = now_ms;
-                need_ui_push = true;
+
+            if (s_cat.state.trx_state == CAT_TRX_TX) {
+                if (s_cat.state.po_peak_raw > s_cat.state.po_raw &&
+                    (now_ms - s_cat.po_peak_ms) >= PEAK_HOLD_AGE_MS) {
+                    s_cat.state.po_peak_raw = s_cat.state.po_raw;
+                    s_cat.po_peak_ms = now_ms;
+                    need_ui_push = true;
+                }
+                if (s_cat.state.alc_peak_raw > s_cat.state.alc_raw &&
+                    (now_ms - s_cat.alc_peak_ms) >= PEAK_HOLD_AGE_MS) {
+                    s_cat.state.alc_peak_raw = s_cat.state.alc_raw;
+                    s_cat.alc_peak_ms = now_ms;
+                    need_ui_push = true;
+                }
             }
         }
 
@@ -1422,6 +1425,7 @@ void cat_engine_set_remote_client_mode(bool enable)
 {
     if (s_cat.remote_client_mode == enable) return;
     s_cat.remote_client_mode = enable;
+    s_cat.remote_fast_meter_ms = 0;
     if (enable) {
         s_cat.state.online = false;
         s_cat.state.is_tx = false;
@@ -1481,6 +1485,13 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     bool local_am = s_cat.state.analog_meter_mode;
     bool local_sc = s_cat.state.scope_mode;
     bool local_qrm = s_cat.state.qrm_console_mode;
+    bool fast_udp_fresh = remote_st->online &&
+                          (remote_st->is_tx == s_cat.state.is_tx) &&
+                          (s_cat.remote_fast_meter_ms != 0U) &&
+                          ((now_ms - s_cat.remote_fast_meter_ms) < 250U);
+    if (!remote_st->online) {
+        s_cat.remote_fast_meter_ms = 0;
+    }
 
     s_cat.state.vfo_a_hz       = remote_st->vfo_a_hz;
     snprintf(s_cat.state.mode_str, sizeof(s_cat.state.mode_str), "%s", remote_st->mode_str);
@@ -1498,11 +1509,13 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.dvs_mute_tx    = remote_st->dvs_mute_tx;
     s_cat.state.dvs_rem_sec    = remote_st->dvs_rem_sec;
 
-    s_cat.state.po_raw         = remote_st->po_raw;
-    s_cat.state.swr_raw        = remote_st->swr_raw;
-    s_cat.state.alc_raw        = remote_st->alc_raw;
-    s_cat.state.po_peak_raw    = remote_st->po_peak_raw;
-    s_cat.state.alc_peak_raw   = remote_st->alc_peak_raw;
+    if (!fast_udp_fresh) {
+        s_cat.state.po_raw       = remote_st->po_raw;
+        s_cat.state.swr_raw      = remote_st->swr_raw;
+        s_cat.state.alc_raw      = remote_st->alc_raw;
+        s_cat.state.po_peak_raw  = remote_st->po_peak_raw;
+        s_cat.state.alc_peak_raw = remote_st->alc_peak_raw;
+    }
 
     s_cat.state.swr_tripped    = remote_st->swr_tripped;
     s_cat.state.swr_trip_x10   = remote_st->swr_trip_x10;
@@ -1517,8 +1530,10 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.clar_rx_on     = remote_st->clar_rx_on;
     s_cat.state.clar_offset_hz = remote_st->clar_offset_hz;
 
-    s_cat.state.rm0_raw        = remote_st->rm0_raw;
-    s_cat.state.rm0_peak_raw   = remote_st->rm0_peak_raw;
+    if (!fast_udp_fresh) {
+        s_cat.state.rm0_raw      = remote_st->rm0_raw;
+        s_cat.state.rm0_peak_raw = remote_st->rm0_peak_raw;
+    }
     s_cat.state.meter_sel      = remote_st->meter_sel;
 
     s_cat.state.dsp_rx_mask    = remote_st->dsp_rx_mask;
@@ -1550,6 +1565,7 @@ void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
     if (!s_cat.remote_client_mode) return;
     s_cat.last_now_ms = now_ms;
     s_cat.state.last_rx_ms   = now_ms;
+    s_cat.remote_fast_meter_ms = (now_ms == 0U) ? 1U : now_ms;
     s_cat.state.rm0_raw      = rm0;
     s_cat.state.rm0_peak_raw = rm0_pk;
     s_cat.state.po_raw       = po;
