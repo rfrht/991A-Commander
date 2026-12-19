@@ -1118,6 +1118,7 @@ void ui_panel_set_http_toggle_cb(ui_http_toggle_cb_t cb)
 }
 
 static void realign_header_pills(void);
+static void realign_vfo_and_clar(void);
 
 static void refresh_cfg_ip_modal(void)
 {
@@ -1208,6 +1209,7 @@ static void realign_header_pills(void)
             lv_obj_align_to(s_step_pill, s_btn_wifi, LV_ALIGN_OUT_LEFT_MID, -8, 0);
         }
     }
+    realign_vfo_and_clar();
 }
 
 static bool vfo_step_is_fm_mode(const char *mode_str)
@@ -8831,21 +8833,28 @@ static void update_vfo_odometer(const char *freq_str, uint32_t new_hz, uint32_t 
 
     snprintf(s_prev_vfo_num, sizeof(s_prev_vfo_num), "%s", num);
     s_prev_vfo_hz = new_hz;
-    if (s_lbl_vfo_clar && !lv_obj_has_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN) && nlen != prev_len) {
-        lv_obj_update_layout(s_vfo_odo_cont);
-        int32_t vw = lv_obj_get_width(s_vfo_odo_cont);
-        int32_t clar_x = (vw > 22) ? (56 + vw - 22) : 260;
-        lv_obj_align(s_lbl_vfo_clar, LV_ALIGN_TOP_LEFT, clar_x, 2);
+    if (nlen != prev_len) {
+        realign_vfo_and_clar();
     }
 }
 
-static void realign_vfo_clar_label(void)
+/* Option A: right-align VFO 70 px left of s_step_pill so 'CLAR +xxxx' fits cleanly above 'z' */
+static void realign_vfo_and_clar(void)
 {
-    if (!s_lbl_vfo_clar || !s_vfo_odo_cont) return;
-    lv_obj_update_layout(s_vfo_odo_cont);
-    int32_t vw = lv_obj_get_width(s_vfo_odo_cont);
-    int32_t clar_x = (vw > 22) ? (56 + vw - 22) : 260;
-    lv_obj_align(s_lbl_vfo_clar, LV_ALIGN_TOP_LEFT, clar_x, 2);
+    if (!s_step_pill) return;
+    lv_obj_update_layout(s_step_pill);
+    if (s_vfo_odo_cont) {
+        lv_obj_update_layout(s_vfo_odo_cont);
+        lv_obj_align_to(s_vfo_odo_cont, s_step_pill, LV_ALIGN_OUT_LEFT_MID, -70, 0);
+    }
+    if (s_lbl_vfo) {
+        lv_obj_update_layout(s_lbl_vfo);
+        lv_obj_align_to(s_lbl_vfo, s_step_pill, LV_ALIGN_OUT_LEFT_MID, -70, 0);
+    }
+    if (s_lbl_vfo_clar) {
+        /* Align left edge of CLAR above 'z' (22 px left of MHz right edge) at y = 2 in hdr */
+        lv_obj_align_to(s_lbl_vfo_clar, s_step_pill, LV_ALIGN_TOP_LEFT, -92, -9);
+    }
 }
 
 void ui_panel_init(cat_tx_cb_t tx_cb)
@@ -9347,10 +9356,14 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
 
     if (s_lbl_vfo && s_vfo_odo_cont) {
         if (!st->online) {
+            bool was_hidden = lv_obj_has_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_vfo_odo_cont, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(s_lbl_vfo, "CAT OFFLINE");
             lv_obj_set_style_text_color(s_lbl_vfo, lv_color_hex(0xFF5555), 0);
+            if (was_hidden || s_prev_vfo_hz != 0U) {
+                realign_vfo_and_clar();
+            }
             s_prev_vfo_hz = 0;
             s_prev_vfo_num[0] = '\0';
         } else {
@@ -9366,7 +9379,7 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
     if (s_lbl_vfo_clar) {
         if (st->online && st->clar_rx_on) {
             lv_label_set_text_fmt(s_lbl_vfo_clar, "CLAR %+d", (int)st->clar_offset_hz);
-            realign_vfo_clar_label();
+            realign_vfo_and_clar();
             lv_obj_remove_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(s_lbl_vfo_clar, LV_OBJ_FLAG_HIDDEN);
