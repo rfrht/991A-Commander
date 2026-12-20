@@ -69,7 +69,95 @@ static void ws_set_sock_opts(int fd)
     (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
 }
 
-static int ws_send_ctrl_frame(int fd, uint8_t opcode, const uint8_t *payload, size_t plen)
+static int ws_open_nb_tcp(const char *ip)
+{
+    if (!ip || ip[0] == '\0') return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(80);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        return -1;
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    ws_set_sock_opts(fd);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Returns: 1 = connected, 0 = still connecting, -1 = error */
+static int ws_poll_connect_ready(int fd)
+{
+    struct timeval tv = { 0, 0 };
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    int r = select(fd + 1, NULL, &wfds, NULL, &tv);
+    if (r <= 0) return 0;
+
+    int err = 0;
+    socklen_t elen = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
+        return 1;
+    }
+    return -1;
+}
+
+static bool ws_send_upgrade_req(int fd, const char *path)
+{
+    char req[256];
+    int n = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        path, s_ws.ip);
+    if (n <= 0 || (size_t)n >= sizeof(req)) return false;
+
+    ssize_t w;
+    do {
+        w = send(fd, req, (size_t)n, MSG_NOSIGNAL);
+    } while (w < 0 && errno == EINTR);
+    return (w == (ssize_t)n);
+}
+
+/* Scans rx buffer for HTTP/1.1 101 Switching Protocols header end.
+ * Returns: 1 = valid 101 (header consumed from rx), 0 = incomplete, -1 = invalid */
+static int ws_scan_handshake_101(uint8_t *rx, size_t *rx_len)
+{
+    for (size_t i = 0; i + 3U < *rx_len; i++) {
+        if (rx[i] == '\r' && rx[i + 1U] == '\n' &&
+            rx[i + 2U] == '\r' && rx[i + 3U] == '\n') {
+            size_t hdr_len = i + 4U;
+            if (hdr_len < 12U || memcmp(rx, "HTTP/1.1 101", 12U) != 0) {
+                return -1;
+            }
+            if (hdr_len < *rx_len) {
+                memmove(rx, rx + hdr_len, *rx_len - hdr_len);
+            }
+            *rx_len -= hdr_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Unified EINTR-safe RFC 6455 client masked frame sender (payload <= 125 B).
+ * Returns: 0 = sent, 1 = would block (EAGAIN), -1 = error */
+static int ws_send_masked_frame(int fd, uint8_t opcode, const uint8_t *payload, size_t plen)
 {
     if (fd < 0 || plen > 125U) return -1;
     uint8_t mask[4] = { 0x5AU, 0xA5U, 0x3CU, 0xC3U };
@@ -127,57 +215,15 @@ static void ws_close_fd(uint32_t now_ms, bool notify)
 static void ws_start_connect(uint32_t now_ms)
 {
     if (!s_ws.enabled || s_ws.ip[0] == '\0') return;
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(80);
-    if (inet_pton(AF_INET, s_ws.ip, &addr.sin_addr) != 1) {
-        ws_schedule_retry(now_ms, false);
-        return;
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = ws_open_nb_tcp(s_ws.ip);
     if (fd < 0) {
         ws_schedule_retry(now_ms, false);
         return;
     }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    ws_set_sock_opts(fd);
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
-        close(fd);
-        ws_schedule_retry(now_ms, false);
-        return;
-    }
-
     s_ws.fd = fd;
     s_ws.state = WS_CONNECTING;
     s_ws.state_ms = now_ms;
     s_ws.rx_len = 0;
-}
-
-static void ws_send_handshake(uint32_t now_ms)
-{
-    char req[256];
-    int n = snprintf(req, sizeof(req),
-        "GET /ws HTTP/1.1\r\n"
-        "Host: %s\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n\r\n",
-        s_ws.ip);
-    ssize_t w = send(s_ws.fd, req, (size_t)n, MSG_NOSIGNAL);
-    if (w != (ssize_t)n) {
-        ws_close_fd(now_ms, false);
-        return;
-    }
-    s_ws.state = WS_HANDSHAKE;
-    s_ws.state_ms = now_ms;
 }
 
 static void ws_consume_frames(uint32_t now_ms)
@@ -215,7 +261,7 @@ static void ws_consume_frames(uint32_t now_ms)
             return;
         } else if (opcode == 0x09U) { /* Ping -> RFC 6455 Pong echoing payload */
             size_t echo_len = (plen <= 125U) ? plen : 0U;
-            (void)ws_send_ctrl_frame(s_ws.fd, 0x0AU, s_ws.rx + hdr, echo_len);
+            (void)ws_send_masked_frame(s_ws.fd, 0x0AU, s_ws.rx + hdr, echo_len);
             amp_client_on_ws_activity(now_ms);
         } else if (opcode == 0x0AU) { /* Pong */
             amp_client_on_ws_activity(now_ms);
@@ -239,24 +285,6 @@ static void wake_close(void)
     s_wake.rx_len = 0;
 }
 
-static bool wake_send_text(const char *msg)
-{
-    if (s_wake.fd < 0 || !msg) return false;
-    size_t len = strlen(msg);
-    if (len > 125U) return false;
-
-    uint8_t mask[4] = { 0x3AU, 0xC5U, 0x6EU, 0x91U };
-    uint8_t out[132];
-    out[0] = 0x81U; /* FIN + Text */
-    out[1] = (uint8_t)(0x80U | (len & 0x7FU));
-    memcpy(out + 2, mask, 4);
-    for (size_t i = 0; i < len; i++) {
-        out[6 + i] = ((uint8_t)msg[i]) ^ mask[i & 3U];
-    }
-    ssize_t w = send(s_wake.fd, out, 6U + len, MSG_NOSIGNAL);
-    return (w == (ssize_t)(6U + len));
-}
-
 static void wake_poll(uint32_t now_ms)
 {
     if (s_wake.state == WAKE_IDLE) return;
@@ -266,35 +294,16 @@ static void wake_poll(uint32_t now_ms)
     }
 
     if (s_wake.state == WAKE_CONNECTING) {
-        struct timeval tv = { 0, 0 };
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(s_wake.fd, &wfds);
-        int r = select(s_wake.fd + 1, NULL, &wfds, NULL, &tv);
-        if (r > 0) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            if (getsockopt(s_wake.fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-                char req[256];
-                int n = snprintf(req, sizeof(req),
-                    "GET /ws/screen HTTP/1.1\r\n"
-                    "Host: %s\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                    "Sec-WebSocket-Version: 13\r\n\r\n",
-                    s_ws.ip);
-                if (n > 0 && send(s_wake.fd, req, (size_t)n, MSG_NOSIGNAL) == (ssize_t)n) {
-                    s_wake.state = WAKE_HANDSHAKE;
-                    s_wake.state_ms = now_ms;
-                    s_wake.rx_len = 0;
-                } else {
-                    wake_close();
-                }
+        int ready = ws_poll_connect_ready(s_wake.fd);
+        if (ready > 0) {
+            if (ws_send_upgrade_req(s_wake.fd, "/ws/screen")) {
+                s_wake.state = WAKE_HANDSHAKE;
+                s_wake.state_ms = now_ms;
+                s_wake.rx_len = 0;
             } else {
                 wake_close();
             }
-        } else if ((now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
+        } else if (ready < 0 || (now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
             wake_close();
         }
         return;
@@ -305,24 +314,15 @@ static void wake_poll(uint32_t now_ms)
                          sizeof(s_wake.rx) - s_wake.rx_len, 0);
         if (n > 0) {
             s_wake.rx_len += (size_t)n;
-            for (size_t i = 0; i + 3 < s_wake.rx_len; i++) {
-                if (s_wake.rx[i] == '\r' && s_wake.rx[i + 1] == '\n' &&
-                    s_wake.rx[i + 2] == '\r' && s_wake.rx[i + 3] == '\n') {
-                    size_t hdr_len = i + 4;
-                    if (hdr_len >= 12 && memcmp(s_wake.rx, "HTTP/1.1 101", 12) == 0) {
-                        s_wake.state = WAKE_DELAY_DOWN;
-                        s_wake.state_ms = now_ms;
-                        s_wake.rx_len = 0;
-                    } else {
-                        wake_close();
-                    }
-                    return;
-                }
-            }
-            if (s_wake.rx_len >= sizeof(s_wake.rx)) {
+            int hs = ws_scan_handshake_101(s_wake.rx, &s_wake.rx_len);
+            if (hs > 0) {
+                s_wake.state = WAKE_DELAY_DOWN;
+                s_wake.state_ms = now_ms;
+                s_wake.rx_len = 0;
+            } else if (hs < 0 || s_wake.rx_len >= sizeof(s_wake.rx)) {
                 wake_close();
             }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             wake_close();
         } else if ((now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
             wake_close();
@@ -334,6 +334,7 @@ static void wake_poll(uint32_t now_ms)
     for (int iter = 0; iter < 4; iter++) {
         ssize_t n = recv(s_wake.fd, s_wake.rx, sizeof(s_wake.rx), 0);
         if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
             wake_close();
             return;
@@ -343,7 +344,8 @@ static void wake_poll(uint32_t now_ms)
 
     if (s_wake.state == WAKE_DELAY_DOWN) {
         if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_DOWN_MS) {
-            if (wake_send_text("touch:d:240:160")) {
+            static const char k_td[] = "touch:d:240:160";
+            if (ws_send_masked_frame(s_wake.fd, 0x01U, (const uint8_t *)k_td, sizeof(k_td) - 1U) == 0) {
                 s_wake.state = WAKE_DELAY_UP;
                 s_wake.state_ms = now_ms;
             } else {
@@ -352,7 +354,8 @@ static void wake_poll(uint32_t now_ms)
         }
     } else if (s_wake.state == WAKE_DELAY_UP) {
         if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_UP_MS) {
-            if (wake_send_text("touch:u:240:160")) {
+            static const char k_tu[] = "touch:u:240:160";
+            if (ws_send_masked_frame(s_wake.fd, 0x01U, (const uint8_t *)k_tu, sizeof(k_tu) - 1U) == 0) {
                 s_wake.state = WAKE_DELAY_CLOSE;
                 s_wake.state_ms = now_ms;
             } else {
@@ -361,8 +364,7 @@ static void wake_poll(uint32_t now_ms)
         }
     } else if (s_wake.state == WAKE_DELAY_CLOSE) {
         if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_CLS_MS) {
-            uint8_t cls[6] = { 0x88U, 0x80U, 0, 0, 0, 0 };
-            (void)send(s_wake.fd, cls, sizeof(cls), MSG_NOSIGNAL);
+            (void)ws_send_masked_frame(s_wake.fd, 0x08U, NULL, 0U);
             wake_close();
         }
     }
@@ -411,20 +413,15 @@ void sim_amp_ws_poll(uint32_t now_ms)
     }
 
     if (s_ws.state == WS_CONNECTING) {
-        struct timeval tv = { 0, 0 };
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(s_ws.fd, &wfds);
-        int r = select(s_ws.fd + 1, NULL, &wfds, NULL, &tv);
-        if (r > 0) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            if (getsockopt(s_ws.fd, SOL_SOCKET, SO_ERROR, &err, &elen) == 0 && err == 0) {
-                ws_send_handshake(now_ms);
+        int ready = ws_poll_connect_ready(s_ws.fd);
+        if (ready > 0) {
+            if (ws_send_upgrade_req(s_ws.fd, "/ws")) {
+                s_ws.state = WS_HANDSHAKE;
+                s_ws.state_ms = now_ms;
             } else {
                 ws_close_fd(now_ms, false);
             }
-        } else if ((now_ms - s_ws.state_ms) >= WS_CONNECT_TMO_MS) {
+        } else if (ready < 0 || (now_ms - s_ws.state_ms) >= WS_CONNECT_TMO_MS) {
             ws_close_fd(now_ms, false);
         }
         return;
@@ -436,28 +433,19 @@ void sim_amp_ws_poll(uint32_t now_ms)
         if (n > 0) {
             s_ws.rx_len += (size_t)n;
             if (s_ws.state == WS_HANDSHAKE) {
-                for (size_t i = 0; i + 3 < s_ws.rx_len; i++) {
-                    if (s_ws.rx[i] == '\r' && s_ws.rx[i + 1] == '\n' &&
-                        s_ws.rx[i + 2] == '\r' && s_ws.rx[i + 3] == '\n') {
-                        size_t hdr_len = i + 4;
-                        bool ok = (hdr_len >= 12 && memcmp(s_ws.rx, "HTTP/1.1 101", 12) == 0);
-                        if (!ok) {
-                            ws_close_fd(now_ms, false);
-                            return;
-                        }
-                        if (hdr_len < s_ws.rx_len) {
-                            memmove(s_ws.rx, s_ws.rx + hdr_len, s_ws.rx_len - hdr_len);
-                        }
-                        s_ws.rx_len -= hdr_len;
-                        s_ws.state = WS_OPEN;
-                        s_ws.last_rx_ms = now_ms;
-                        s_ws.last_ping_ms = now_ms;
-                        printf("[AMP WS] Connected to ws://%s/ws\n", s_ws.ip);
-                        fflush(stdout);
-                        amp_client_on_ws_open(now_ms);
-                        ws_consume_frames(now_ms);
-                        break;
-                    }
+                int hs = ws_scan_handshake_101(s_ws.rx, &s_ws.rx_len);
+                if (hs < 0) {
+                    ws_close_fd(now_ms, false);
+                    return;
+                }
+                if (hs > 0) {
+                    s_ws.state = WS_OPEN;
+                    s_ws.last_rx_ms = now_ms;
+                    s_ws.last_ping_ms = now_ms;
+                    printf("[AMP WS] Connected to ws://%s/ws\n", s_ws.ip);
+                    fflush(stdout);
+                    amp_client_on_ws_open(now_ms);
+                    ws_consume_frames(now_ms);
                 }
             } else if (s_ws.state == WS_OPEN) {
                 ws_consume_frames(now_ms);
@@ -479,7 +467,7 @@ void sim_amp_ws_poll(uint32_t now_ms)
                (now_ms - s_ws.last_ping_ms) >= WS_PING_INTERVAL_MS) {
         static const uint8_t k_ka[4] = { 'S', 'L', 'K', 'A' };
         s_ws.last_ping_ms = now_ms;
-        if (ws_send_ctrl_frame(s_ws.fd, 0x09U, k_ka, sizeof(k_ka)) < 0) {
+        if (ws_send_masked_frame(s_ws.fd, 0x09U, k_ka, sizeof(k_ka)) < 0) {
             ws_close_fd(now_ms, true);
         }
     }
@@ -489,20 +477,7 @@ int sim_amp_ws_send_bin(const uint8_t *data, size_t len, void *ctx)
 {
     (void)ctx;
     if (s_ws.fd < 0 || s_ws.state != WS_OPEN || len > 125U) return -1;
-
-    uint8_t mask[4] = { 0x5AU, 0xA5U, 0x3CU, 0xC3U };
-    uint8_t out[132];
-    out[0] = 0x82U; /* FIN + Binary */
-    out[1] = (uint8_t)(0x80U | (len & 0x7FU));
-    memcpy(out + 2, mask, 4);
-    for (size_t i = 0; i < len; i++) {
-        out[6 + i] = data[i] ^ mask[i & 3U];
-    }
-    ssize_t w;
-    do {
-        w = send(s_ws.fd, out, 6U + len, MSG_NOSIGNAL);
-    } while (w < 0 && errno == EINTR);
-    return (w == (ssize_t)(6U + len)) ? 0 : -1;
+    return (ws_send_masked_frame(s_ws.fd, 0x02U, data, len) == 0) ? 0 : -1;
 }
 
 bool sim_amp_ws_wake_screen(void *ctx)
@@ -512,26 +487,8 @@ bool sim_amp_ws_wake_screen(void *ctx)
         return false;
     }
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(80);
-    if (inet_pton(AF_INET, s_ws.ip, &addr.sin_addr) != 1) {
-        return false;
-    }
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = ws_open_nb_tcp(s_ws.ip);
     if (fd < 0) return false;
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    ws_set_sock_opts(fd);
-
-    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (rc < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return false;
-    }
 
     s_wake.fd = fd;
     s_wake.state = WAKE_CONNECTING;
