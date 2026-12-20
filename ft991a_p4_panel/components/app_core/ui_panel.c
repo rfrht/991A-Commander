@@ -492,10 +492,11 @@ static uint32_t  s_amp_wake_block_until_ms = 0;
 /* Dedicated Amplifier Monitor Page (long-press LOW/HIGH pill; stays open during TX) */
 #define AM_IN_LEDS          40
 #define AM_VOLT_LEDS        30
-#define AM_IDD_LEDS         30
+#define AM_IDD_LEDS         36
 #define AM_TEMP_LEDS        40
 #define AM_FAN_LEDS         25
 #define AM_VOLT_TICKS       6
+#define AM_IDD_TICKS        9
 
 /* Segmented LED bar ballistics: Radio keeps 160 ms hold; Amp uses wider hold to bridge Wi-Fi drops */
 #define AM_PO_ATK_MS        25.0f
@@ -524,7 +525,6 @@ static lv_obj_t *s_amp_mon_cont = NULL;
 static lv_obj_t *s_amp_mon_col_l = NULL;
 static lv_obj_t *s_amp_mon_lbl_hdr = NULL;
 static lv_obj_t *s_amp_mon_lbl_st = NULL;
-static lv_obj_t *s_am_lbl_apo_title = NULL;
 static lv_obj_t *s_am_lbl_apo = NULL;
 static lv_obj_t *s_am_lbl_apk = NULL;
 static lv_obj_t *s_am_apo_leds[AMP_PO_LEDS];
@@ -546,6 +546,8 @@ static lv_obj_t *s_am_volt_tlbls[AM_VOLT_TICKS];
 static lv_obj_t *s_am_lbl_idd = NULL;
 static lv_obj_t *s_am_idd_leds[AM_IDD_LEDS];
 static uint8_t   s_am_idd_led_st[AM_IDD_LEDS];
+static lv_obj_t *s_am_idd_ticks[AM_IDD_TICKS];
+static lv_obj_t *s_am_idd_tlbls[AM_IDD_TICKS];
 static lv_obj_t *s_am_lbl_temp = NULL;
 static lv_obj_t *s_am_temp_leds[AM_TEMP_LEDS];
 static uint8_t   s_am_temp_led_st[AM_TEMP_LEDS];
@@ -6567,7 +6569,6 @@ static const led_zones_t k_zn_r_alc  = { RAD_ALC_BLUE_WIDE, 999, 999, LED_Z_BLUE
 static const led_zones_t k_zn_swr20  = {  4, 10, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
 static const led_zones_t k_zn_d_ralc = { RAD_ALC_BLUE_DUAL, 999, 999, LED_Z_BLUE, LED_Z_RED, LED_Z_RED, LED_Z_RED };
 static const led_zones_t k_zn_am_in  = { 28, 34, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
-static const led_zones_t k_zn_am_idd = { 22, 999, 999, LED_Z_GREEN, LED_Z_RED, LED_Z_RED, LED_Z_RED };
 static const led_zones_t k_zn_am_tmp = { 10, 20,  25, LED_Z_BLUE, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED };
 static const led_zones_t k_zn_am_fan = {  8, 15,  18, LED_Z_BLUE, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED };
 
@@ -7150,22 +7151,33 @@ static void tx_bars_tick(uint32_t now_ms)
     }
 }
 
-static int amp_mon_idd_to_leds(float amps)
+/* Linear 0-12A IDD (36 LEDs, 3 LEDs/A; LOW: G 0.0-6.9 / Y 7.0-8.9 / R >=9.0; HIGH: G 0.0-5.9 / Y 6.0-7.9 / R >=8.0) */
+static int amp_mon_idd_to_leds(float amps, bool high_mode)
 {
     if (amps <= 0.05f) return 0;
-    int lit = (int)(amps / 0.2f + 0.5f);
+    if (amps > 12.0f) amps = 12.0f;
+    float y_a = high_mode ? 6.0f : 7.0f;
+    float r_a = high_mode ? 8.0f : 9.0f;
+    int   y_i = high_mode ? 18   : 21;
+    int   r_i = high_mode ? 24   : 27;
+
+    int lit = (int)(amps * 3.0f + 0.5f);
     if (lit < 1) lit = 1;
     if (lit > AM_IDD_LEDS) lit = AM_IDD_LEDS;
-    if (amps < 4.5f && lit > 22)        lit = 22;
-    else if (amps >= 4.5f && lit <= 22) lit = 23;
+    if (amps < y_a && lit > y_i)        lit = y_i;
+    else if (amps >= y_a && lit <= y_i) lit = y_i + 1;
+    if (amps < r_a && lit > r_i)        lit = r_i;
+    else if (amps >= r_a && lit <= r_i) lit = r_i + 1;
     return lit;
 }
 
 static void amp_mon_led_render_all(void)
 {
     bool high = (s_am_scale_high_mode != 0);
-    led_zones_t zn_po = { (int16_t)(high ? 23 : 24), (int16_t)(high ? 27 : 28), 999,
-                          LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+    led_zones_t zn_po  = { (int16_t)(high ? 23 : 24), (int16_t)(high ? 27 : 28), 999,
+                           LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+    led_zones_t zn_idd = { (int16_t)(high ? 18 : 21), (int16_t)(high ? 24 : 27), 999,
+                           LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
 
     int lit_po  = dual_amp_po_watts_to_leds(s_am_po.disp, high);
     int pk_po   = (s_am_po.pk > 2.0f) ? (dual_amp_po_watts_to_leds(s_am_po.pk, high) - 1) : -1;
@@ -7173,13 +7185,13 @@ static void amp_mon_led_render_all(void)
     int pk_swr  = (s_am_swr.pk > 100.5f) ? (amp_mon_swr_to_leds(s_am_swr.pk) - 1) : -1;
     int lit_in  = amp_mon_in_watts_to_leds(s_am_in.disp);
     int pk_in   = (s_am_in.pk > 0.4f) ? (amp_mon_in_watts_to_leds(s_am_in.pk) - 1) : -1;
-    int lit_idd = amp_mon_idd_to_leds(s_am_idd.disp);
-    int pk_idd  = (s_am_idd.pk > 0.05f) ? (amp_mon_idd_to_leds(s_am_idd.pk) - 1) : -1;
+    int lit_idd = amp_mon_idd_to_leds(s_am_idd.disp, high);
+    int pk_idd  = (s_am_idd.pk > 0.05f) ? (amp_mon_idd_to_leds(s_am_idd.pk, high) - 1) : -1;
 
     ui_render_led_bar(s_am_apo_leds,  s_am_apo_led_st,  AMP_PO_LEDS,  lit_po,  pk_po,  &zn_po);
     ui_render_led_bar(s_am_aswr_leds, s_am_aswr_led_st, AMP_SWR_LEDS, lit_swr, pk_swr, &k_zn_swr20);
     ui_render_led_bar(s_am_in_leds,   s_am_in_led_st,   AM_IN_LEDS,   lit_in,  pk_in,  &k_zn_am_in);
-    ui_render_led_bar(s_am_idd_leds,  s_am_idd_led_st,  AM_IDD_LEDS,  lit_idd, pk_idd, &k_zn_am_idd);
+    ui_render_led_bar(s_am_idd_leds,  s_am_idd_led_st,  AM_IDD_LEDS,  lit_idd, pk_idd, &zn_idd);
 
     /* 5. VOLTAGE (30 LEDs, 30-60V; LOW green 40-45V, HIGH green 50-55V) */
     {
@@ -7248,7 +7260,18 @@ static void amp_mon_apply_scale(bool high_mode)
     if (want == s_am_scale_high_mode) return;
     s_am_scale_high_mode = want;
 
-    ui_apply_amp_po_scale(high_mode, 118, s_am_lbl_apo_title, s_am_apo_ticks, s_am_apo_tlbls);
+    ui_apply_amp_po_scale(high_mode, 118, NULL, s_am_apo_ticks, s_am_apo_tlbls);
+
+    /* Recolor IDD ticks to match active LOW (G<7 / Y 7-8 / R>=9) or HIGH (G<6 / Y 6-7 / R>=8) */
+    static const uint8_t k_idd_vals[AM_IDD_TICKS] = { 0, 2, 4, 5, 6, 7, 8, 9, 12 };
+    uint8_t y_a = high_mode ? 6U : 7U;
+    uint8_t r_a = high_mode ? 8U : 9U;
+    for (int i = 0; i < AM_IDD_TICKS; i++) {
+        uint8_t a = k_idd_vals[i];
+        uint32_t ac = (a >= r_a) ? 0xFF3B30U : ((a >= y_a) ? 0xFFD54FU : 0x00E676U);
+        if (s_am_idd_ticks[i]) lv_obj_set_style_bg_color(s_am_idd_ticks[i], lv_color_hex(ac), 0);
+        if (s_am_idd_tlbls[i]) lv_obj_set_style_text_color(s_am_idd_tlbls[i], lv_color_hex(ac), 0);
+    }
 
     /* Recolor Voltage ticks to highlight active LOW (40-45V) or HIGH (50-55V) green band */
     static const uint16_t k_v_vals[AM_VOLT_TICKS] = { 30, 40, 45, 50, 55, 60 };
@@ -7261,6 +7284,7 @@ static void amp_mon_apply_scale(bool high_mode)
     }
 
     memset(s_am_apo_led_st,  0xFF, sizeof(s_am_apo_led_st));
+    memset(s_am_idd_led_st,  0xFF, sizeof(s_am_idd_led_st));
     memset(s_am_volt_led_st, 0xFF, sizeof(s_am_volt_led_st));
     amp_mon_led_render_all();
 }
@@ -7296,12 +7320,14 @@ static void amp_mon_render_vitals(const amp_status_t *st, uint32_t now_ms)
         lv_obj_set_style_border_color(s_amp_mon_col_l, lv_color_hex(brd), 0);
     }
 
-    /* 1. IDD CURRENT (0.1-6.0A; 60 FPS envelope + 2s zone-colored peak pip) */
+    /* 1. IDD CURRENT (0-12A dynamic; 60 FPS envelope + 2s zone-colored peak pip) */
     {
         float amps = (float)st->psu_amps_x10 * 0.1f;
+        float y_a  = high_mode ? 6.0f : 7.0f;
+        float r_a  = high_mode ? 8.0f : 9.0f;
         led_bar_phys_kick(&s_am_idd, amps, amps, AM_IDD_HOLD_MS, now_ms);
         if (s_am_lbl_idd) {
-            uint32_t acol = (amps >= 4.5f) ? 0xFF3B30U : 0x00E676U;
+            uint32_t acol = (amps >= r_a) ? 0xFF3B30U : ((amps >= y_a) ? 0xFFD54FU : 0x00E676U);
             lv_label_set_text_fmt(s_am_lbl_idd, "%u.%u A",
                                   (unsigned)(st->psu_amps_x10 / 10U),
                                   (unsigned)(st->psu_amps_x10 % 10U));
@@ -7593,8 +7619,8 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     lv_obj_align(s_amp_mon_lbl_st, LV_ALIGN_TOP_RIGHT, -20, 15);
 
     /* L1: AMP OUTPUT (30 LEDs, LOW 0-450W / HIGH 0-550W) */
-    ui_add_bar_header(s_amp_mon_col_l, "AMP OUTPUT (HIGH 0-550W)", 56, "0 W", 0x00E676U, UI_FONT_28, -20, 48,
-                      &s_am_lbl_apo_title, &s_am_lbl_apo);
+    ui_add_bar_header(s_amp_mon_col_l, "AMP OUTPUT", 56, "0 W", 0x00E676U, UI_FONT_28, -20, 48,
+                      NULL, &s_am_lbl_apo);
     s_am_lbl_apk = lv_label_create(s_amp_mon_col_l);
     lv_label_set_text(s_am_lbl_apk, "PK 0 W");
     lv_obj_set_style_text_color(s_am_lbl_apk, lv_color_hex(0x90A4AE), 0);
@@ -7606,7 +7632,7 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     ui_init_amp_po_ticks(s_amp_mon_col_l, 118, s_am_apo_ticks, s_am_apo_tlbls);
 
     /* L2: AMP SWR (20 LEDs, 1.0-3.0) */
-    ui_add_bar_header(s_amp_mon_col_l, "AMP SWR (1.0-3.0)", 190, "1.00 : 1", 0x00E676U, UI_FONT_28, -20, 182,
+    ui_add_bar_header(s_amp_mon_col_l, "AMP SWR", 190, "1.00 : 1", 0x00E676U, UI_FONT_28, -20, 182,
                       NULL, &s_am_lbl_aswr);
     s_am_lbl_arev = lv_label_create(s_amp_mon_col_l);
     lv_label_set_text(s_am_lbl_arev, "REF 0.0W");
@@ -7644,26 +7670,28 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_font(l_cls, UI_FONT_14, 0);
     lv_obj_center(l_cls);
 
-    /* R1 (TOP): IDD CURRENT (0.1-6.0A, 30 LEDs) */
-    ui_add_bar_header(col_r, "IDD CURRENT (0.1-6.0A)", 54, "0.0 A", 0x00E676U, UI_FONT_24, -20, 48,
+    /* R1 (TOP): IDD CURRENT (0-12A linear, 36 LEDs; dynamic LOW/HIGH zones) */
+    ui_add_bar_header(col_r, "IDD CURRENT", 54, "0.0 A", 0x00E676U, UI_FONT_24, -20, 48,
                       NULL, &s_am_lbl_idd);
-    ui_build_led_bar(col_r, 19, 78, 452, 26, 2, 12, 18, 15, AM_IDD_LEDS,
-                     &k_zn_am_idd, s_am_idd_leds, s_am_idd_led_st);
+    ui_build_led_bar(col_r, 19, 78, 452, 26, 10, 10, 18, 12, AM_IDD_LEDS,
+                     NULL, s_am_idd_leds, s_am_idd_led_st);
     {
-        static const struct { int a10; const char *txt; uint32_t col; int am; } k_at[8] = {
-            { 0, "0", 0x00E676U, 0 }, { 10, "1", 0x00E676U, 1 }, { 20, "2", 0x00E676U, 1 },
-            { 30, "3", 0x00E676U, 1 }, { 40, "4", 0x00E676U, 1 }, { 45, "4.5", 0xFF3B30U, 1 },
-            { 50, "5", 0xFF3B30U, 1 }, { 60, "6", 0xFF3B30U, 2 },
+        static const struct { int a; const char *txt; int am; } k_at[AM_IDD_TICKS] = {
+            { 0, "0", 0 }, { 2, "2", 1 }, { 4, "4", 1 }, { 5, "5", 1 },
+            { 6, "6", 1 }, { 7, "7", 1 }, { 8, "8", 1 }, { 9, "9", 1 },
+            { 12, "12", 2 },
         };
-        for (int i = 0; i < 8; i++) {
-            int tx = 21 + (k_at[i].a10 * 447) / 60 - (k_at[i].a10 == 60 ? 1 : 0);
+        for (int i = 0; i < AM_IDD_TICKS; i++) {
+            int seg_i = k_at[i].a * 3;
+            int tx = 29 + seg_i * 12 - (seg_i > 0 ? 1 : 0) - (seg_i == AM_IDD_LEDS ? 1 : 0);
             ui_add_aligned_tick(col_r, tx, 106, 5, k_at[i].txt, k_at[i].am,
-                                20, 468 - 26, 14, 112, 28, k_at[i].col, NULL, NULL);
+                                28, 460 - 28, 13, 112, 28, 0x00E676U,
+                                &s_am_idd_ticks[i], &s_am_idd_tlbls[i]);
         }
     }
 
     /* R2: FAN (0-100%, 25 LEDs) */
-    ui_add_bar_header(col_r, "FAN (0-100%)", 158, "0%", 0x42A5F5U, UI_FONT_24, -20, 152,
+    ui_add_bar_header(col_r, "FAN", 158, "0%", 0x42A5F5U, UI_FONT_24, -20, 152,
                       NULL, &s_am_lbl_fan);
     ui_build_led_bar(col_r, 19, 182, 452, 26, 2, 15, 18, 18, AM_FAN_LEDS,
                      &k_zn_am_fan, s_am_fan_leds, s_am_fan_led_st);
@@ -7680,7 +7708,7 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     }
 
     /* R3: TEMPERATURE (20-60 C, 40 LEDs) */
-    ui_add_bar_header(col_r, "TEMPERATURE (20-60 C)", 262, "0.0 C", 0x42A5F5U, UI_FONT_24, -20, 256,
+    ui_add_bar_header(col_r, "TEMPERATURE", 262, "0.0 C", 0x42A5F5U, UI_FONT_24, -20, 256,
                       NULL, &s_am_lbl_temp);
     ui_build_led_bar(col_r, 19, 286, 452, 26, 6, 9, 18, 11, AM_TEMP_LEDS,
                      &k_zn_am_tmp, s_am_temp_leds, s_am_temp_led_st);
@@ -7698,7 +7726,7 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     }
 
     /* R4: VOLTAGE (30-60V, 30 LEDs; LOW green 40-45V, HIGH green 50-55V) */
-    ui_add_bar_header(col_r, "VOLTAGE (30-60V)", 366, "0.0 V", 0x90A4AEU, UI_FONT_24, -20, 360,
+    ui_add_bar_header(col_r, "VOLTAGE", 366, "0.0 V", 0x90A4AEU, UI_FONT_24, -20, 360,
                       NULL, &s_am_lbl_volt);
     {
         static const led_zones_t k_zn_v_init = { 30, 30, 30, LED_Z_AMBER, LED_Z_AMBER, LED_Z_AMBER, LED_Z_AMBER };
