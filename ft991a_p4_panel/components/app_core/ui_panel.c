@@ -20,16 +20,17 @@ static void *scope_buf_calloc(size_t count, size_t size)
     return calloc(count, size);
 }
 
-/* Radio-Only TX Segmented LED Bargraph Geometry */
+/* TX & Amp Monitor Segmented LED Bargraph Geometry */
 #define RAD_PO_LEDS       48
 #define RAD_SWR_LEDS      40
 #define RAD_ALC_LEDS      40
 #define RAD_ALC_BLUE_WIDE 25
-#define RAD_DRV_LEDS      35
+#define RAD_DRV_LEDS      40     /* Shared 0-40W log drive scale with Amp Monitor INPUT POWER */
 #define RAD_DSWR_LEDS     20
 #define RAD_DALC_LEDS     30
 #define RAD_ALC_BLUE_DUAL 19
 #define RAD_ALC_LOG_KNEE  159.0f /* alc_to_log(70) */
+#define LED_LOG6_DENOM    1.79175947f /* ln(1 + 40/8) == ln(1 + 120/24) == ln(6) */
 
 /* VFO Odometer FX settings (tweak VFO_DIGIT_W if you change VFO_FONT) */
 #define VFO_ODO_SLOTS     8
@@ -175,14 +176,16 @@ static lv_obj_t *s_lbl_alc_val = NULL;
 #define AMP_PO_LEDS         30
 #define AMP_SWR_LEDS        20
 #define AMP_PO_TICKS        7
-#define AMP_LED_PEP_HOLD_MS 260U
-#define AMP_LED_PEP_ATK_MS  25.0f
-#define AMP_LED_PEP_DEC_MS  420.0f
-#define AMP_SWR_HOLD_MS     400U
-#define AMP_SWR_ATK_MS      35.0f
-#define AMP_SWR_DEC_MS      350.0f
-#define RAD_LED_ATK_MS      30U
-#define RAD_LED_DEC_MS      125U
+
+typedef struct {
+    float    target;
+    float    env;
+    float    disp;
+    float    pk;
+    uint32_t hold_until_ms;
+    uint32_t pk_until_ms;
+} led_bar_phys_t;
+
 static lv_obj_t *s_tx_radio_only_cont = NULL;
 static lv_obj_t *s_tx_dual_cont = NULL;
 static lv_obj_t *s_d_rpo_leds[RAD_DRV_LEDS];
@@ -201,39 +204,23 @@ static lv_obj_t *s_d_apo_tlbls[AMP_PO_TICKS - 1];
 static uint8_t   s_d_apo_led_st[AMP_PO_LEDS];
 static lv_obj_t *s_d_lbl_apo = NULL;
 static lv_obj_t *s_d_lbl_apk = NULL;
+static uint16_t  s_d_lbl_apk_drawn = 0xFFFFU;
+static int       s_d_lbl_apk_scale_drawn = -1;
 static lv_obj_t *s_d_aswr_leds[AMP_SWR_LEDS];
 static uint8_t   s_d_aswr_led_st[AMP_SWR_LEDS];
 static lv_obj_t *s_d_lbl_aswr = NULL;
 static lv_obj_t *s_d_lbl_arev = NULL;
 static lv_obj_t *s_d_lbl_vitals = NULL;
 static int       s_amp_led_high_mode = -1;
-static float     s_amp_po_target = 0.0f;
-static float     s_amp_po_env = 0.0f;
-static float     s_amp_po_disp = 0.0f;
-static float     s_amp_pk_w = 0.0f;
+static led_bar_phys_t s_tx_rad_po  = {0};
+static led_bar_phys_t s_tx_rad_swr = { 10.0f, 10.0f, 10.0f, 10.0f, 0, 0 };
+static led_bar_phys_t s_tx_rad_alc = {0};
+static led_bar_phys_t s_tx_amp_po  = {0};
+static led_bar_phys_t s_tx_amp_swr = { 100.0f, 100.0f, 100.0f, 100.0f, 0, 0 };
 static uint16_t  s_amp_last_hw_pk_x10 = 0;
-static uint32_t  s_amp_po_hold_until_ms = 0;
-static float     s_amp_swr_target = 100.0f;
-static float     s_amp_swr_env = 100.0f;
-static float     s_amp_swr_disp = 100.0f;
+static bool      s_rad_swr_has_rf = false;
 static bool      s_amp_swr_has_rf = false;
-static uint32_t  s_amp_swr_hold_until_ms = 0;
-static uint32_t  s_amp_led_last_tick_ms = 0;
-typedef struct {
-    float    start;
-    float    end;
-    float    disp;
-    uint32_t start_ms;
-    uint32_t dur_ms;
-    bool     active;
-} rad_ramp_t;
-static rad_ramp_t s_rad_po_ramp  = { 0.0f, 0.0f, 0.0f, 0, 0, false };
-static rad_ramp_t s_rad_swr_ramp = { 10.0f, 10.0f, 10.0f, 0, 0, false };
-static rad_ramp_t s_rad_alc_ramp = { 0.0f, 0.0f, 0.0f, 0, 0, false };
-static float      s_rad_po_pk_w = 0.0f;
-static float      s_rad_alc_pk_log = 0.0f;
-static bool       s_rad_swr_has_rf = false;
-static uint32_t   s_rad_led_last_tick_ms = 0;
+static uint32_t  s_tx_led_last_tick_ms = 0;
 static txt_peak_hold_t s_ph_rad_po = {0};
 static txt_peak_hold_t s_ph_rad_swr = {0};
 static txt_peak_hold_t s_ph_rad_alc = {0};
@@ -525,37 +512,12 @@ static uint8_t   s_am_fan_led_st[AM_FAN_LEDS];
 static bool      s_in_amp_mon_view = false;
 static int       s_am_scale_high_mode = -1;
 
-/* RF bar ballistics + 2s peak pips */
-static float     s_am_po_target = 0.0f;
-static float     s_am_po_env = 0.0f;
-static float     s_am_po_disp = 0.0f;
-static float     s_am_po_pk = 0.0f;
-static uint32_t  s_am_po_pk_until_ms = 0;
+static led_bar_phys_t s_am_po  = {0};
+static led_bar_phys_t s_am_swr = { 100.0f, 100.0f, 100.0f, 100.0f, 0, 0 };
+static led_bar_phys_t s_am_in  = {0};
+static led_bar_phys_t s_am_idd = {0};
 static uint16_t  s_am_last_hw_pk_x10 = 0;
-static uint32_t  s_am_po_hold_until_ms = 0;
-
-static float     s_am_swr_target = 100.0f;
-static float     s_am_swr_env = 100.0f;
-static float     s_am_swr_disp = 100.0f;
-static float     s_am_swr_pk = 100.0f;
-static uint32_t  s_am_swr_pk_until_ms = 0;
 static bool      s_am_swr_has_rf = false;
-static uint32_t  s_am_swr_hold_until_ms = 0;
-
-static float     s_am_in_target = 0.0f;
-static float     s_am_in_env = 0.0f;
-static float     s_am_in_disp = 0.0f;
-static float     s_am_in_pk = 0.0f;
-static uint32_t  s_am_in_pk_until_ms = 0;
-static uint32_t  s_am_in_hold_until_ms = 0;
-
-/* PSU & Thermal bar ballistics (IDD has 2s peak pip) */
-static float     s_am_idd_target = 0.0f;
-static float     s_am_idd_env = 0.0f;
-static float     s_am_idd_disp = 0.0f;
-static float     s_am_idd_pk = 0.0f;
-static uint32_t  s_am_idd_pk_until_ms = 0;
-static uint32_t  s_am_idd_hold_until_ms = 0;
 
 static float     s_am_volt_target = 0.0f;
 static float     s_am_volt_disp = 0.0f;
@@ -912,8 +874,7 @@ static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t n
                             float tau_atk, float tau_dec);
 
 static void scope_render_tick(void);
-static void dual_amp_led_tick(uint32_t now_ms);
-static void radio_tx_led_tick(uint32_t now_ms);
+static void tx_bars_tick(uint32_t now_ms);
 
 void ui_panel_tick(void)
 {
@@ -962,11 +923,7 @@ void ui_panel_tick(void)
         amp_mon_tick(lv_tick_get());
     }
     if (s_in_tx_view) {
-        uint32_t tx_now_ms = lv_tick_get();
-        radio_tx_led_tick(tx_now_ms);
-        if (s_tx_dual_cont && !lv_obj_has_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN)) {
-            dual_amp_led_tick(tx_now_ms);
-        }
+        tx_bars_tick(lv_tick_get());
     }
     if (s_in_ameter_view && s_ameter_needle) {
         uint32_t now_ms = lv_tick_get();
@@ -1626,8 +1583,7 @@ static void reload_tx_buttons(void)
 }
 
 static lv_obj_t *create_radio_led_card(lv_obj_t *parent, int y_pos, const char *title_txt,
-                                       uint32_t accent_hex, lv_obj_t **out_val_lbl,
-                                       lv_obj_t **out_trk)
+                                       uint32_t accent_hex, lv_obj_t **out_val_lbl)
 {
     lv_obj_t *card = lv_obj_create(parent);
     lv_obj_set_size(card, 1004, 102);
@@ -1651,17 +1607,6 @@ static lv_obj_t *create_radio_led_card(lv_obj_t *parent, int y_pos, const char *
     lv_obj_set_style_text_font(val, UI_FONT_28, 0);
     lv_obj_set_pos(val, 18, 42);
     *out_val_lbl = val;
-
-    lv_obj_t *trk = lv_obj_create(card);
-    lv_obj_set_size(trk, 771, 32);
-    lv_obj_set_pos(trk, 195, 20);
-    lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
-    lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_border_width(trk, 1, 0);
-    lv_obj_set_style_radius(trk, 6, 0);
-    lv_obj_set_style_pad_all(trk, 0, 0);
-    lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
-    *out_trk = trk;
 
     return card;
 }
@@ -6467,6 +6412,332 @@ static void build_cfg_ip_modal(lv_obj_t *scr)
     refresh_cfg_ip_modal();
 }
 
+/* Unified Segmented LED Bargraph & Scale Helpers (TX Radio, Dual-Stack & Amp Monitor) */
+enum {
+    LED_Z_GREEN = 0,
+    LED_Z_AMBER = 1,
+    LED_Z_RED   = 2,
+    LED_Z_BLUE  = 3
+};
+
+typedef struct {
+    int16_t k1, k2, k3;
+    uint8_t z0, z1, z2, z3;
+} led_zones_t;
+
+static const uint32_t k_led_lit_col[4] = { 0x00E676U, 0xFFD54FU, 0xFF3B30U, 0x42A5F5U };
+static const uint32_t k_led_dim_col[4] = { 0x0C2418U, 0x29210CU, 0x2A1012U, 0x0E1F33U };
+
+static inline uint8_t led_zone_at(const led_zones_t *zn, int idx)
+{
+    if (idx < zn->k1) return zn->z0;
+    if (idx < zn->k2) return zn->z1;
+    if (idx < zn->k3) return zn->z2;
+    return zn->z3;
+}
+
+static lv_obj_t *ui_build_led_bar(lv_obj_t *parent,
+                                  int trk_x, int trk_y, int trk_w, int trk_h,
+                                  int seg_x0, int seg_w, int seg_h, int pitch, int count,
+                                  const led_zones_t *zn,
+                                  lv_obj_t **out_leds, uint8_t *out_st)
+{
+    lv_obj_t *trk = lv_obj_create(parent);
+    lv_obj_set_size(trk, trk_w, trk_h);
+    lv_obj_set_pos(trk, trk_x, trk_y);
+    lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
+    lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_border_width(trk, 1, 0);
+    lv_obj_set_style_radius(trk, 6, 0);
+    lv_obj_set_style_pad_all(trk, 0, 0);
+    lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
+
+    for (int i = 0; i < count; i++) {
+        uint32_t dim_c = zn ? k_led_dim_col[led_zone_at(zn, i)] : 0x0C2418U;
+        lv_obj_t *seg = lv_obj_create(trk);
+        lv_obj_set_size(seg, seg_w, seg_h);
+        lv_obj_set_pos(seg, seg_x0 + i * pitch, 3);
+        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
+        lv_obj_set_style_border_width(seg, 0, 0);
+        lv_obj_set_style_radius(seg, 2, 0);
+        lv_obj_set_style_pad_all(seg, 0, 0);
+        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
+        out_leds[i] = seg;
+        out_st[i]   = 0xFFU;
+    }
+    return trk;
+}
+
+static void ui_render_led_bar(lv_obj_t *const *leds, uint8_t *led_st, int count,
+                              int lit, int pk_idx, const led_zones_t *zn)
+{
+    if (pk_idx >= count) pk_idx = count - 1;
+    for (int i = 0; i < count; i++) {
+        if (!leds[i]) continue;
+        uint8_t on = (i < lit || (pk_idx >= 0 && i == pk_idx)) ? 1U : 0U;
+        if (on == led_st[i]) continue;
+        led_st[i] = on;
+
+        uint8_t z = led_zone_at(zn, i);
+        uint32_t col = on ? k_led_lit_col[z] : k_led_dim_col[z];
+        lv_obj_set_style_bg_color(leds[i], lv_color_hex(col), 0);
+    }
+}
+
+static void led_bar_phys_reset(led_bar_phys_t *b, float val, uint32_t now_ms)
+{
+    b->target = val;
+    b->env    = val;
+    b->disp   = val;
+    b->pk     = val;
+    b->hold_until_ms = now_ms;
+    b->pk_until_ms   = now_ms;
+}
+
+static void led_bar_phys_kick(led_bar_phys_t *b, float target, float kick,
+                              uint32_t hold_ms, uint32_t now_ms)
+{
+    b->target = target;
+    if (kick >= b->env) {
+        b->env = kick;
+        b->hold_until_ms = now_ms + hold_ms;
+    }
+    if (kick >= b->pk) {
+        b->pk = kick;
+        b->pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
+    }
+}
+
+static void led_bar_phys_step(led_bar_phys_t *b, uint32_t now_ms, float dt,
+                              uint32_t hold_ms, float atk_ms, float dec_ms, float eps)
+{
+    if (b->target >= b->env) {
+        b->env = b->target;
+        if (hold_ms > 0U) b->hold_until_ms = now_ms + hold_ms;
+    } else if ((int32_t)(now_ms - b->hold_until_ms) >= 0) {
+        b->env += (b->target - b->env) * (1.0f - expf(-dt / dec_ms));
+        if (fabsf(b->env - b->target) < eps) b->env = b->target;
+    }
+    float tau = (b->env > b->disp) ? atk_ms : AM_DISP_GLIDE_MS;
+    b->disp += (b->env - b->disp) * (1.0f - expf(-dt / tau));
+    if (fabsf(b->disp - b->env) < eps) b->disp = b->env;
+}
+
+static void led_bar_phys_step_peak(led_bar_phys_t *b, float floor_val,
+                                   uint32_t now_ms, float dt, float eps)
+{
+    if (floor_val >= b->pk) {
+        b->pk = floor_val;
+        b->pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
+    } else if ((int32_t)(now_ms - b->pk_until_ms) >= 0) {
+        b->pk += (floor_val - b->pk) * (1.0f - expf(-dt / AM_PEAK_DEC_MS));
+        if (fabsf(b->pk - floor_val) < eps) b->pk = floor_val;
+    }
+}
+
+static void ui_add_tick(lv_obj_t *parent, int tx, int ty, int tw, int th,
+                        const char *txt, int lx, int ly, int lw,
+                        lv_text_align_t align, uint32_t col,
+                        lv_obj_t **out_tk, lv_obj_t **out_lb)
+{
+    lv_obj_t *tk = lv_obj_create(parent);
+    lv_obj_set_size(tk, tw, th);
+    lv_obj_set_pos(tk, tx, ty);
+    lv_obj_set_style_bg_color(tk, lv_color_hex(col), 0);
+    lv_obj_set_style_border_width(tk, 0, 0);
+    lv_obj_set_style_radius(tk, 0, 0);
+    lv_obj_set_style_pad_all(tk, 0, 0);
+    lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
+    if (out_tk) *out_tk = tk;
+
+    if (txt) {
+        lv_obj_t *lb = lv_label_create(parent);
+        lv_label_set_text(lb, txt);
+        lv_obj_set_width(lb, lw);
+        lv_obj_set_style_text_align(lb, align, 0);
+        lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
+        lv_obj_set_style_text_color(lb, lv_color_hex(col), 0);
+        lv_obj_set_pos(lb, lx, ly);
+        if (out_lb) *out_lb = lb;
+    }
+}
+
+static void ui_add_aligned_tick(lv_obj_t *parent, int tx, int ty, int th,
+                                const char *txt, int am,
+                                int left_lx, int right_lx, int center_off,
+                                int ly, int lw, uint32_t col,
+                                lv_obj_t **out_tk, lv_obj_t **out_lb)
+{
+    int lx = (am == 0) ? left_lx : ((am == 2) ? right_lx : (tx - center_off));
+    lv_text_align_t al = (am == 0) ? LV_TEXT_ALIGN_LEFT
+                       : ((am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
+    ui_add_tick(parent, tx, ty, 2, th, txt, lx, ly, lw, al, col, out_tk, out_lb);
+}
+
+static void ui_add_swr20_ticks(lv_obj_t *parent, int ty, int th, int ly)
+{
+    static const struct { int seg; const char *txt; uint32_t col; int am; } k_st[5] = {
+        { 0, "1.0", 0x00E676U, 0 }, { 4, "1.4", 0xFFD54FU, 1 }, { 10, "2.0", 0xFF3B30U, 1 },
+        { 15, "2.5", 0xFF3B30U, 1 }, { 20, "3.0", 0xFF3B30U, 2 },
+    };
+    for (int i = 0; i < 5; i++) {
+        int tx = 25 + k_st[i].seg * 22 - (k_st[i].seg > 0 ? 1 : 0) - (k_st[i].seg == 20 ? 1 : 0);
+        ui_add_aligned_tick(parent, tx, ty, th, k_st[i].txt, k_st[i].am,
+                            24, 464 - 32, 15, ly, 32, k_st[i].col, NULL, NULL);
+    }
+}
+
+static void ui_add_log40_ticks(lv_obj_t *parent, int ty, int th, int ly)
+{
+    static const struct { float w; const char *txt; uint32_t col; int am; } k_it[7] = {
+        {  0.0f, "0",  0x00E676U, 0 }, {  5.0f, "5",  0x00E676U, 1 }, { 10.0f, "10", 0x00E676U, 1 },
+        { 15.0f, "15", 0x00E676U, 1 }, { 20.0f, "20", 0x00E676U, 1 }, { 30.0f, "30", 0xFF3B30U, 1 },
+        { 40.0f, "40", 0xFF3B30U, 2 },
+    };
+    for (int i = 0; i < 7; i++) {
+        float pos = ((float)AM_IN_LEDS * logf(1.0f + k_it[i].w / 8.0f)) / LED_LOG6_DENOM;
+        int tx = 25 + (int)(pos * 11.0f + 0.5f) - (k_it[i].w > 0.0f ? 1 : 0) - (k_it[i].w >= 40.0f ? 1 : 0);
+        ui_add_aligned_tick(parent, tx, ty, th, k_it[i].txt, k_it[i].am,
+                            24, 463 - 30, 14, ly, 30, k_it[i].col, NULL, NULL);
+    }
+}
+
+static void ui_init_amp_po_ticks(lv_obj_t *parent, int ty,
+                                 lv_obj_t **out_tks, lv_obj_t **out_lbs)
+{
+    for (int i = 0; i < AMP_PO_TICKS; i++) {
+        ui_add_tick(parent, 21, ty, 2, (i < AMP_PO_TICKS - 1) ? 6 : 5,
+                    (i < AMP_PO_TICKS - 1) ? "0" : NULL, 21, ty + 7, 36,
+                    (i == 0) ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER,
+                    0x00E676U, &out_tks[i],
+                    (i < AMP_PO_TICKS - 1) ? &out_lbs[i] : NULL);
+    }
+}
+
+static void ui_apply_amp_po_scale(bool high_mode, int ty, lv_obj_t *lbl_title,
+                                  lv_obj_t *const *tks, lv_obj_t *const *lbs)
+{
+    if (lbl_title) {
+        lv_label_set_text(lbl_title,
+            high_mode ? "AMP OUTPUT (HIGH 0-550W)" : "AMP OUTPUT (LOW 0-450W)");
+    }
+    static const struct { uint16_t w; const char *txt; uint32_t col; } k_low[AMP_PO_TICKS] = {
+        {   0, "0",   0x00E676U }, { 100, "100", 0x00E676U }, { 200, "200", 0x00E676U },
+        { 300, "300", 0x00E676U }, { 360, "360", 0xFFD54FU }, { 420, "420", 0xFF3B30U },
+        { 450, NULL,  0xFF3B30U },
+    };
+    static const struct { uint16_t w; const char *txt; uint32_t col; } k_high[AMP_PO_TICKS] = {
+        {   0, "0",   0x00E676U }, { 100, "100", 0x00E676U }, { 200, "200", 0x00E676U },
+        { 300, "300", 0x00E676U }, { 420, "420", 0xFFD54FU }, { 500, "500", 0xFF3B30U },
+        { 550, NULL,  0xFF3B30U },
+    };
+    const uint16_t max_w = high_mode ? 550U : 450U;
+    for (int i = 0; i < AMP_PO_TICKS; i++) {
+        uint16_t w    = high_mode ? k_high[i].w   : k_low[i].w;
+        const char *t = high_mode ? k_high[i].txt : k_low[i].txt;
+        uint32_t col  = high_mode ? k_high[i].col : k_low[i].col;
+        int tx = 21 + ((int)w * 447) / (int)max_w;
+        if (tks[i]) {
+            lv_obj_set_pos(tks[i], tx, ty);
+            lv_obj_set_style_bg_color(tks[i], lv_color_hex(col), 0);
+        }
+        if (i < AMP_PO_TICKS - 1 && lbs[i] && t) {
+            lv_label_set_text(lbs[i], t);
+            lv_obj_set_pos(lbs[i], (i == 0) ? 20 : (tx - 17), ty + 7);
+            lv_obj_set_style_text_color(lbs[i], lv_color_hex(col), 0);
+        }
+    }
+}
+
+static void ui_build_alc_zone_legend(lv_obj_t *parent, int x, int y,
+                                     int zone_w, int h, int over_gap, int over_dy)
+{
+    int rad = h / 2;
+    lv_obj_t *zone = lv_obj_create(parent);
+    lv_obj_set_size(zone, zone_w, h);
+    lv_obj_set_pos(zone, x, y);
+    lv_obj_set_style_bg_color(zone, lv_color_hex(0x1E88E5), 0);
+    lv_obj_set_style_border_width(zone, 0, 0);
+    lv_obj_set_style_radius(zone, rad, 0);
+    lv_obj_set_style_pad_all(zone, 0, 0);
+    lv_obj_remove_flag(zone, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *cap = lv_obj_create(parent);
+    lv_obj_set_size(cap, rad, h);
+    lv_obj_set_pos(cap, x, y);
+    lv_obj_set_style_bg_color(cap, lv_color_hex(0x1E88E5), 0);
+    lv_obj_set_style_border_width(cap, 0, 0);
+    lv_obj_set_style_radius(cap, 0, 0);
+    lv_obj_set_style_pad_all(cap, 0, 0);
+    lv_obj_remove_flag(cap, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *albl = lv_label_create(zone);
+    lv_label_set_text(albl, "ALC");
+    lv_obj_set_style_text_color(albl, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(albl, UI_FONT_14, 0);
+    lv_obj_center(albl);
+
+    lv_obj_t *olbl = lv_label_create(parent);
+    lv_label_set_text(olbl, "OVER");
+    lv_obj_set_style_text_color(olbl, lv_color_hex(0xFF3B30), 0);
+    lv_obj_set_style_text_font(olbl, UI_FONT_14, 0);
+    lv_obj_set_pos(olbl, x + zone_w + over_gap, y + over_dy);
+}
+
+static lv_obj_t *ui_make_meter_col(lv_obj_t *parent, int x, int y, int h,
+                                   int brd_w, uint32_t brd_col,
+                                   const char *hdr_txt, uint32_t hdr_col,
+                                   lv_obj_t **out_hdr_lbl)
+{
+    lv_obj_t *col = lv_obj_create(parent);
+    lv_obj_set_size(col, 494, h);
+    lv_obj_set_pos(col, x, y);
+    lv_obj_set_style_bg_color(col, lv_color_hex(0x141A24), 0);
+    lv_obj_set_style_border_color(col, lv_color_hex(brd_col), 0);
+    lv_obj_set_style_border_width(col, brd_w, 0);
+    lv_obj_set_style_radius(col, 12, 0);
+    lv_obj_set_style_pad_all(col, 0, 0);
+    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hdr = lv_label_create(col);
+    lv_label_set_text(hdr, hdr_txt);
+    lv_obj_set_style_text_color(hdr, lv_color_hex(hdr_col), 0);
+    lv_obj_set_style_text_font(hdr, UI_FONT_18, 0);
+    lv_obj_set_pos(hdr, 20, 12);
+    if (out_hdr_lbl) *out_hdr_lbl = hdr;
+    return col;
+}
+
+static void ui_add_bar_header(lv_obj_t *col, const char *title_txt, int title_y,
+                              const char *val_txt, uint32_t val_col,
+                              const lv_font_t *val_font, int val_rx, int val_y,
+                              lv_obj_t **out_title, lv_obj_t **out_val)
+{
+    lv_obj_t *t = lv_label_create(col);
+    lv_label_set_text(t, title_txt);
+    lv_obj_set_style_text_color(t, lv_color_hex(0xB0BEC5), 0);
+    lv_obj_set_style_text_font(t, UI_FONT_14, 0);
+    lv_obj_set_pos(t, 20, title_y);
+    if (out_title) *out_title = t;
+
+    lv_obj_t *v = lv_label_create(col);
+    lv_label_set_text(v, val_txt);
+    lv_obj_set_style_text_color(v, lv_color_hex(val_col), 0);
+    lv_obj_set_style_text_font(v, val_font, 0);
+    lv_obj_align(v, LV_ALIGN_TOP_RIGHT, val_rx, val_y);
+    if (out_val) *out_val = v;
+}
+
+static const led_zones_t k_zn_r_po   = { 39, 44, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_r_swr  = {  8, 20, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_r_alc  = { RAD_ALC_BLUE_WIDE, 999, 999, LED_Z_BLUE, LED_Z_RED, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_swr20  = {  4, 10, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_d_ralc = { RAD_ALC_BLUE_DUAL, 999, 999, LED_Z_BLUE, LED_Z_RED, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_am_in  = { 28, 34, 999, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_am_idd = { 22, 999, 999, LED_Z_GREEN, LED_Z_RED, LED_Z_RED, LED_Z_RED };
+static const led_zones_t k_zn_am_tmp = { 10, 20,  25, LED_Z_BLUE, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED };
+static const led_zones_t k_zn_am_fan = {  8, 15,  18, LED_Z_BLUE, LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED };
+
 static void build_tx_dashboard(lv_obj_t *scr)
 {
     s_tx_cont = lv_obj_create(scr);
@@ -6487,170 +6758,54 @@ static void build_tx_dashboard(lv_obj_t *scr)
     lv_obj_set_style_pad_all(s_tx_radio_only_cont, 0, 0);
     lv_obj_remove_flag(s_tx_radio_only_cont, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 1. Radio-Only RF Power LED Card (0-120W: Green 0-79W, Yellow 80-99W, Red 100-120W) */
+    /* 1. Radio-Only RF Power LED Card (Log 0-120W: Green 0-79W, Yellow 80-99W, Red 100-120W) */
     {
-        lv_obj_t *po_trk = NULL;
         lv_obj_t *c_po = create_radio_led_card(s_tx_radio_only_cont, 0, "RF POWER (0-120W)",
-                                               0x00E676, &s_lbl_po_val, &po_trk);
-        for (int i = 0; i < RAD_PO_LEDS; i++) {
-            uint32_t dim_c = (i >= 40) ? 0x2A1012 : ((i >= 32) ? 0x29210C : 0x0C2418);
-            lv_obj_t *seg = lv_obj_create(po_trk);
-            lv_obj_set_size(seg, 13, 24);
-            lv_obj_set_pos(seg, 2 + i * 16, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_r_po_leds[i] = seg;
-            s_r_po_led_st[i] = 0xFFU;
-        }
-        static const struct { int w; const char *txt; uint32_t col; int align_mode; } k_rpo_tk[7] = {
-            {   0, "0",   0x00E676, 0 },
-            {  20, "20",  0x00E676, 1 },
-            {  40, "40",  0x00E676, 1 },
-            {  60, "60",  0x00E676, 1 },
-            {  80, "80",  0xFFD54F, 1 },
-            { 100, "100", 0xFF3B30, 1 },
-            { 120, "120", 0xFF3B30, 2 },
+                                               0x00E676, &s_lbl_po_val);
+        ui_build_led_bar(c_po, 195, 20, 771, 32, 2, 13, 24, 16, RAD_PO_LEDS,
+                         &k_zn_r_po, s_r_po_leds, s_r_po_led_st);
+        static const struct { float w; const char *txt; uint32_t col; int am; } k_rpo_tk[9] = {
+            {   0.0f, "0",   0x00E676U, 0 }, {   5.0f, "5",   0x00E676U, 1 },
+            {  10.0f, "10",  0x00E676U, 1 }, {  20.0f, "20",  0x00E676U, 1 },
+            {  40.0f, "40",  0x00E676U, 1 }, {  60.0f, "60",  0x00E676U, 1 },
+            {  80.0f, "80",  0xFFD54FU, 1 }, { 100.0f, "100", 0xFF3B30U, 1 },
+            { 120.0f, "120", 0xFF3B30U, 2 },
         };
-        for (int i = 0; i < 7; i++) {
-            int tx = 197 + (k_rpo_tk[i].w * 765) / 120;
-            if (k_rpo_tk[i].w == 120) tx -= 1;
-            lv_obj_t *tk = lv_obj_create(c_po);
-            lv_obj_set_size(tk, 2, 8);
-            lv_obj_set_pos(tk, tx, 55);
-            lv_obj_set_style_bg_color(tk, lv_color_hex(k_rpo_tk[i].col), 0);
-            lv_obj_set_style_border_width(tk, 0, 0);
-            lv_obj_set_style_radius(tk, 0, 0);
-            lv_obj_set_style_pad_all(tk, 0, 0);
-            lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lb = lv_label_create(c_po);
-            lv_label_set_text(lb, k_rpo_tk[i].txt);
-            lv_obj_set_width(lb, 36);
-            int lx = tx - 17;
-            if (k_rpo_tk[i].align_mode == 0) {
-                lx = 196;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_LEFT, 0);
-            } else if (k_rpo_tk[i].align_mode == 2) {
-                lx = 964 - 36;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_RIGHT, 0);
-            } else {
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            }
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_rpo_tk[i].col), 0);
-            lv_obj_set_pos(lb, lx, 65);
+        for (int i = 0; i < 9; i++) {
+            float pos = ((float)RAD_PO_LEDS * logf(1.0f + k_rpo_tk[i].w / 24.0f)) / LED_LOG6_DENOM;
+            int tx = 197 + (int)(pos * 16.0f + 0.5f)
+                   - (k_rpo_tk[i].w > 0.0f ? 1 : 0) - (k_rpo_tk[i].w >= 120.0f ? 1 : 0);
+            ui_add_aligned_tick(c_po, tx, 55, 8, k_rpo_tk[i].txt, k_rpo_tk[i].am,
+                                196, 964 - 36, 17, 65, 36, k_rpo_tk[i].col, NULL, NULL);
         }
     }
 
     /* 2. Radio-Only SWR LED Card (1.0-3.0: Green 1.0-1.3, Yellow 1.4-1.9, Red >=2.0) */
     {
-        lv_obj_t *swr_trk = NULL;
         lv_obj_t *c_swr = create_radio_led_card(s_tx_radio_only_cont, 112, "SWR RATIO (1.0-3.0)",
-                                                0x00E676, &s_lbl_swr_val, &swr_trk);
-        for (int i = 0; i < RAD_SWR_LEDS; i++) {
-            uint32_t dim_c = (i >= 20) ? 0x2A1012 : ((i >= 8) ? 0x29210C : 0x0C2418);
-            lv_obj_t *seg = lv_obj_create(swr_trk);
-            lv_obj_set_size(seg, 16, 24);
-            lv_obj_set_pos(seg, 6 + i * 19, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_r_swr_leds[i] = seg;
-            s_r_swr_led_st[i] = 0xFFU;
-        }
-        static const struct { int seg_idx; const char *txt; uint32_t col; int align_mode; } k_rswr_tk[5] = {
-            {  0, "1.0", 0x00E676, 0 },
-            {  8, "1.4", 0xFFD54F, 1 },
-            { 20, "2.0", 0xFF3B30, 1 },
-            { 30, "2.5", 0xFF3B30, 1 },
-            { 40, "3.0", 0xFF3B30, 2 },
+                                                0x00E676, &s_lbl_swr_val);
+        ui_build_led_bar(c_swr, 195, 20, 771, 32, 6, 16, 24, 19, RAD_SWR_LEDS,
+                         &k_zn_r_swr, s_r_swr_leds, s_r_swr_led_st);
+        static const struct { int seg; const char *txt; uint32_t col; int am; } k_rswr_tk[5] = {
+            {  0, "1.0", 0x00E676U, 0 }, {  8, "1.4", 0xFFD54FU, 1 },
+            { 20, "2.0", 0xFF3B30U, 1 }, { 30, "2.5", 0xFF3B30U, 1 },
+            { 40, "3.0", 0xFF3B30U, 2 },
         };
         for (int i = 0; i < 5; i++) {
-            int tx = 201 + k_rswr_tk[i].seg_idx * 19;
-            if (k_rswr_tk[i].seg_idx > 0) tx -= 1;
-            if (k_rswr_tk[i].seg_idx == RAD_SWR_LEDS) tx -= 1;
-            lv_obj_t *tk = lv_obj_create(c_swr);
-            lv_obj_set_size(tk, 2, 8);
-            lv_obj_set_pos(tk, tx, 55);
-            lv_obj_set_style_bg_color(tk, lv_color_hex(k_rswr_tk[i].col), 0);
-            lv_obj_set_style_border_width(tk, 0, 0);
-            lv_obj_set_style_radius(tk, 0, 0);
-            lv_obj_set_style_pad_all(tk, 0, 0);
-            lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lb = lv_label_create(c_swr);
-            lv_label_set_text(lb, k_rswr_tk[i].txt);
-            lv_obj_set_width(lb, 36);
-            int lx = tx - 17;
-            if (k_rswr_tk[i].align_mode == 0) {
-                lx = 200;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_LEFT, 0);
-            } else if (k_rswr_tk[i].align_mode == 2) {
-                lx = 960 - 36;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_RIGHT, 0);
-            } else {
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            }
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_rswr_tk[i].col), 0);
-            lv_obj_set_pos(lb, lx, 65);
+            int tx = 201 + k_rswr_tk[i].seg * 19 - (k_rswr_tk[i].seg > 0 ? 1 : 0)
+                   - (k_rswr_tk[i].seg == RAD_SWR_LEDS ? 1 : 0);
+            ui_add_aligned_tick(c_swr, tx, 55, 8, k_rswr_tk[i].txt, k_rswr_tk[i].am,
+                                200, 960 - 36, 17, 65, 36, k_rswr_tk[i].col, NULL, NULL);
         }
     }
 
     /* 3. Radio-Only ALC LED Card (Blue OK zone LEDs 1-25, Red OVER LEDs 26-40) */
     {
-        lv_obj_t *alc_trk = NULL;
         lv_obj_t *c_alc = create_radio_led_card(s_tx_radio_only_cont, 224, "ALC LEVEL",
-                                                0x42A5F5, &s_lbl_alc_val, &alc_trk);
-        for (int i = 0; i < RAD_ALC_LEDS; i++) {
-            uint32_t dim_c = (i >= RAD_ALC_BLUE_WIDE) ? 0x2A1012 : 0x0E1F33;
-            lv_obj_t *seg = lv_obj_create(alc_trk);
-            lv_obj_set_size(seg, 16, 24);
-            lv_obj_set_pos(seg, 6 + i * 19, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_r_alc_leds[i] = seg;
-            s_r_alc_led_st[i] = 0xFFU;
-        }
-
-        int alc_zone_w = RAD_ALC_BLUE_WIDE * 19 - 3;
-        lv_obj_t *alc_zone = lv_obj_create(c_alc);
-        lv_obj_set_size(alc_zone, alc_zone_w, 18);
-        lv_obj_set_pos(alc_zone, 201, 60);
-        lv_obj_set_style_bg_color(alc_zone, lv_color_hex(0x1E88E5), 0);
-        lv_obj_set_style_border_width(alc_zone, 0, 0);
-        lv_obj_set_style_radius(alc_zone, 9, 0);
-        lv_obj_set_style_pad_all(alc_zone, 0, 0);
-        lv_obj_remove_flag(alc_zone, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *alc_lcap = lv_obj_create(c_alc);
-        lv_obj_set_size(alc_lcap, 9, 18);
-        lv_obj_set_pos(alc_lcap, 201, 60);
-        lv_obj_set_style_bg_color(alc_lcap, lv_color_hex(0x1E88E5), 0);
-        lv_obj_set_style_border_width(alc_lcap, 0, 0);
-        lv_obj_set_style_radius(alc_lcap, 0, 0);
-        lv_obj_set_style_pad_all(alc_lcap, 0, 0);
-        lv_obj_remove_flag(alc_lcap, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *alc_lbl = lv_label_create(alc_zone);
-        lv_label_set_text(alc_lbl, "ALC");
-        lv_obj_set_style_text_color(alc_lbl, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_font(alc_lbl, UI_FONT_14, 0);
-        lv_obj_center(alc_lbl);
-
-        lv_obj_t *ovr_lbl = lv_label_create(c_alc);
-        lv_label_set_text(ovr_lbl, "OVER");
-        lv_obj_set_style_text_color(ovr_lbl, lv_color_hex(0xFF3B30), 0);
-        lv_obj_set_style_text_font(ovr_lbl, UI_FONT_14, 0);
-        lv_obj_set_pos(ovr_lbl, 201 + alc_zone_w + 14, 61);
+                                                0x42A5F5, &s_lbl_alc_val);
+        ui_build_led_bar(c_alc, 195, 20, 771, 32, 6, 16, 24, 19, RAD_ALC_LEDS,
+                         &k_zn_r_alc, s_r_alc_leds, s_r_alc_led_st);
+        ui_build_alc_zone_legend(c_alc, 201, 60, RAD_ALC_BLUE_WIDE * 19 - 3, 18, 14, 1);
     }
 
     /* Dual-Stack Two-Column Container (Option A: Left=Radio, Right=Linear Amp) */
@@ -6663,411 +6818,55 @@ static void build_tx_dashboard(lv_obj_t *scr)
     lv_obj_remove_flag(s_tx_dual_cont, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN);
 
-    /* LEFT COLUMN: RADIO (FT-991A Segmented LEDs: Drive 0-35W, SWR 1.0-3.0, ALC) */
-    lv_obj_t *col_rad = lv_obj_create(s_tx_dual_cont);
-    lv_obj_set_size(col_rad, 494, 332);
-    lv_obj_set_pos(col_rad, 0, 0);
-    lv_obj_set_style_bg_color(col_rad, lv_color_hex(0x141A24), 0);
-    lv_obj_set_style_border_color(col_rad, lv_color_hex(0x283548), 0);
-    lv_obj_set_style_border_width(col_rad, 1, 0);
-    lv_obj_set_style_radius(col_rad, 12, 0);
-    lv_obj_set_style_pad_all(col_rad, 0, 0);
-    lv_obj_remove_flag(col_rad, LV_OBJ_FLAG_SCROLLABLE);
+    /* LEFT COLUMN: RADIO (FT-991A Segmented LEDs: Log Drive 0-40W, SWR 1.0-3.0, ALC) */
+    lv_obj_t *col_rad = ui_make_meter_col(s_tx_dual_cont, 0, 0, 332, 1, 0x283548U,
+                                          "RADIO  FT-991A", 0x90CAF9U, NULL);
 
-    lv_obj_t *rad_hdr = lv_label_create(col_rad);
-    lv_label_set_text(rad_hdr, "RADIO  FT-991A");
-    lv_obj_set_style_text_color(rad_hdr, lv_color_hex(0x90CAF9), 0);
-    lv_obj_set_style_text_font(rad_hdr, UI_FONT_18, 0);
-    lv_obj_set_pos(rad_hdr, 20, 12);
+    ui_add_bar_header(col_rad, "DRIVE POWER (0-40W)", 44, "0 W", 0x00E676U, UI_FONT_24, -22, 38,
+                      NULL, &s_d_lbl_rpo);
+    ui_build_led_bar(col_rad, 19, 68, 452, 28, 6, 9, 20, 11, RAD_DRV_LEDS,
+                     &k_zn_am_in, s_d_rpo_leds, s_d_rpo_led_st);
+    ui_add_log40_ticks(col_rad, 98, 5, 104);
 
-    /* Row 0: DRIVE POWER (0-35W: Green 0-19W, Yellow 20-29W, Red 30-35W) */
-    {
-        lv_obj_t *t = lv_label_create(col_rad);
-        lv_label_set_text(t, "DRIVE POWER (0-35W)");
-        lv_obj_set_style_text_color(t, lv_color_hex(0xB0BEC5), 0);
-        lv_obj_set_style_text_font(t, UI_FONT_14, 0);
-        lv_obj_set_pos(t, 20, 44);
+    ui_add_bar_header(col_rad, "RIG SWR (1.0-3.0)", 138, "1.0 : 1", 0x00E676U, UI_FONT_24, -22, 132,
+                      NULL, &s_d_lbl_rswr);
+    ui_build_led_bar(col_rad, 19, 162, 452, 28, 6, 20, 20, 22, RAD_DSWR_LEDS,
+                     &k_zn_swr20, s_d_rswr_leds, s_d_rswr_led_st);
+    ui_add_swr20_ticks(col_rad, 192, 5, 198);
 
-        s_d_lbl_rpo = lv_label_create(col_rad);
-        lv_label_set_text(s_d_lbl_rpo, "0 W");
-        lv_obj_set_style_text_color(s_d_lbl_rpo, lv_color_hex(0x00E676), 0);
-        lv_obj_set_style_text_font(s_d_lbl_rpo, UI_FONT_24, 0);
-        lv_obj_align(s_d_lbl_rpo, LV_ALIGN_TOP_RIGHT, -22, 38);
-
-        lv_obj_t *trk = lv_obj_create(col_rad);
-        lv_obj_set_size(trk, 458, 28);
-        lv_obj_set_pos(trk, 17, 68);
-        lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
-        lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
-        lv_obj_set_style_border_width(trk, 1, 0);
-        lv_obj_set_style_radius(trk, 6, 0);
-        lv_obj_set_style_pad_all(trk, 0, 0);
-        lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
-
-        for (int i = 0; i < RAD_DRV_LEDS; i++) {
-            uint32_t dim_c = (i >= 29) ? 0x2A1012 : ((i >= 19) ? 0x29210C : 0x0C2418);
-            lv_obj_t *seg = lv_obj_create(trk);
-            lv_obj_set_size(seg, 10, 20);
-            lv_obj_set_pos(seg, 2 + i * 13, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_d_rpo_leds[i] = seg;
-            s_d_rpo_led_st[i] = 0xFFU;
-        }
-
-        static const struct { int w; const char *txt; uint32_t col; int align_mode; } k_drv_tk[6] = {
-            {  0, "0",  0x00E676, 0 },
-            { 10, "10", 0x00E676, 1 },
-            { 20, "20", 0xFFD54F, 1 },
-            { 25, "25", 0xFFD54F, 1 },
-            { 30, "30", 0xFF3B30, 1 },
-            { 35, "35", 0xFF3B30, 2 },
-        };
-        for (int i = 0; i < 6; i++) {
-            int tx = 19 + (k_drv_tk[i].w * 452) / 35;
-            if (k_drv_tk[i].w == 35) tx -= 1;
-            lv_obj_t *tk = lv_obj_create(col_rad);
-            lv_obj_set_size(tk, 2, 5);
-            lv_obj_set_pos(tk, tx, 98);
-            lv_obj_set_style_bg_color(tk, lv_color_hex(k_drv_tk[i].col), 0);
-            lv_obj_set_style_border_width(tk, 0, 0);
-            lv_obj_set_style_radius(tk, 0, 0);
-            lv_obj_set_style_pad_all(tk, 0, 0);
-            lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lb = lv_label_create(col_rad);
-            lv_label_set_text(lb, k_drv_tk[i].txt);
-            lv_obj_set_width(lb, 28);
-            int lx = tx - 13;
-            if (k_drv_tk[i].align_mode == 0) {
-                lx = 18;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_LEFT, 0);
-            } else if (k_drv_tk[i].align_mode == 2) {
-                lx = 473 - 28;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_RIGHT, 0);
-            } else {
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            }
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_drv_tk[i].col), 0);
-            lv_obj_set_pos(lb, lx, 104);
-        }
-    }
-
-    /* Row 1: RIG SWR (1.0-3.0: Green 1.0-1.3, Yellow 1.4-1.9, Red >=2.0) */
-    {
-        lv_obj_t *t = lv_label_create(col_rad);
-        lv_label_set_text(t, "RIG SWR (1.0-3.0)");
-        lv_obj_set_style_text_color(t, lv_color_hex(0xB0BEC5), 0);
-        lv_obj_set_style_text_font(t, UI_FONT_14, 0);
-        lv_obj_set_pos(t, 20, 138);
-
-        s_d_lbl_rswr = lv_label_create(col_rad);
-        lv_label_set_text(s_d_lbl_rswr, "1.0 : 1");
-        lv_obj_set_style_text_color(s_d_lbl_rswr, lv_color_hex(0x00E676), 0);
-        lv_obj_set_style_text_font(s_d_lbl_rswr, UI_FONT_24, 0);
-        lv_obj_align(s_d_lbl_rswr, LV_ALIGN_TOP_RIGHT, -22, 132);
-
-        lv_obj_t *trk = lv_obj_create(col_rad);
-        lv_obj_set_size(trk, 452, 28);
-        lv_obj_set_pos(trk, 19, 162);
-        lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
-        lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
-        lv_obj_set_style_border_width(trk, 1, 0);
-        lv_obj_set_style_radius(trk, 6, 0);
-        lv_obj_set_style_pad_all(trk, 0, 0);
-        lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
-
-        for (int i = 0; i < RAD_DSWR_LEDS; i++) {
-            uint32_t dim_c = (i >= 10) ? 0x2A1012 : ((i >= 4) ? 0x29210C : 0x0C2418);
-            lv_obj_t *seg = lv_obj_create(trk);
-            lv_obj_set_size(seg, 20, 20);
-            lv_obj_set_pos(seg, 6 + i * 22, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_d_rswr_leds[i] = seg;
-            s_d_rswr_led_st[i] = 0xFFU;
-        }
-
-        static const struct { int seg_idx; const char *txt; uint32_t col; int align_mode; } k_dswr_tk[5] = {
-            {  0, "1.0", 0x00E676, 0 },
-            {  4, "1.4", 0xFFD54F, 1 },
-            { 10, "2.0", 0xFF3B30, 1 },
-            { 15, "2.5", 0xFF3B30, 1 },
-            { 20, "3.0", 0xFF3B30, 2 },
-        };
-        for (int i = 0; i < 5; i++) {
-            int tx = 25 + k_dswr_tk[i].seg_idx * 22;
-            if (k_dswr_tk[i].seg_idx > 0) tx -= 1;
-            if (k_dswr_tk[i].seg_idx == RAD_DSWR_LEDS) tx -= 1;
-            lv_obj_t *tk = lv_obj_create(col_rad);
-            lv_obj_set_size(tk, 2, 5);
-            lv_obj_set_pos(tk, tx, 192);
-            lv_obj_set_style_bg_color(tk, lv_color_hex(k_dswr_tk[i].col), 0);
-            lv_obj_set_style_border_width(tk, 0, 0);
-            lv_obj_set_style_radius(tk, 0, 0);
-            lv_obj_set_style_pad_all(tk, 0, 0);
-            lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lb = lv_label_create(col_rad);
-            lv_label_set_text(lb, k_dswr_tk[i].txt);
-            lv_obj_set_width(lb, 32);
-            int lx = tx - 15;
-            if (k_dswr_tk[i].align_mode == 0) {
-                lx = 24;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_LEFT, 0);
-            } else if (k_dswr_tk[i].align_mode == 2) {
-                lx = 464 - 32;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_RIGHT, 0);
-            } else {
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            }
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_dswr_tk[i].col), 0);
-            lv_obj_set_pos(lb, lx, 198);
-        }
-    }
-
-    /* Row 2: ALC LEVEL (Blue OK LEDs 1-19, Red OVER LEDs 20-30) */
-    {
-        lv_obj_t *t = lv_label_create(col_rad);
-        lv_label_set_text(t, "ALC LEVEL");
-        lv_obj_set_style_text_color(t, lv_color_hex(0xB0BEC5), 0);
-        lv_obj_set_style_text_font(t, UI_FONT_14, 0);
-        lv_obj_set_pos(t, 20, 232);
-
-        s_d_lbl_ralc = lv_label_create(col_rad);
-        lv_label_set_text(s_d_lbl_ralc, "OK");
-        lv_obj_set_style_text_color(s_d_lbl_ralc, lv_color_hex(0x42A5F5), 0);
-        lv_obj_set_style_text_font(s_d_lbl_ralc, UI_FONT_24, 0);
-        lv_obj_align(s_d_lbl_ralc, LV_ALIGN_TOP_RIGHT, -22, 226);
-
-        lv_obj_t *trk = lv_obj_create(col_rad);
-        lv_obj_set_size(trk, 452, 28);
-        lv_obj_set_pos(trk, 19, 256);
-        lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
-        lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
-        lv_obj_set_style_border_width(trk, 1, 0);
-        lv_obj_set_style_radius(trk, 6, 0);
-        lv_obj_set_style_pad_all(trk, 0, 0);
-        lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
-
-        for (int i = 0; i < RAD_DALC_LEDS; i++) {
-            uint32_t dim_c = (i >= RAD_ALC_BLUE_DUAL) ? 0x2A1012 : 0x0E1F33;
-            lv_obj_t *seg = lv_obj_create(trk);
-            lv_obj_set_size(seg, 12, 20);
-            lv_obj_set_pos(seg, 2 + i * 15, 3);
-            lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-            lv_obj_set_style_border_width(seg, 0, 0);
-            lv_obj_set_style_radius(seg, 2, 0);
-            lv_obj_set_style_pad_all(seg, 0, 0);
-            lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-            s_d_ralc_leds[i] = seg;
-            s_d_ralc_led_st[i] = 0xFFU;
-        }
-
-        int dalc_w = RAD_ALC_BLUE_DUAL * 15 - 3;
-        lv_obj_t *d_zone = lv_obj_create(col_rad);
-        lv_obj_set_size(d_zone, dalc_w, 16);
-        lv_obj_set_pos(d_zone, 21, 290);
-        lv_obj_set_style_bg_color(d_zone, lv_color_hex(0x1E88E5), 0);
-        lv_obj_set_style_border_width(d_zone, 0, 0);
-        lv_obj_set_style_radius(d_zone, 8, 0);
-        lv_obj_set_style_pad_all(d_zone, 0, 0);
-        lv_obj_remove_flag(d_zone, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *d_cap = lv_obj_create(col_rad);
-        lv_obj_set_size(d_cap, 8, 16);
-        lv_obj_set_pos(d_cap, 21, 290);
-        lv_obj_set_style_bg_color(d_cap, lv_color_hex(0x1E88E5), 0);
-        lv_obj_set_style_border_width(d_cap, 0, 0);
-        lv_obj_set_style_radius(d_cap, 0, 0);
-        lv_obj_set_style_pad_all(d_cap, 0, 0);
-        lv_obj_remove_flag(d_cap, LV_OBJ_FLAG_SCROLLABLE);
-
-        lv_obj_t *d_albl = lv_label_create(d_zone);
-        lv_label_set_text(d_albl, "ALC");
-        lv_obj_set_style_text_color(d_albl, lv_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_text_font(d_albl, UI_FONT_14, 0);
-        lv_obj_center(d_albl);
-
-        lv_obj_t *d_olbl = lv_label_create(col_rad);
-        lv_label_set_text(d_olbl, "OVER");
-        lv_obj_set_style_text_color(d_olbl, lv_color_hex(0xFF3B30), 0);
-        lv_obj_set_style_text_font(d_olbl, UI_FONT_14, 0);
-        lv_obj_set_pos(d_olbl, 21 + dalc_w + 10, 290);
-    }
+    ui_add_bar_header(col_rad, "ALC LEVEL", 232, "OK", 0x42A5F5U, UI_FONT_24, -22, 226,
+                      NULL, &s_d_lbl_ralc);
+    ui_build_led_bar(col_rad, 19, 256, 452, 28, 2, 12, 20, 15, RAD_DALC_LEDS,
+                     &k_zn_d_ralc, s_d_ralc_leds, s_d_ralc_led_st);
+    ui_build_alc_zone_legend(col_rad, 21, 290, RAD_ALC_BLUE_DUAL * 15 - 3, 16, 10, 0);
 
     /* RIGHT COLUMN: LINEAR AMPLIFIER (VENTURE 500/H) */
-    lv_obj_t *col_amp = lv_obj_create(s_tx_dual_cont);
-    lv_obj_set_size(col_amp, 494, 332);
-    lv_obj_set_pos(col_amp, 510, 0);
-    lv_obj_set_style_bg_color(col_amp, lv_color_hex(0x141A24), 0);
-    lv_obj_set_style_border_color(col_amp, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_border_width(col_amp, 2, 0);
-    lv_obj_set_style_radius(col_amp, 12, 0);
-    lv_obj_set_style_pad_all(col_amp, 0, 0);
-    lv_obj_remove_flag(col_amp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *col_amp = ui_make_meter_col(s_tx_dual_cont, 510, 0, 332, 2, 0x00E676U,
+                                          "LINEAR  VENTURE 500/H", 0x00E676U, NULL);
 
-    lv_obj_t *amp_hdr = lv_label_create(col_amp);
-    lv_label_set_text(amp_hdr, "LINEAR  VENTURE 500/H");
-    lv_obj_set_style_text_color(amp_hdr, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(amp_hdr, UI_FONT_18, 0);
-    lv_obj_set_pos(amp_hdr, 20, 12);
-
-    /* AMP OUT (Auto-scaled Segmented LED Bargraph: LOW 0-450W / HIGH 0-550W) */
-    s_d_lbl_apo_title = lv_label_create(col_amp);
-    lv_label_set_text(s_d_lbl_apo_title, "AMP OUTPUT (HIGH 0-550W)");
-    lv_obj_set_style_text_color(s_d_lbl_apo_title, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(s_d_lbl_apo_title, UI_FONT_14, 0);
-    lv_obj_set_pos(s_d_lbl_apo_title, 20, 50);
-
+    ui_add_bar_header(col_amp, "AMP OUTPUT (HIGH 0-550W)", 50, "0 W", 0x00E676U, UI_FONT_28, -22, 42,
+                      &s_d_lbl_apo_title, &s_d_lbl_apo);
     s_d_lbl_apk = lv_label_create(col_amp);
     lv_label_set_text(s_d_lbl_apk, "PK 0 W");
-    lv_obj_set_style_text_color(s_d_lbl_apk, lv_color_hex(0x00E5FF), 0);
+    lv_obj_set_style_text_color(s_d_lbl_apk, lv_color_hex(0x90A4AE), 0);
     lv_obj_set_style_text_font(s_d_lbl_apk, UI_FONT_14, 0);
     lv_obj_align(s_d_lbl_apk, LV_ALIGN_TOP_RIGHT, -138, 50);
 
-    s_d_lbl_apo = lv_label_create(col_amp);
-    lv_label_set_text(s_d_lbl_apo, "0 W");
-    lv_obj_set_style_text_color(s_d_lbl_apo, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_d_lbl_apo, UI_FONT_28, 0);
-    lv_obj_align(s_d_lbl_apo, LV_ALIGN_TOP_RIGHT, -22, 42);
+    ui_build_led_bar(col_amp, 19, 80, 452, 30, 2, 12, 22, 15, AMP_PO_LEDS,
+                     NULL, s_d_apo_leds, s_d_apo_led_st);
+    ui_init_amp_po_ticks(col_amp, 112, s_d_apo_ticks, s_d_apo_tlbls);
 
-    lv_obj_t *apo_trk = lv_obj_create(col_amp);
-    lv_obj_set_size(apo_trk, 452, 30);
-    lv_obj_set_pos(apo_trk, 19, 80);
-    lv_obj_set_style_bg_color(apo_trk, lv_color_hex(0x080B10), 0);
-    lv_obj_set_style_border_color(apo_trk, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_border_width(apo_trk, 1, 0);
-    lv_obj_set_style_radius(apo_trk, 6, 0);
-    lv_obj_set_style_pad_all(apo_trk, 0, 0);
-    lv_obj_remove_flag(apo_trk, LV_OBJ_FLAG_SCROLLABLE);
-
-    for (int i = 0; i < AMP_PO_LEDS; i++) {
-        lv_obj_t *seg = lv_obj_create(apo_trk);
-        lv_obj_set_size(seg, 12, 22);
-        lv_obj_set_pos(seg, 2 + i * 15, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(0x0C2418), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_d_apo_leds[i] = seg;
-        s_d_apo_led_st[i] = 0xFFU;
-    }
-
-    for (int i = 0; i < AMP_PO_TICKS; i++) {
-        lv_obj_t *tk = lv_obj_create(col_amp);
-        lv_obj_set_size(tk, 2, (i < AMP_PO_TICKS - 1) ? 6 : 5);
-        lv_obj_set_pos(tk, 21, 112);
-        lv_obj_set_style_bg_color(tk, lv_color_hex(0x00E676), 0);
-        lv_obj_set_style_border_width(tk, 0, 0);
-        lv_obj_set_style_radius(tk, 0, 0);
-        lv_obj_set_style_pad_all(tk, 0, 0);
-        lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-        s_d_apo_ticks[i] = tk;
-
-        if (i < AMP_PO_TICKS - 1) {
-            lv_obj_t *lb = lv_label_create(col_amp);
-            lv_label_set_text(lb, "0");
-            lv_obj_set_width(lb, 36);
-            lv_obj_set_style_text_align(lb, (i == 0) ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(0x00E676), 0);
-            lv_obj_set_pos(lb, 21, 119);
-            s_d_apo_tlbls[i] = lb;
-        }
-    }
-
-    /* AMP SWR (1.0 - 3.0 Segmented LED Bargraph: Green <1.4, Yellow 1.4-2.0, Red >=2.0) */
-    lv_obj_t *t_aswr = lv_label_create(col_amp);
-    lv_label_set_text(t_aswr, "AMP SWR (1.0-3.0)");
-    lv_obj_set_style_text_color(t_aswr, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(t_aswr, UI_FONT_14, 0);
-    lv_obj_set_pos(t_aswr, 20, 150);
-
+    ui_add_bar_header(col_amp, "AMP SWR (1.0-3.0)", 150, "1.00 : 1", 0x00E676U, UI_FONT_28, -22, 142,
+                      NULL, &s_d_lbl_aswr);
     s_d_lbl_arev = lv_label_create(col_amp);
     lv_label_set_text(s_d_lbl_arev, "REF 0.0W");
     lv_obj_set_style_text_color(s_d_lbl_arev, lv_color_hex(0x90A4AE), 0);
     lv_obj_set_style_text_font(s_d_lbl_arev, UI_FONT_14, 0);
     lv_obj_align(s_d_lbl_arev, LV_ALIGN_TOP_RIGHT, -138, 150);
 
-    s_d_lbl_aswr = lv_label_create(col_amp);
-    lv_label_set_text(s_d_lbl_aswr, "1.00 : 1");
-    lv_obj_set_style_text_color(s_d_lbl_aswr, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_d_lbl_aswr, UI_FONT_28, 0);
-    lv_obj_align(s_d_lbl_aswr, LV_ALIGN_TOP_RIGHT, -22, 142);
-
-    lv_obj_t *aswr_trk = lv_obj_create(col_amp);
-    lv_obj_set_size(aswr_trk, 452, 30);
-    lv_obj_set_pos(aswr_trk, 19, 180);
-    lv_obj_set_style_bg_color(aswr_trk, lv_color_hex(0x080B10), 0);
-    lv_obj_set_style_border_color(aswr_trk, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_border_width(aswr_trk, 1, 0);
-    lv_obj_set_style_radius(aswr_trk, 6, 0);
-    lv_obj_set_style_pad_all(aswr_trk, 0, 0);
-    lv_obj_remove_flag(aswr_trk, LV_OBJ_FLAG_SCROLLABLE);
-
-    for (int i = 0; i < AMP_SWR_LEDS; i++) {
-        uint32_t dim_c = (i >= 10) ? 0x2A1012 : ((i >= 4) ? 0x29210C : 0x0C2418);
-        lv_obj_t *seg = lv_obj_create(aswr_trk);
-        lv_obj_set_size(seg, 20, 22);
-        lv_obj_set_pos(seg, 6 + i * 22, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_d_aswr_leds[i] = seg;
-        s_d_aswr_led_st[i] = 0xFFU;
-    }
-
-    {
-        static const struct { int seg_idx; const char *txt; uint32_t col; int align_mode; } k_swr_tk[5] = {
-            {  0, "1.0", 0x00E676, 0 },
-            {  4, "1.4", 0xFFD54F, 1 },
-            { 10, "2.0", 0xFF3B30, 1 },
-            { 15, "2.5", 0xFF3B30, 1 },
-            { 20, "3.0", 0xFF3B30, 2 },
-        };
-        for (int i = 0; i < 5; i++) {
-            int tx = 25 + k_swr_tk[i].seg_idx * 22;
-            if (k_swr_tk[i].seg_idx > 0) tx -= 1;
-            if (k_swr_tk[i].seg_idx == AMP_SWR_LEDS) tx -= 1;
-            lv_obj_t *tk = lv_obj_create(col_amp);
-            lv_obj_set_size(tk, 2, 6);
-            lv_obj_set_pos(tk, tx, 212);
-            lv_obj_set_style_bg_color(tk, lv_color_hex(k_swr_tk[i].col), 0);
-            lv_obj_set_style_border_width(tk, 0, 0);
-            lv_obj_set_style_radius(tk, 0, 0);
-            lv_obj_set_style_pad_all(tk, 0, 0);
-            lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-
-            lv_obj_t *lb = lv_label_create(col_amp);
-            lv_label_set_text(lb, k_swr_tk[i].txt);
-            lv_obj_set_width(lb, 32);
-            int lx = tx - 15;
-            if (k_swr_tk[i].align_mode == 0) {
-                lx = 24;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_LEFT, 0);
-            } else if (k_swr_tk[i].align_mode == 2) {
-                lx = 464 - 32;
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_RIGHT, 0);
-            } else {
-                lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, 0);
-            }
-            lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-            lv_obj_set_style_text_color(lb, lv_color_hex(k_swr_tk[i].col), 0);
-            lv_obj_set_pos(lb, lx, 219);
-        }
-    }
+    ui_build_led_bar(col_amp, 19, 180, 452, 30, 6, 20, 22, 22, AMP_SWR_LEDS,
+                     &k_zn_swr20, s_d_aswr_leds, s_d_aswr_led_st);
+    ui_add_swr20_ticks(col_amp, 212, 6, 219);
 
     /* AMP VITALS STRIP */
     lv_obj_t *vstrip = lv_obj_create(col_amp);
@@ -7099,29 +6898,47 @@ static void build_tx_dashboard(lv_obj_t *scr)
     lv_obj_remove_flag(s_tx_btn_row, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+/* Logarithmic 0-120W Radio-Only RF Power (48 LEDs; Green <80W [L1-39], Amber 80-99W [L40-44], Red >=100W [L45-48]) */
 static int rad_po_wide_watts_to_leds(float watts)
 {
     if (watts <= 0.5f) return 0;
-    int lit = (int)((watts * (float)RAD_PO_LEDS) / 120.0f + 0.5f);
+    if (watts > 120.0f) watts = 120.0f;
+    int lit = (int)(((float)RAD_PO_LEDS * logf(1.0f + watts / 24.0f)) / LED_LOG6_DENOM + 0.5f);
     if (lit < 1) lit = 1;
     if (lit > RAD_PO_LEDS) lit = RAD_PO_LEDS;
-    if (watts < 80.0f && lit > 32)       lit = 32;
-    else if (watts >= 80.0f && lit <= 32) lit = 33;
-    if (watts < 100.0f && lit > 40)      lit = 40;
-    else if (watts >= 100.0f && lit <= 40) lit = 41;
+    if (watts < 80.0f && lit > 39)         lit = 39;
+    else if (watts >= 80.0f && lit <= 39)  lit = 40;
+    if (watts < 100.0f && lit > 44)        lit = 44;
+    else if (watts >= 100.0f && lit <= 44) lit = 45;
     return lit;
 }
 
-static int rad_po_dual_watts_to_leds(float watts)
+/* Logarithmic 0-40W Drive / Amp Input Power (40 LEDs; Green <=20W [L1-28], Amber 21-29W [L29-34], Red >=30W [L35-40]) */
+static int amp_mon_in_watts_to_leds(float watts)
 {
-    if (watts <= 0.5f) return 0;
-    int lit = (int)(watts + 0.5f);
+    if (watts <= 0.4f) return 0;
+    if (watts > 40.0f) watts = 40.0f;
+    int lit = (int)(((float)AM_IN_LEDS * logf(1.0f + watts / 8.0f)) / LED_LOG6_DENOM + 0.5f);
     if (lit < 1) lit = 1;
-    if (lit > RAD_DRV_LEDS) lit = RAD_DRV_LEDS;
-    if (watts < 20.0f && lit > 19)       lit = 19;
-    else if (watts >= 20.0f && lit <= 19) lit = 20;
-    if (watts < 30.0f && lit > 29)       lit = 29;
-    else if (watts >= 30.0f && lit <= 29) lit = 30;
+    if (lit > AM_IN_LEDS) lit = AM_IN_LEDS;
+    if (watts <= 20.0f && lit > 28)       lit = 28;
+    else if (watts > 20.0f && lit <= 28)  lit = 29;
+    if (watts < 30.0f && lit > 34)        lit = 34;
+    else if (watts >= 30.0f && lit <= 34) lit = 35;
+    return lit;
+}
+
+static int rad_swr_to_leds(float swr_x10, int total_leds)
+{
+    int amb_i = total_leds / 5;
+    int red_i = total_leds / 2;
+    int lit = (int)((swr_x10 - 10.0f) * ((float)total_leds / 20.0f)) + 1;
+    if (lit < 1) lit = 1;
+    if (lit > total_leds) lit = total_leds;
+    if (swr_x10 < 14.0f && lit > amb_i)        lit = amb_i;
+    else if (swr_x10 >= 14.0f && lit <= amb_i) lit = amb_i + 1;
+    if (swr_x10 < 20.0f && lit > red_i)        lit = red_i;
+    else if (swr_x10 >= 20.0f && lit <= red_i) lit = red_i + 1;
     return lit;
 }
 
@@ -7151,182 +6968,33 @@ static void radio_tx_led_render(void)
     bool dual_vis = (s_tx_dual_cont && !lv_obj_has_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN));
 
     if (!dual_vis) {
-        /* Radio-Only Wide View: PO 0-120W (48), SWR 1.0-3.0 (40), ALC (40) */
-        int lit_po = rad_po_wide_watts_to_leds(s_rad_po_ramp.disp);
-        int pk_po  = (s_rad_po_pk_w > 0.5f) ? (rad_po_wide_watts_to_leds(s_rad_po_pk_w) - 1) : -1;
-        for (int i = 0; i < RAD_PO_LEDS; i++) {
-            if (!s_r_po_leds[i]) continue;
-            uint8_t st = (pk_po >= 0 && i == pk_po && pk_po >= lit_po) ? 2U : ((i < lit_po) ? 1U : 0U);
-            if (st == s_r_po_led_st[i]) continue;
-            s_r_po_led_st[i] = st;
-            uint32_t col = (st == 2U) ? 0x00E5FF :
-                           (st == 1U) ? ((i >= 40) ? 0xFF3B30 : ((i >= 32) ? 0xFFD54F : 0x00E676)) :
-                                        ((i >= 40) ? 0x2A1012 : ((i >= 32) ? 0x29210C : 0x0C2418));
-            lv_obj_set_style_bg_color(s_r_po_leds[i], lv_color_hex(col), 0);
-        }
+        int lit_po  = rad_po_wide_watts_to_leds(s_tx_rad_po.disp);
+        int pk_po   = (s_tx_rad_po.pk > 0.5f) ? (rad_po_wide_watts_to_leds(s_tx_rad_po.pk) - 1) : -1;
+        int lit_swr = (s_rad_swr_has_rf && s_tx_rad_swr.disp >= 10.0f)
+                          ? rad_swr_to_leds(s_tx_rad_swr.disp, RAD_SWR_LEDS) : 0;
+        int pk_swr  = (s_tx_rad_swr.pk > 10.05f)
+                          ? (rad_swr_to_leds(s_tx_rad_swr.pk, RAD_SWR_LEDS) - 1) : -1;
+        int lit_alc = rad_alc_log_to_leds(s_tx_rad_alc.disp, RAD_ALC_LEDS, RAD_ALC_BLUE_WIDE);
+        int pk_alc  = (s_tx_rad_alc.pk > 1.0f)
+                          ? (rad_alc_log_to_leds(s_tx_rad_alc.pk, RAD_ALC_LEDS, RAD_ALC_BLUE_WIDE) - 1) : -1;
 
-        int lit_swr = 0;
-        if (s_rad_swr_has_rf && s_rad_swr_ramp.disp >= 10.0f) {
-            float swr_d = s_rad_swr_ramp.disp;
-            lit_swr = (int)((swr_d - 10.0f) * 2.0f) + 1;
-            if (lit_swr < 1) lit_swr = 1;
-            if (lit_swr > RAD_SWR_LEDS) lit_swr = RAD_SWR_LEDS;
-            if (swr_d < 14.0f && lit_swr > 8)        lit_swr = 8;
-            else if (swr_d >= 14.0f && lit_swr <= 8) lit_swr = 9;
-            if (swr_d < 20.0f && lit_swr > 20)       lit_swr = 20;
-            else if (swr_d >= 20.0f && lit_swr <= 20) lit_swr = 21;
-        }
-        for (int i = 0; i < RAD_SWR_LEDS; i++) {
-            if (!s_r_swr_leds[i]) continue;
-            uint8_t st = (i < lit_swr) ? 1U : 0U;
-            if (st == s_r_swr_led_st[i]) continue;
-            s_r_swr_led_st[i] = st;
-            uint32_t col = (st == 1U) ? ((i >= 20) ? 0xFF3B30 : ((i >= 8) ? 0xFFD54F : 0x00E676)) :
-                                        ((i >= 20) ? 0x2A1012 : ((i >= 8) ? 0x29210C : 0x0C2418));
-            lv_obj_set_style_bg_color(s_r_swr_leds[i], lv_color_hex(col), 0);
-        }
-
-        int lit_alc = rad_alc_log_to_leds(s_rad_alc_ramp.disp, RAD_ALC_LEDS, RAD_ALC_BLUE_WIDE);
-        int pk_alc  = (s_rad_alc_pk_log > 1.0f)
-                          ? (rad_alc_log_to_leds(s_rad_alc_pk_log, RAD_ALC_LEDS, RAD_ALC_BLUE_WIDE) - 1)
-                          : -1;
-        for (int i = 0; i < RAD_ALC_LEDS; i++) {
-            if (!s_r_alc_leds[i]) continue;
-            uint8_t st = (pk_alc >= 0 && i == pk_alc && pk_alc >= lit_alc) ? 2U : ((i < lit_alc) ? 1U : 0U);
-            if (st == s_r_alc_led_st[i]) continue;
-            s_r_alc_led_st[i] = st;
-            uint32_t col = (st == 2U) ? 0x00E5FF :
-                           (st == 1U) ? ((i >= RAD_ALC_BLUE_WIDE) ? 0xFF3B30 : 0x42A5F5) :
-                                        ((i >= RAD_ALC_BLUE_WIDE) ? 0x2A1012 : 0x0E1F33);
-            lv_obj_set_style_bg_color(s_r_alc_leds[i], lv_color_hex(col), 0);
-        }
+        ui_render_led_bar(s_r_po_leds,  s_r_po_led_st,  RAD_PO_LEDS,  lit_po,  pk_po,  &k_zn_r_po);
+        ui_render_led_bar(s_r_swr_leds, s_r_swr_led_st, RAD_SWR_LEDS, lit_swr, pk_swr, &k_zn_r_swr);
+        ui_render_led_bar(s_r_alc_leds, s_r_alc_led_st, RAD_ALC_LEDS, lit_alc, pk_alc, &k_zn_r_alc);
     } else {
-        /* Dual-Stack Left Column (Amp OPER): Drive 0-35W (35), SWR 1.0-3.0 (20), ALC (30) */
-        int lit_po = rad_po_dual_watts_to_leds(s_rad_po_ramp.disp);
-        int pk_po  = (s_rad_po_pk_w > 0.5f) ? (rad_po_dual_watts_to_leds(s_rad_po_pk_w) - 1) : -1;
-        for (int i = 0; i < RAD_DRV_LEDS; i++) {
-            if (!s_d_rpo_leds[i]) continue;
-            uint8_t st = (pk_po >= 0 && i == pk_po && pk_po >= lit_po) ? 2U : ((i < lit_po) ? 1U : 0U);
-            if (st == s_d_rpo_led_st[i]) continue;
-            s_d_rpo_led_st[i] = st;
-            uint32_t col = (st == 2U) ? 0x00E5FF :
-                           (st == 1U) ? ((i >= 29) ? 0xFF3B30 : ((i >= 19) ? 0xFFD54F : 0x00E676)) :
-                                        ((i >= 29) ? 0x2A1012 : ((i >= 19) ? 0x29210C : 0x0C2418));
-            lv_obj_set_style_bg_color(s_d_rpo_leds[i], lv_color_hex(col), 0);
-        }
+        int lit_po  = amp_mon_in_watts_to_leds(s_tx_rad_po.disp);
+        int pk_po   = (s_tx_rad_po.pk > 0.4f) ? (amp_mon_in_watts_to_leds(s_tx_rad_po.pk) - 1) : -1;
+        int lit_swr = (s_rad_swr_has_rf && s_tx_rad_swr.disp >= 10.0f)
+                          ? rad_swr_to_leds(s_tx_rad_swr.disp, RAD_DSWR_LEDS) : 0;
+        int pk_swr  = (s_tx_rad_swr.pk > 10.05f)
+                          ? (rad_swr_to_leds(s_tx_rad_swr.pk, RAD_DSWR_LEDS) - 1) : -1;
+        int lit_alc = rad_alc_log_to_leds(s_tx_rad_alc.disp, RAD_DALC_LEDS, RAD_ALC_BLUE_DUAL);
+        int pk_alc  = (s_tx_rad_alc.pk > 1.0f)
+                          ? (rad_alc_log_to_leds(s_tx_rad_alc.pk, RAD_DALC_LEDS, RAD_ALC_BLUE_DUAL) - 1) : -1;
 
-        int lit_swr = 0;
-        if (s_rad_swr_has_rf && s_rad_swr_ramp.disp >= 10.0f) {
-            float swr_d = s_rad_swr_ramp.disp;
-            lit_swr = (int)(swr_d - 10.0f) + 1;
-            if (lit_swr < 1) lit_swr = 1;
-            if (lit_swr > RAD_DSWR_LEDS) lit_swr = RAD_DSWR_LEDS;
-            if (swr_d < 14.0f && lit_swr > 4)        lit_swr = 4;
-            else if (swr_d >= 14.0f && lit_swr <= 4) lit_swr = 5;
-            if (swr_d < 20.0f && lit_swr > 10)       lit_swr = 10;
-            else if (swr_d >= 20.0f && lit_swr <= 10) lit_swr = 11;
-        }
-        for (int i = 0; i < RAD_DSWR_LEDS; i++) {
-            if (!s_d_rswr_leds[i]) continue;
-            uint8_t st = (i < lit_swr) ? 1U : 0U;
-            if (st == s_d_rswr_led_st[i]) continue;
-            s_d_rswr_led_st[i] = st;
-            uint32_t col = (st == 1U) ? ((i >= 10) ? 0xFF3B30 : ((i >= 4) ? 0xFFD54F : 0x00E676)) :
-                                        ((i >= 10) ? 0x2A1012 : ((i >= 4) ? 0x29210C : 0x0C2418));
-            lv_obj_set_style_bg_color(s_d_rswr_leds[i], lv_color_hex(col), 0);
-        }
-
-        int lit_alc = rad_alc_log_to_leds(s_rad_alc_ramp.disp, RAD_DALC_LEDS, RAD_ALC_BLUE_DUAL);
-        int pk_alc  = (s_rad_alc_pk_log > 1.0f)
-                          ? (rad_alc_log_to_leds(s_rad_alc_pk_log, RAD_DALC_LEDS, RAD_ALC_BLUE_DUAL) - 1)
-                          : -1;
-        for (int i = 0; i < RAD_DALC_LEDS; i++) {
-            if (!s_d_ralc_leds[i]) continue;
-            uint8_t st = (pk_alc >= 0 && i == pk_alc && pk_alc >= lit_alc) ? 2U : ((i < lit_alc) ? 1U : 0U);
-            if (st == s_d_ralc_led_st[i]) continue;
-            s_d_ralc_led_st[i] = st;
-            uint32_t col = (st == 2U) ? 0x00E5FF :
-                           (st == 1U) ? ((i >= RAD_ALC_BLUE_DUAL) ? 0xFF3B30 : 0x42A5F5) :
-                                        ((i >= RAD_ALC_BLUE_DUAL) ? 0x2A1012 : 0x0E1F33);
-            lv_obj_set_style_bg_color(s_d_ralc_leds[i], lv_color_hex(col), 0);
-        }
-    }
-}
-
-static void rad_ramp_reset(rad_ramp_t *r, float val, uint32_t now_ms)
-{
-    r->start = val;
-    r->end = val;
-    r->disp = val;
-    r->start_ms = now_ms;
-    r->dur_ms = 0U;
-    r->active = false;
-}
-
-static bool rad_ramp_step(rad_ramp_t *r, uint32_t now_ms)
-{
-    if (!r->active) return false;
-    uint32_t elapsed = now_ms - r->start_ms;
-    if (r->dur_ms == 0U || elapsed >= r->dur_ms) {
-        r->disp = r->end;
-        r->active = false;
-        return true;
-    }
-    float t = (float)elapsed / (float)r->dur_ms;
-    r->disp = r->start + (r->end - r->start) * t;
-    return true;
-}
-
-static void rad_ramp_set_target(rad_ramp_t *r, float target, uint32_t now_ms)
-{
-    (void)rad_ramp_step(r, now_ms);
-    if (fabsf(target - r->end) <= 0.01f && (r->active || fabsf(target - r->disp) <= 0.01f)) {
-        return;
-    }
-    r->start = r->disp;
-    r->end = target;
-    r->start_ms = now_ms;
-    r->dur_ms = (target >= r->disp) ? RAD_LED_ATK_MS : RAD_LED_DEC_MS;
-    r->active = true;
-}
-
-static void radio_tx_led_reset(uint32_t now_ms)
-{
-    rad_ramp_reset(&s_rad_po_ramp,  0.0f,  now_ms);
-    rad_ramp_reset(&s_rad_swr_ramp, 10.0f, now_ms);
-    rad_ramp_reset(&s_rad_alc_ramp, 0.0f,  now_ms);
-    s_rad_po_pk_w = 0.0f;
-    s_rad_alc_pk_log = 0.0f;
-    s_rad_swr_has_rf = false;
-    s_rad_led_last_tick_ms = now_ms;
-    radio_tx_led_invalidate();
-    radio_tx_led_render();
-}
-
-static void radio_tx_led_tick(uint32_t now_ms)
-{
-    const cat_rig_state_t *rig_st = cat_engine_get_state();
-    if (!rig_st || rig_st->trx_state != CAT_TRX_TX) {
-        /* Freeze LEDs cleanly during 2-second post-TX hold */
-        s_rad_led_last_tick_ms = now_ms;
-        return;
-    }
-
-    if ((now_ms - s_rad_led_last_tick_ms) < 16U) return;
-    s_rad_led_last_tick_ms = now_ms;
-
-    bool moved = rad_ramp_step(&s_rad_po_ramp, now_ms);
-    moved = rad_ramp_step(&s_rad_swr_ramp, now_ms) || moved;
-    moved = rad_ramp_step(&s_rad_alc_ramp, now_ms) || moved;
-
-    if (s_rad_swr_has_rf && !s_rad_po_ramp.active && s_rad_po_ramp.disp <= 0.5f &&
-        !s_rad_swr_ramp.active && s_rad_swr_ramp.disp <= 10.05f) {
-        s_rad_swr_has_rf = false;
-        moved = true;
-    }
-
-    if (moved) {
-        radio_tx_led_render();
+        ui_render_led_bar(s_d_rpo_leds,  s_d_rpo_led_st,  RAD_DRV_LEDS,  lit_po,  pk_po,  &k_zn_am_in);
+        ui_render_led_bar(s_d_rswr_leds, s_d_rswr_led_st, RAD_DSWR_LEDS, lit_swr, pk_swr, &k_zn_swr20);
+        ui_render_led_bar(s_d_ralc_leds, s_d_ralc_led_st, RAD_DALC_LEDS, lit_alc, pk_alc, &k_zn_d_ralc);
     }
 }
 
@@ -7474,61 +7142,46 @@ static int dual_amp_po_watts_to_leds(float watts, bool high_mode)
     return lit;
 }
 
+static int amp_mon_swr_to_leds(float swr_x100)
+{
+    if (swr_x100 < 100.0f) return 0;
+    int lit = (int)((swr_x100 - 100.0f) / 10.0f) + 1;
+    if (lit < 1) lit = 1;
+    if (lit > AMP_SWR_LEDS) lit = AMP_SWR_LEDS;
+    return lit;
+}
+
+static void dual_amp_render_pk_label(void)
+{
+    if (!s_d_lbl_apk) return;
+    bool high = (s_amp_led_high_mode != 0);
+    bool scale_dirty = (s_amp_led_high_mode != s_d_lbl_apk_scale_drawn);
+    uint16_t pk_w = (s_tx_amp_po.pk > 0.5f) ? (uint16_t)(s_tx_amp_po.pk + 0.5f) : 0U;
+    if (pk_w == s_d_lbl_apk_drawn && !scale_dirty) return;
+    s_d_lbl_apk_drawn = pk_w;
+    s_d_lbl_apk_scale_drawn = s_amp_led_high_mode;
+    uint16_t amb_w = high ? 420U : 360U;
+    uint16_t red_w = high ? 500U : 420U;
+    uint32_t pk_col = (pk_w > red_w) ? 0xFF3B30U : ((pk_w > amb_w) ? 0xFFD54FU : 0x00E676U);
+    lv_label_set_text_fmt(s_d_lbl_apk, "PK %u W", (unsigned)pk_w);
+    lv_obj_set_style_text_color(s_d_lbl_apk, lv_color_hex(pk_w > 0U ? pk_col : 0x90A4AEU), 0);
+}
+
 static void dual_amp_led_render(void)
 {
     bool high = (s_amp_led_high_mode != 0);
-    int amb_i = high ? 23 : 24;
-    int red_i = high ? 27 : 28;
+    led_zones_t zn_po = { (int16_t)(high ? 23 : 24), (int16_t)(high ? 27 : 28), 999,
+                          LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
 
-    int lit_po = dual_amp_po_watts_to_leds(s_amp_po_disp, high);
-    int pk_idx = (s_amp_pk_w > 2.0f) ? (dual_amp_po_watts_to_leds(s_amp_pk_w, high) - 1) : -1;
-    if (pk_idx >= AMP_PO_LEDS) pk_idx = AMP_PO_LEDS - 1;
+    int lit_po  = dual_amp_po_watts_to_leds(s_tx_amp_po.disp, high);
+    int pk_po   = (s_tx_amp_po.pk > 2.0f) ? (dual_amp_po_watts_to_leds(s_tx_amp_po.pk, high) - 1) : -1;
+    int lit_swr = (s_amp_swr_has_rf && s_tx_amp_swr.disp >= 100.0f)
+                      ? amp_mon_swr_to_leds(s_tx_amp_swr.disp) : 0;
+    int pk_swr  = (s_tx_amp_swr.pk > 100.5f) ? (amp_mon_swr_to_leds(s_tx_amp_swr.pk) - 1) : -1;
 
-    for (int i = 0; i < AMP_PO_LEDS; i++) {
-        if (!s_d_apo_leds[i]) continue;
-        uint8_t st;
-        if (pk_idx >= 0 && i == pk_idx && pk_idx >= lit_po) {
-            st = 2U; /* Cyan peak-hold LED ahead of active bar */
-        } else if (i < lit_po) {
-            st = 1U; /* Lit zone LED */
-        } else {
-            st = 0U; /* Pre-tinted dim slot */
-        }
-        if (st == s_d_apo_led_st[i]) continue;
-        s_d_apo_led_st[i] = st;
-
-        uint32_t col;
-        if (st == 2U) {
-            col = 0x00E5FF;
-        } else if (st == 1U) {
-            col = (i >= red_i) ? 0xFF3B30 : ((i >= amb_i) ? 0xFFD54F : 0x00E676);
-        } else {
-            col = (i >= red_i) ? 0x2A1012 : ((i >= amb_i) ? 0x29210C : 0x0C2418);
-        }
-        lv_obj_set_style_bg_color(s_d_apo_leds[i], lv_color_hex(col), 0);
-    }
-
-    int lit_swr = 0;
-    if (s_amp_swr_has_rf && s_amp_swr_disp >= 100.0f) {
-        lit_swr = (int)((s_amp_swr_disp - 100.0f) / 10.0f) + 1;
-        if (lit_swr < 1) lit_swr = 1;
-        if (lit_swr > AMP_SWR_LEDS) lit_swr = AMP_SWR_LEDS;
-    }
-
-    for (int i = 0; i < AMP_SWR_LEDS; i++) {
-        if (!s_d_aswr_leds[i]) continue;
-        uint8_t st = (i < lit_swr) ? 1U : 0U;
-        if (st == s_d_aswr_led_st[i]) continue;
-        s_d_aswr_led_st[i] = st;
-
-        uint32_t col;
-        if (st == 1U) {
-            col = (i >= 10) ? 0xFF3B30 : ((i >= 4) ? 0xFFD54F : 0x00E676);
-        } else {
-            col = (i >= 10) ? 0x2A1012 : ((i >= 4) ? 0x29210C : 0x0C2418);
-        }
-        lv_obj_set_style_bg_color(s_d_aswr_leds[i], lv_color_hex(col), 0);
-    }
+    ui_render_led_bar(s_d_apo_leds,  s_d_apo_led_st,  AMP_PO_LEDS,  lit_po,  pk_po,  &zn_po);
+    ui_render_led_bar(s_d_aswr_leds, s_d_aswr_led_st, AMP_SWR_LEDS, lit_swr, pk_swr, &k_zn_swr20);
+    dual_amp_render_pk_label();
 }
 
 static void dual_amp_apply_scale(bool high_mode)
@@ -7537,155 +7190,74 @@ static void dual_amp_apply_scale(bool high_mode)
     if (want == s_amp_led_high_mode) return;
     s_amp_led_high_mode = want;
 
-    if (s_d_lbl_apo_title) {
-        lv_label_set_text(s_d_lbl_apo_title,
-            high_mode ? "AMP OUTPUT (HIGH 0-550W)" : "AMP OUTPUT (LOW 0-450W)");
-    }
-
-    static const struct { uint16_t w; const char *txt; uint32_t col; } k_low[AMP_PO_TICKS] = {
-        {   0, "0",   0x00E676 },
-        { 100, "100", 0x00E676 },
-        { 200, "200", 0x00E676 },
-        { 300, "300", 0x00E676 },
-        { 360, "360", 0xFFD54F },
-        { 420, "420", 0xFF3B30 },
-        { 450, NULL,  0xFF3B30 },
-    };
-    static const struct { uint16_t w; const char *txt; uint32_t col; } k_high[AMP_PO_TICKS] = {
-        {   0, "0",   0x00E676 },
-        { 100, "100", 0x00E676 },
-        { 200, "200", 0x00E676 },
-        { 300, "300", 0x00E676 },
-        { 420, "420", 0xFFD54F },
-        { 500, "500", 0xFF3B30 },
-        { 550, NULL,  0xFF3B30 },
-    };
-    const uint16_t max_w = high_mode ? 550U : 450U;
-
-    for (int i = 0; i < AMP_PO_TICKS; i++) {
-        uint16_t w   = high_mode ? k_high[i].w   : k_low[i].w;
-        const char *t = high_mode ? k_high[i].txt : k_low[i].txt;
-        uint32_t col = high_mode ? k_high[i].col : k_low[i].col;
-        int tx = 21 + ((int)w * 447) / (int)max_w;
-        if (s_d_apo_ticks[i]) {
-            lv_obj_set_pos(s_d_apo_ticks[i], tx, 112);
-            lv_obj_set_style_bg_color(s_d_apo_ticks[i], lv_color_hex(col), 0);
-        }
-        if (i < AMP_PO_TICKS - 1 && s_d_apo_tlbls[i] && t) {
-            int lx = (i == 0) ? 20 : (tx - 17);
-            lv_label_set_text(s_d_apo_tlbls[i], t);
-            lv_obj_set_pos(s_d_apo_tlbls[i], lx, 119);
-            lv_obj_set_style_text_color(s_d_apo_tlbls[i], lv_color_hex(col), 0);
-        }
-    }
-
+    ui_apply_amp_po_scale(high_mode, 112, s_d_lbl_apo_title, s_d_apo_ticks, s_d_apo_tlbls);
     memset(s_d_apo_led_st, 0xFF, sizeof(s_d_apo_led_st));
     dual_amp_led_render();
 }
 
-static void dual_amp_led_reset(uint32_t now_ms)
+static void tx_bars_reset(uint32_t now_ms)
 {
-    s_amp_po_target = 0.0f;
-    s_amp_po_env = 0.0f;
-    s_amp_po_disp = 0.0f;
-    s_amp_pk_w = 0.0f;
-    s_amp_last_hw_pk_x10 = 0;
-    s_amp_po_hold_until_ms = now_ms;
-    s_amp_swr_target = 100.0f;
-    s_amp_swr_env = 100.0f;
-    s_amp_swr_disp = 100.0f;
-    s_amp_swr_has_rf = false;
-    s_amp_swr_hold_until_ms = now_ms;
-    s_amp_led_last_tick_ms = now_ms;
-    memset(s_d_apo_led_st, 0xFF, sizeof(s_d_apo_led_st));
+    led_bar_phys_reset(&s_tx_rad_po,  0.0f,   now_ms);
+    led_bar_phys_reset(&s_tx_rad_swr, 10.0f,  now_ms);
+    led_bar_phys_reset(&s_tx_rad_alc, 0.0f,   now_ms);
+    led_bar_phys_reset(&s_tx_amp_po,  0.0f,   now_ms);
+    led_bar_phys_reset(&s_tx_amp_swr, 100.0f, now_ms);
+    s_amp_last_hw_pk_x10    = 0;
+    s_rad_swr_has_rf        = false;
+    s_amp_swr_has_rf        = false;
+    s_tx_led_last_tick_ms   = now_ms;
+    s_d_lbl_apk_drawn       = 0xFFFFU;
+    s_d_lbl_apk_scale_drawn = -1;
+    radio_tx_led_invalidate();
+    memset(s_d_apo_led_st,  0xFF, sizeof(s_d_apo_led_st));
     memset(s_d_aswr_led_st, 0xFF, sizeof(s_d_aswr_led_st));
+    radio_tx_led_render();
     dual_amp_led_render();
 }
 
-static void dual_amp_led_tick(uint32_t now_ms)
+static void tx_bars_tick(uint32_t now_ms)
 {
     const cat_rig_state_t *rig_st = cat_engine_get_state();
     if (!rig_st || rig_st->trx_state != CAT_TRX_TX) {
-        /* Freeze meters cleanly during 2-second post-TX hold */
-        s_amp_led_last_tick_ms = now_ms;
+        /* Freeze TX Dashboard bars cleanly during 2-second post-TX hold */
+        s_tx_led_last_tick_ms = now_ms;
         return;
     }
 
-    uint32_t dt_ms = now_ms - s_amp_led_last_tick_ms;
+    uint32_t dt_ms = now_ms - s_tx_led_last_tick_ms;
     if (dt_ms < 16U) return;
-    s_amp_led_last_tick_ms = now_ms;
+    s_tx_led_last_tick_ms = now_ms;
     if (dt_ms > 100U) dt_ms = 100U;
     float dt = (float)dt_ms;
 
-    /* 1. Output PEP envelope hold + smooth exponential glide */
-    if (s_amp_po_target >= s_amp_po_env) {
-        s_amp_po_env = s_amp_po_target;
-        s_amp_po_hold_until_ms = now_ms + AMP_LED_PEP_HOLD_MS;
-    } else if ((int32_t)(now_ms - s_amp_po_hold_until_ms) >= 0) {
-        float a_env = 1.0f - expf(-dt / AMP_LED_PEP_DEC_MS);
-        s_amp_po_env += (s_amp_po_target - s_amp_po_env) * a_env;
-        if (fabsf(s_amp_po_env - s_amp_po_target) < 0.8f) {
-            s_amp_po_env = s_amp_po_target;
+    /* Radio bars (Radio-Only and Dual-Stack Left Column) */
+    led_bar_phys_step(&s_tx_rad_po, now_ms, dt, AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.12f);
+    led_bar_phys_step_peak(&s_tx_rad_po, s_tx_rad_po.disp, now_ms, dt, 0.12f);
+
+    led_bar_phys_step(&s_tx_rad_swr, now_ms, dt,
+                      s_rad_swr_has_rf ? AM_SWR_HOLD_MS : 0U, AM_SWR_ATK_MS, AM_SWR_DEC_MS, 0.05f);
+    if (s_tx_rad_po.disp <= 0.5f && s_tx_rad_po.target <= 0.5f && s_tx_rad_swr.disp <= 10.05f) {
+        s_rad_swr_has_rf = false;
+    }
+    led_bar_phys_step_peak(&s_tx_rad_swr, s_rad_swr_has_rf ? s_tx_rad_swr.disp : 10.0f, now_ms, dt, 0.05f);
+
+    led_bar_phys_step(&s_tx_rad_alc, now_ms, dt, AM_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.5f);
+    led_bar_phys_step_peak(&s_tx_rad_alc, s_tx_rad_alc.disp, now_ms, dt, 0.5f);
+    radio_tx_led_render();
+
+    /* Dual-Stack Right Column (Linear Amp) */
+    if (s_tx_dual_cont && !lv_obj_has_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN)) {
+        led_bar_phys_step(&s_tx_amp_po, now_ms, dt, AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+        led_bar_phys_step_peak(&s_tx_amp_po, s_tx_amp_po.disp, now_ms, dt, 0.5f);
+
+        led_bar_phys_step(&s_tx_amp_swr, now_ms, dt,
+                          s_amp_swr_has_rf ? AM_SWR_HOLD_MS : 0U, AM_SWR_ATK_MS, AM_SWR_DEC_MS, 0.4f);
+        if (s_tx_amp_po.disp <= 1.0f && s_tx_amp_po.target <= 1.0f && s_tx_amp_swr.disp <= 100.5f) {
+            s_amp_swr_has_rf = false;
         }
+        led_bar_phys_step_peak(&s_tx_amp_swr, s_amp_swr_has_rf ? s_tx_amp_swr.disp : 100.0f, now_ms, dt, 0.4f);
+        dual_amp_led_render();
     }
-
-    float tau_po = (s_amp_po_env > s_amp_po_disp) ? AMP_LED_PEP_ATK_MS : AMP_LED_PEP_DEC_MS;
-    float a_po = 1.0f - expf(-dt / tau_po);
-    s_amp_po_disp += (s_amp_po_env - s_amp_po_disp) * a_po;
-    if (fabsf(s_amp_po_disp - s_amp_po_env) < 0.5f) {
-        s_amp_po_disp = s_amp_po_env;
-    }
-
-    /* 2. SWR smooth hold + glide */
-    if (s_amp_swr_target >= s_amp_swr_env) {
-        s_amp_swr_env = s_amp_swr_target;
-        if (s_amp_swr_has_rf) {
-            s_amp_swr_hold_until_ms = now_ms + AMP_SWR_HOLD_MS;
-        }
-    } else if ((int32_t)(now_ms - s_amp_swr_hold_until_ms) >= 0) {
-        float a_senv = 1.0f - expf(-dt / AMP_SWR_DEC_MS);
-        s_amp_swr_env += (s_amp_swr_target - s_amp_swr_env) * a_senv;
-        if (fabsf(s_amp_swr_env - s_amp_swr_target) < 0.5f) {
-            s_amp_swr_env = s_amp_swr_target;
-        }
-    }
-
-    float tau_swr = (s_amp_swr_env > s_amp_swr_disp) ? AMP_SWR_ATK_MS : AMP_SWR_DEC_MS;
-    float a_swr = 1.0f - expf(-dt / tau_swr);
-    s_amp_swr_disp += (s_amp_swr_env - s_amp_swr_disp) * a_swr;
-    if (fabsf(s_amp_swr_disp - s_amp_swr_env) < 0.4f) {
-        s_amp_swr_disp = s_amp_swr_env;
-    }
-    if (s_amp_po_disp <= 1.0f && s_amp_po_target <= 1.0f && s_amp_swr_disp <= 100.5f) {
-        s_amp_swr_has_rf = false;
-    }
-
-    dual_amp_led_render();
-}
-
-/* Logarithmic Input Power (1-40W across 40 LEDs; expands 1-20W, compresses 20-40W) */
-static int amp_mon_in_watts_to_leds(float watts)
-{
-    if (watts <= 0.4f) return 0;
-    if (watts > 40.0f) watts = 40.0f;
-    static const float k_denom = 1.79175947f; /* ln(1 + 40 / 8) = ln(6) */
-    int lit = (int)((40.0f * logf(1.0f + watts / 8.0f)) / k_denom + 0.5f);
-    if (lit < 1) lit = 1;
-    if (lit > AM_IN_LEDS) lit = AM_IN_LEDS;
-    if (watts <= 20.0f && lit > 28)       lit = 28;
-    else if (watts > 20.0f && lit <= 28)  lit = 29;
-    if (watts < 30.0f && lit > 34)        lit = 34;
-    else if (watts >= 30.0f && lit <= 34) lit = 35;
-    return lit;
-}
-
-static int amp_mon_swr_to_leds(float swr_x100)
-{
-    if (swr_x100 < 100.0f) return 0;
-    int lit = (int)((swr_x100 - 100.0f) / 10.0f) + 1;
-    if (lit < 1) lit = 1;
-    if (lit > AMP_SWR_LEDS) lit = AMP_SWR_LEDS;
-    return lit;
 }
 
 static int amp_mon_idd_to_leds(float amps)
@@ -7702,65 +7274,22 @@ static int amp_mon_idd_to_leds(float amps)
 static void amp_mon_led_render_all(void)
 {
     bool high = (s_am_scale_high_mode != 0);
-    int amb_i = high ? 23 : 24;
-    int red_i = high ? 27 : 28;
+    led_zones_t zn_po = { (int16_t)(high ? 23 : 24), (int16_t)(high ? 27 : 28), 999,
+                          LED_Z_GREEN, LED_Z_AMBER, LED_Z_RED, LED_Z_RED };
 
-    /* 1. AMP OUTPUT (30 LEDs + zone-colored peak pip) */
-    int lit_po = dual_amp_po_watts_to_leds(s_am_po_disp, high);
-    int pk_po  = (s_am_po_pk > 2.0f) ? (dual_amp_po_watts_to_leds(s_am_po_pk, high) - 1) : -1;
-    if (pk_po >= AMP_PO_LEDS) pk_po = AMP_PO_LEDS - 1;
-    for (int i = 0; i < AMP_PO_LEDS; i++) {
-        if (!s_am_apo_leds[i]) continue;
-        uint8_t on = (i < lit_po || (pk_po >= 0 && i == pk_po)) ? 1U : 0U;
-        if (on == s_am_apo_led_st[i]) continue;
-        s_am_apo_led_st[i] = on;
-        uint32_t col = on ? ((i >= red_i) ? 0xFF3B30U : ((i >= amb_i) ? 0xFFD54FU : 0x00E676U))
-                          : ((i >= red_i) ? 0x2A1012U : ((i >= amb_i) ? 0x29210CU : 0x0C2418U));
-        lv_obj_set_style_bg_color(s_am_apo_leds[i], lv_color_hex(col), 0);
-    }
+    int lit_po  = dual_amp_po_watts_to_leds(s_am_po.disp, high);
+    int pk_po   = (s_am_po.pk > 2.0f) ? (dual_amp_po_watts_to_leds(s_am_po.pk, high) - 1) : -1;
+    int lit_swr = (s_am_swr_has_rf && s_am_swr.disp >= 100.0f) ? amp_mon_swr_to_leds(s_am_swr.disp) : 0;
+    int pk_swr  = (s_am_swr.pk > 100.5f) ? (amp_mon_swr_to_leds(s_am_swr.pk) - 1) : -1;
+    int lit_in  = amp_mon_in_watts_to_leds(s_am_in.disp);
+    int pk_in   = (s_am_in.pk > 0.4f) ? (amp_mon_in_watts_to_leds(s_am_in.pk) - 1) : -1;
+    int lit_idd = amp_mon_idd_to_leds(s_am_idd.disp);
+    int pk_idd  = (s_am_idd.pk > 0.05f) ? (amp_mon_idd_to_leds(s_am_idd.pk) - 1) : -1;
 
-    /* 2. AMP SWR (20 LEDs + zone-colored peak pip) */
-    int lit_swr = (s_am_swr_has_rf && s_am_swr_disp >= 100.0f) ? amp_mon_swr_to_leds(s_am_swr_disp) : 0;
-    int pk_swr  = (s_am_swr_pk > 100.5f) ? (amp_mon_swr_to_leds(s_am_swr_pk) - 1) : -1;
-    if (pk_swr >= AMP_SWR_LEDS) pk_swr = AMP_SWR_LEDS - 1;
-    for (int i = 0; i < AMP_SWR_LEDS; i++) {
-        if (!s_am_aswr_leds[i]) continue;
-        uint8_t on = (i < lit_swr || (pk_swr >= 0 && i == pk_swr)) ? 1U : 0U;
-        if (on == s_am_aswr_led_st[i]) continue;
-        s_am_aswr_led_st[i] = on;
-        uint32_t col = on ? ((i >= 10) ? 0xFF3B30U : ((i >= 4) ? 0xFFD54FU : 0x00E676U))
-                          : ((i >= 10) ? 0x2A1012U : ((i >= 4) ? 0x29210CU : 0x0C2418U));
-        lv_obj_set_style_bg_color(s_am_aswr_leds[i], lv_color_hex(col), 0);
-    }
-
-    /* 3. INPUT POWER (40 log LEDs + zone-colored peak pip) */
-    int lit_in = amp_mon_in_watts_to_leds(s_am_in_disp);
-    int pk_in  = (s_am_in_pk > 0.4f) ? (amp_mon_in_watts_to_leds(s_am_in_pk) - 1) : -1;
-    if (pk_in >= AM_IN_LEDS) pk_in = AM_IN_LEDS - 1;
-    for (int i = 0; i < AM_IN_LEDS; i++) {
-        if (!s_am_in_leds[i]) continue;
-        uint8_t on = (i < lit_in || (pk_in >= 0 && i == pk_in)) ? 1U : 0U;
-        if (on == s_am_in_led_st[i]) continue;
-        s_am_in_led_st[i] = on;
-        uint32_t col = on ? ((i >= 34) ? 0xFF3B30U : ((i >= 28) ? 0xFFD54FU : 0x00E676U))
-                          : ((i >= 34) ? 0x2A1012U : ((i >= 28) ? 0x29210CU : 0x0C2418U));
-        lv_obj_set_style_bg_color(s_am_in_leds[i], lv_color_hex(col), 0);
-    }
-
-    /* 4. IDD CURRENT (30 LEDs, 0.1-6.0A + zone-colored peak pip) */
-    int lit_idd = amp_mon_idd_to_leds(s_am_idd_disp);
-    int pk_idd  = (s_am_idd_pk > 0.05f) ? (amp_mon_idd_to_leds(s_am_idd_pk) - 1) : -1;
-    if (pk_idd >= AM_IDD_LEDS) pk_idd = AM_IDD_LEDS - 1;
-    for (int i = 0; i < AM_IDD_LEDS; i++) {
-        if (!s_am_idd_leds[i]) continue;
-        uint8_t on = (i < lit_idd || (pk_idd >= 0 && i == pk_idd)) ? 1U : 0U;
-        if (on == s_am_idd_led_st[i]) continue;
-        s_am_idd_led_st[i] = on;
-        bool is_r = (i >= 22);
-        uint32_t col = on ? (is_r ? 0xFF3B30U : 0x00E676U)
-                          : (is_r ? 0x2A1012U : 0x0C2418U);
-        lv_obj_set_style_bg_color(s_am_idd_leds[i], lv_color_hex(col), 0);
-    }
+    ui_render_led_bar(s_am_apo_leds,  s_am_apo_led_st,  AMP_PO_LEDS,  lit_po,  pk_po,  &zn_po);
+    ui_render_led_bar(s_am_aswr_leds, s_am_aswr_led_st, AMP_SWR_LEDS, lit_swr, pk_swr, &k_zn_swr20);
+    ui_render_led_bar(s_am_in_leds,   s_am_in_led_st,   AM_IN_LEDS,   lit_in,  pk_in,  &k_zn_am_in);
+    ui_render_led_bar(s_am_idd_leds,  s_am_idd_led_st,  AM_IDD_LEDS,  lit_idd, pk_idd, &k_zn_am_idd);
 
     /* 5. VOLTAGE (30 LEDs, 30-60V; LOW green 40-45V, HIGH green 50-55V) */
     {
@@ -7779,16 +7308,9 @@ static void amp_mon_led_render_all(void)
             if (volts <= v_hi && lit_v > g_hi + 1)      lit_v = g_hi + 1;
             else if (volts > v_hi && lit_v <= g_hi + 1) lit_v = g_hi + 2;
         }
-        for (int i = 0; i < AM_VOLT_LEDS; i++) {
-            if (!s_am_volt_leds[i]) continue;
-            uint8_t on = (i < lit_v) ? 1U : 0U;
-            if (on == s_am_volt_led_st[i]) continue;
-            s_am_volt_led_st[i] = on;
-            bool is_g = (i >= g_lo && i <= g_hi);
-            uint32_t col = on ? (is_g ? 0x00E676U : 0xFFD54FU)
-                              : (is_g ? 0x0C2418U : 0x29210CU);
-            lv_obj_set_style_bg_color(s_am_volt_leds[i], lv_color_hex(col), 0);
-        }
+        led_zones_t zn_v = { (int16_t)g_lo, (int16_t)(g_hi + 1), 999,
+                             LED_Z_AMBER, LED_Z_GREEN, LED_Z_AMBER, LED_Z_AMBER };
+        ui_render_led_bar(s_am_volt_leds, s_am_volt_led_st, AM_VOLT_LEDS, lit_v, -1, &zn_v);
     }
 
     /* 6. TEMPERATURE (40 LEDs, 20-60 C) */
@@ -7806,16 +7328,7 @@ static void amp_mon_led_render_all(void)
             if (tc <= 45.0f && lit_t > 25)       lit_t = 25;
             else if (tc > 45.0f && lit_t <= 25)  lit_t = 26;
         }
-        for (int i = 0; i < AM_TEMP_LEDS; i++) {
-            if (!s_am_temp_leds[i]) continue;
-            uint8_t on = (i < lit_t) ? 1U : 0U;
-            if (on == s_am_temp_led_st[i]) continue;
-            s_am_temp_led_st[i] = on;
-            uint32_t col;
-            if (on) col = (i >= 25) ? 0xFF3B30U : ((i >= 20) ? 0xFFD54FU : ((i >= 10) ? 0x00E676U : 0x42A5F5U));
-            else    col = (i >= 25) ? 0x2A1012U : ((i >= 20) ? 0x29210CU : ((i >= 10) ? 0x0C2418U : 0x0E1F33U));
-            lv_obj_set_style_bg_color(s_am_temp_leds[i], lv_color_hex(col), 0);
-        }
+        ui_render_led_bar(s_am_temp_leds, s_am_temp_led_st, AM_TEMP_LEDS, lit_t, -1, &k_zn_am_tmp);
     }
 
     /* 7. FAN (25 LEDs, 0-100%) */
@@ -7835,16 +7348,7 @@ static void amp_mon_led_render_all(void)
             if (fan <= 70.0f && lit_f > 18)      lit_f = 18;
             else if (fan > 70.0f && lit_f <= 18) lit_f = 19;
         }
-        for (int i = 0; i < AM_FAN_LEDS; i++) {
-            if (!s_am_fan_leds[i]) continue;
-            uint8_t on = (i < lit_f) ? 1U : 0U;
-            if (on == s_am_fan_led_st[i]) continue;
-            s_am_fan_led_st[i] = on;
-            uint32_t col;
-            if (on) col = (i >= 18) ? 0xFF3B30U : ((i >= 15) ? 0xFFD54FU : ((i >= 8) ? 0x00E676U : 0x42A5F5U));
-            else    col = (i >= 18) ? 0x2A1012U : ((i >= 15) ? 0x29210CU : ((i >= 8) ? 0x0C2418U : 0x0E1F33U));
-            lv_obj_set_style_bg_color(s_am_fan_leds[i], lv_color_hex(col), 0);
-        }
+        ui_render_led_bar(s_am_fan_leds, s_am_fan_led_st, AM_FAN_LEDS, lit_f, -1, &k_zn_am_fan);
     }
 }
 
@@ -7854,38 +7358,7 @@ static void amp_mon_apply_scale(bool high_mode)
     if (want == s_am_scale_high_mode) return;
     s_am_scale_high_mode = want;
 
-    if (s_am_lbl_apo_title) {
-        lv_label_set_text(s_am_lbl_apo_title,
-            high_mode ? "AMP OUTPUT (HIGH 0-550W)" : "AMP OUTPUT (LOW 0-450W)");
-    }
-
-    static const struct { uint16_t w; const char *txt; uint32_t col; } k_low[AMP_PO_TICKS] = {
-        {   0, "0",   0x00E676 }, { 100, "100", 0x00E676 }, { 200, "200", 0x00E676 },
-        { 300, "300", 0x00E676 }, { 360, "360", 0xFFD54F }, { 420, "420", 0xFF3B30 },
-        { 450, NULL,  0xFF3B30 },
-    };
-    static const struct { uint16_t w; const char *txt; uint32_t col; } k_high[AMP_PO_TICKS] = {
-        {   0, "0",   0x00E676 }, { 100, "100", 0x00E676 }, { 200, "200", 0x00E676 },
-        { 300, "300", 0x00E676 }, { 420, "420", 0xFFD54F }, { 500, "500", 0xFF3B30 },
-        { 550, NULL,  0xFF3B30 },
-    };
-    const uint16_t max_w = high_mode ? 550U : 450U;
-    for (int i = 0; i < AMP_PO_TICKS; i++) {
-        uint16_t w    = high_mode ? k_high[i].w   : k_low[i].w;
-        const char *t = high_mode ? k_high[i].txt : k_low[i].txt;
-        uint32_t col  = high_mode ? k_high[i].col : k_low[i].col;
-        int tx = 21 + ((int)w * 447) / (int)max_w;
-        if (s_am_apo_ticks[i]) {
-            lv_obj_set_pos(s_am_apo_ticks[i], tx, 118);
-            lv_obj_set_style_bg_color(s_am_apo_ticks[i], lv_color_hex(col), 0);
-        }
-        if (i < AMP_PO_TICKS - 1 && s_am_apo_tlbls[i] && t) {
-            int lx = (i == 0) ? 20 : (tx - 17);
-            lv_label_set_text(s_am_apo_tlbls[i], t);
-            lv_obj_set_pos(s_am_apo_tlbls[i], lx, 125);
-            lv_obj_set_style_text_color(s_am_apo_tlbls[i], lv_color_hex(col), 0);
-        }
-    }
+    ui_apply_amp_po_scale(high_mode, 118, s_am_lbl_apo_title, s_am_apo_ticks, s_am_apo_tlbls);
 
     /* Recolor Voltage ticks to highlight active LOW (40-45V) or HIGH (50-55V) green band */
     static const uint16_t k_v_vals[AM_VOLT_TICKS] = { 30, 40, 45, 50, 55, 60 };
@@ -7936,15 +7409,7 @@ static void amp_mon_render_vitals(const amp_status_t *st, uint32_t now_ms)
     /* 1. IDD CURRENT (0.1-6.0A; 60 FPS envelope + 2s zone-colored peak pip) */
     {
         float amps = (float)st->psu_amps_x10 * 0.1f;
-        s_am_idd_target = amps;
-        if (amps >= s_am_idd_env) {
-            s_am_idd_env = amps;
-            s_am_idd_hold_until_ms = now_ms + AM_IDD_HOLD_MS;
-        }
-        if (amps >= s_am_idd_pk) {
-            s_am_idd_pk = amps;
-            s_am_idd_pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
-        }
+        led_bar_phys_kick(&s_am_idd, amps, amps, AM_IDD_HOLD_MS, now_ms);
         if (s_am_lbl_idd) {
             uint32_t acol = (amps >= 4.5f) ? 0xFF3B30U : 0x00E676U;
             lv_label_set_text_fmt(s_am_lbl_idd, "%u.%u A",
@@ -8018,7 +7483,7 @@ static void amp_mon_render_rf_labels(uint16_t po_in, uint16_t swr_in,
         lv_obj_set_style_text_color(s_am_lbl_apo, lv_color_hex(apo_col), 0);
     }
 
-    uint16_t pk_w = (s_am_po_pk > 0.5f) ? (uint16_t)(s_am_po_pk + 0.5f) : 0U;
+    uint16_t pk_w = (s_am_po.pk > 0.5f) ? (uint16_t)(s_am_po.pk + 0.5f) : 0U;
     if (s_am_lbl_apk && (pk_w != s_am_lbl_apk_drawn || scale_dirty)) {
         s_am_lbl_apk_drawn = pk_w;
         uint32_t pk_col = (pk_w > red_w) ? 0xFF3B30U : ((pk_w > amb_w) ? 0xFFD54FU : 0x00E676U);
@@ -8076,43 +7541,19 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
     }
     s_am_last_hw_pk_x10 = st->out_fwd_peak_x10;
 
-    s_am_po_target = out_w_f;
-    if (kick_w_f >= s_am_po_env) {
-        s_am_po_env = kick_w_f;
-        s_am_po_hold_until_ms = now_ms + AM_PO_HOLD_MS;
-    }
-    if (kick_w_f >= s_am_po_pk) {
-        s_am_po_pk = kick_w_f;
-        s_am_po_pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
-    }
+    led_bar_phys_kick(&s_am_po, out_w_f, kick_w_f, AM_PO_HOLD_MS, now_ms);
 
     uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
     if (st->out_fwd_x10 > 0U) {
         s_am_swr_has_rf = true;
         float swr_f = (swr > 300U) ? 300.0f : (float)swr;
-        s_am_swr_target = swr_f;
-        if (swr_f >= s_am_swr_env) {
-            s_am_swr_env = swr_f;
-            s_am_swr_hold_until_ms = now_ms + AM_SWR_HOLD_MS;
-        }
-        if (swr_f >= s_am_swr_pk) {
-            s_am_swr_pk = swr_f;
-            s_am_swr_pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
-        }
+        led_bar_phys_kick(&s_am_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
     } else {
-        s_am_swr_target = 100.0f;
+        s_am_swr.target = 100.0f;
     }
 
     float in_w_f = (float)st->in_fwd_x10 * 0.1f;
-    s_am_in_target = in_w_f;
-    if (in_w_f >= s_am_in_env) {
-        s_am_in_env = in_w_f;
-        s_am_in_hold_until_ms = now_ms + AM_IN_HOLD_MS;
-    }
-    if (in_w_f >= s_am_in_pk) {
-        s_am_in_pk = in_w_f;
-        s_am_in_pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
-    }
+    led_bar_phys_kick(&s_am_in, in_w_f, in_w_f, AM_IN_HOLD_MS, now_ms);
 
     s_am_txt_po_raw  = out_w;
     s_am_txt_swr_raw = (st->out_fwd_x10 > 0U) ? swr : 100U;
@@ -8121,34 +7562,6 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
 
     amp_mon_render_rf_labels(kick_w, s_am_txt_swr_raw, s_am_txt_rev_raw, s_am_txt_in_raw, now_ms);
     amp_mon_led_render_all();
-}
-
-static void amp_mon_step_bar(float target, float *env, float *disp,
-                             uint32_t *hold_until_ms, uint32_t now_ms, float dt,
-                             uint32_t hold_ms, float atk_ms, float dec_ms, float eps)
-{
-    if (target >= *env) {
-        *env = target;
-        *hold_until_ms = now_ms + hold_ms;
-    } else if ((int32_t)(now_ms - *hold_until_ms) >= 0) {
-        *env += (target - *env) * (1.0f - expf(-dt / dec_ms));
-        if (fabsf(*env - target) < eps) *env = target;
-    }
-    float tau = (*env > *disp) ? atk_ms : AM_DISP_GLIDE_MS;
-    *disp += (*env - *disp) * (1.0f - expf(-dt / tau));
-    if (fabsf(*disp - *env) < eps) *disp = *env;
-}
-
-static void amp_mon_step_peak(float floor_val, float *pk, uint32_t *pk_until_ms,
-                              uint32_t now_ms, float dt, float eps)
-{
-    if (floor_val >= *pk) {
-        *pk = floor_val;
-        *pk_until_ms = now_ms + AM_PEAK_HOLD_MS;
-    } else if ((int32_t)(now_ms - *pk_until_ms) >= 0) {
-        *pk += (floor_val - *pk) * (1.0f - expf(-dt / AM_PEAK_DEC_MS));
-        if (fabsf(*pk - floor_val) < eps) *pk = floor_val;
-    }
 }
 
 static void amp_mon_tick(uint32_t now_ms)
@@ -8160,39 +7573,24 @@ static void amp_mon_tick(uint32_t now_ms)
     float dt = (float)dt_ms;
 
     /* 1. AMP OUTPUT */
-    amp_mon_step_bar(s_am_po_target, &s_am_po_env, &s_am_po_disp,
-                     &s_am_po_hold_until_ms, now_ms, dt,
-                     AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
-    amp_mon_step_peak(s_am_po_disp, &s_am_po_pk, &s_am_po_pk_until_ms, now_ms, dt, 0.5f);
+    led_bar_phys_step(&s_am_po, now_ms, dt, AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+    led_bar_phys_step_peak(&s_am_po, s_am_po.disp, now_ms, dt, 0.5f);
 
     /* 2. AMP SWR */
-    if (s_am_swr_target >= s_am_swr_env) {
-        s_am_swr_env = s_am_swr_target;
-        if (s_am_swr_has_rf) s_am_swr_hold_until_ms = now_ms + AM_SWR_HOLD_MS;
-    } else if ((int32_t)(now_ms - s_am_swr_hold_until_ms) >= 0) {
-        s_am_swr_env += (s_am_swr_target - s_am_swr_env) * (1.0f - expf(-dt / AM_SWR_DEC_MS));
-        if (fabsf(s_am_swr_env - s_am_swr_target) < 0.4f) s_am_swr_env = s_am_swr_target;
-    }
-    float tau_swr = (s_am_swr_env > s_am_swr_disp) ? AM_SWR_ATK_MS : AM_DISP_GLIDE_MS;
-    s_am_swr_disp += (s_am_swr_env - s_am_swr_disp) * (1.0f - expf(-dt / tau_swr));
-    if (fabsf(s_am_swr_disp - s_am_swr_env) < 0.4f) s_am_swr_disp = s_am_swr_env;
-    if (s_am_po_disp <= 1.0f && s_am_po_target <= 1.0f && s_am_swr_disp <= 100.5f) {
+    led_bar_phys_step(&s_am_swr, now_ms, dt,
+                      s_am_swr_has_rf ? AM_SWR_HOLD_MS : 0U, AM_SWR_ATK_MS, AM_SWR_DEC_MS, 0.4f);
+    if (s_am_po.disp <= 1.0f && s_am_po.target <= 1.0f && s_am_swr.disp <= 100.5f) {
         s_am_swr_has_rf = false;
     }
-    amp_mon_step_peak(s_am_swr_has_rf ? s_am_swr_disp : 100.0f,
-                      &s_am_swr_pk, &s_am_swr_pk_until_ms, now_ms, dt, 0.4f);
+    led_bar_phys_step_peak(&s_am_swr, s_am_swr_has_rf ? s_am_swr.disp : 100.0f, now_ms, dt, 0.4f);
 
     /* 3. INPUT POWER */
-    amp_mon_step_bar(s_am_in_target, &s_am_in_env, &s_am_in_disp,
-                     &s_am_in_hold_until_ms, now_ms, dt,
-                     AM_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
-    amp_mon_step_peak(s_am_in_disp, &s_am_in_pk, &s_am_in_pk_until_ms, now_ms, dt, 0.12f);
+    led_bar_phys_step(&s_am_in, now_ms, dt, AM_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
+    led_bar_phys_step_peak(&s_am_in, s_am_in.disp, now_ms, dt, 0.12f);
 
     /* 4. IDD CURRENT */
-    amp_mon_step_bar(s_am_idd_target, &s_am_idd_env, &s_am_idd_disp,
-                     &s_am_idd_hold_until_ms, now_ms, dt,
-                     AM_IDD_HOLD_MS, AM_IDD_ATK_MS, AM_IDD_DEC_MS, 0.03f);
-    amp_mon_step_peak(s_am_idd_disp, &s_am_idd_pk, &s_am_idd_pk_until_ms, now_ms, dt, 0.03f);
+    led_bar_phys_step(&s_am_idd, now_ms, dt, AM_IDD_HOLD_MS, AM_IDD_ATK_MS, AM_IDD_DEC_MS, 0.03f);
+    led_bar_phys_step_peak(&s_am_idd, s_am_idd.disp, now_ms, dt, 0.03f);
 
     /* 5. FAN, TEMPERATURE, VOLTAGE smooth glide */
     float a_v = 1.0f - expf(-dt / AM_VOLT_GLIDE_MS);
@@ -8239,24 +7637,17 @@ static void set_amp_mon_overlay(bool open)
         uint32_t now_ms = lv_tick_get();
         const amp_status_t *ast = amp_client_get_status();
 
-        s_am_po_target = 0.0f; s_am_po_env = 0.0f; s_am_po_disp = 0.0f;
-        s_am_po_pk = 0.0f; s_am_po_pk_until_ms = now_ms;
-        s_am_last_hw_pk_x10 = 0; s_am_po_hold_until_ms = now_ms;
-
-        s_am_swr_target = 100.0f; s_am_swr_env = 100.0f; s_am_swr_disp = 100.0f;
-        s_am_swr_pk = 100.0f; s_am_swr_pk_until_ms = now_ms;
-        s_am_swr_has_rf = false; s_am_swr_hold_until_ms = now_ms;
-
-        s_am_in_target = 0.0f; s_am_in_env = 0.0f; s_am_in_disp = 0.0f;
-        s_am_in_pk = 0.0f; s_am_in_pk_until_ms = now_ms;
-        s_am_in_hold_until_ms = now_ms;
+        led_bar_phys_reset(&s_am_po,  0.0f,   now_ms);
+        led_bar_phys_reset(&s_am_swr, 100.0f, now_ms);
+        led_bar_phys_reset(&s_am_in,  0.0f,   now_ms);
+        s_am_last_hw_pk_x10 = 0;
+        s_am_swr_has_rf = false;
 
         float cur_a = ast ? ((float)ast->psu_amps_x10 * 0.1f) : 0.0f;
         float cur_v = ast ? ((float)ast->psu_volts_x10 * 0.1f) : 0.0f;
         float cur_t = ast ? ((float)ast->temp_c_x10 * 0.1f) : 0.0f;
         float cur_f = ast ? (float)((ast->fan_pct > 100U) ? 100U : ast->fan_pct) : 0.0f;
-        s_am_idd_target = cur_a; s_am_idd_env = cur_a; s_am_idd_disp = cur_a;
-        s_am_idd_pk = cur_a; s_am_idd_pk_until_ms = now_ms; s_am_idd_hold_until_ms = now_ms;
+        led_bar_phys_reset(&s_am_idd, cur_a, now_ms);
         s_am_volt_target = cur_v; s_am_volt_disp = cur_v;
         s_am_temp_target = cur_t; s_am_temp_disp = cur_t;
         s_am_fan_target  = cur_f; s_am_fan_disp  = cur_f;
@@ -8299,47 +7690,6 @@ static void set_amp_mon_overlay(bool open)
     ui_panel_update_amp_state(amp_client_get_status());
 }
 
-static lv_obj_t *amp_mon_make_track(lv_obj_t *parent, int x, int y, int w, int h)
-{
-    lv_obj_t *trk = lv_obj_create(parent);
-    lv_obj_set_size(trk, w, h);
-    lv_obj_set_pos(trk, x, y);
-    lv_obj_set_style_bg_color(trk, lv_color_hex(0x080B10), 0);
-    lv_obj_set_style_border_color(trk, lv_color_hex(0x1E293B), 0);
-    lv_obj_set_style_border_width(trk, 1, 0);
-    lv_obj_set_style_radius(trk, 6, 0);
-    lv_obj_set_style_pad_all(trk, 0, 0);
-    lv_obj_remove_flag(trk, LV_OBJ_FLAG_SCROLLABLE);
-    return trk;
-}
-
-static void amp_mon_add_tick(lv_obj_t *parent, int tx, int ty, int tw, int th,
-                             const char *txt, int lx, int ly, int lw,
-                             lv_text_align_t align, uint32_t col,
-                             lv_obj_t **out_tk, lv_obj_t **out_lb)
-{
-    lv_obj_t *tk = lv_obj_create(parent);
-    lv_obj_set_size(tk, tw, th);
-    lv_obj_set_pos(tk, tx, ty);
-    lv_obj_set_style_bg_color(tk, lv_color_hex(col), 0);
-    lv_obj_set_style_border_width(tk, 0, 0);
-    lv_obj_set_style_radius(tk, 0, 0);
-    lv_obj_set_style_pad_all(tk, 0, 0);
-    lv_obj_remove_flag(tk, LV_OBJ_FLAG_SCROLLABLE);
-    if (out_tk) *out_tk = tk;
-
-    if (txt) {
-        lv_obj_t *lb = lv_label_create(parent);
-        lv_label_set_text(lb, txt);
-        lv_obj_set_width(lb, lw);
-        lv_obj_set_style_text_align(lb, align, 0);
-        lv_obj_set_style_text_font(lb, UI_FONT_14, 0);
-        lv_obj_set_style_text_color(lb, lv_color_hex(col), 0);
-        lv_obj_set_pos(lb, lx, ly);
-        if (out_lb) *out_lb = lb;
-    }
-}
-
 static void build_amp_mon_overlay(lv_obj_t *scr)
 {
     s_amp_mon_cont = lv_obj_create(scr);
@@ -8352,21 +7702,8 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     lv_obj_add_flag(s_amp_mon_cont, LV_OBJ_FLAG_HIDDEN);
 
     /* LEFT COLUMN: RF METERING (AMP OUTPUT, SWR, LOG INPUT POWER) */
-    s_amp_mon_col_l = lv_obj_create(s_amp_mon_cont);
-    lv_obj_set_size(s_amp_mon_col_l, 494, 470);
-    lv_obj_set_pos(s_amp_mon_col_l, 0, 2);
-    lv_obj_set_style_bg_color(s_amp_mon_col_l, lv_color_hex(0x141A24), 0);
-    lv_obj_set_style_border_color(s_amp_mon_col_l, lv_color_hex(0x283548), 0);
-    lv_obj_set_style_border_width(s_amp_mon_col_l, 2, 0);
-    lv_obj_set_style_radius(s_amp_mon_col_l, 12, 0);
-    lv_obj_set_style_pad_all(s_amp_mon_col_l, 0, 0);
-    lv_obj_remove_flag(s_amp_mon_col_l, LV_OBJ_FLAG_SCROLLABLE);
-
-    s_amp_mon_lbl_hdr = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(s_amp_mon_lbl_hdr, "LINEAR  VENTURE 500/H");
-    lv_obj_set_style_text_color(s_amp_mon_lbl_hdr, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_amp_mon_lbl_hdr, UI_FONT_18, 0);
-    lv_obj_set_pos(s_amp_mon_lbl_hdr, 20, 12);
+    s_amp_mon_col_l = ui_make_meter_col(s_amp_mon_cont, 0, 2, 470, 2, 0x283548U,
+                                        "LINEAR  VENTURE 500/H", 0x00E676U, &s_amp_mon_lbl_hdr);
 
     s_amp_mon_lbl_st = lv_label_create(s_amp_mon_col_l);
     lv_label_set_text(s_amp_mon_lbl_st, "OFFLINE");
@@ -8375,152 +7712,41 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     lv_obj_align(s_amp_mon_lbl_st, LV_ALIGN_TOP_RIGHT, -20, 15);
 
     /* L1: AMP OUTPUT (30 LEDs, LOW 0-450W / HIGH 0-550W) */
-    s_am_lbl_apo_title = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(s_am_lbl_apo_title, "AMP OUTPUT (HIGH 0-550W)");
-    lv_obj_set_style_text_color(s_am_lbl_apo_title, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(s_am_lbl_apo_title, UI_FONT_14, 0);
-    lv_obj_set_pos(s_am_lbl_apo_title, 20, 56);
-
+    ui_add_bar_header(s_amp_mon_col_l, "AMP OUTPUT (HIGH 0-550W)", 56, "0 W", 0x00E676U, UI_FONT_28, -20, 48,
+                      &s_am_lbl_apo_title, &s_am_lbl_apo);
     s_am_lbl_apk = lv_label_create(s_amp_mon_col_l);
     lv_label_set_text(s_am_lbl_apk, "PK 0 W");
     lv_obj_set_style_text_color(s_am_lbl_apk, lv_color_hex(0x90A4AE), 0);
     lv_obj_set_style_text_font(s_am_lbl_apk, UI_FONT_14, 0);
     lv_obj_align(s_am_lbl_apk, LV_ALIGN_TOP_RIGHT, -138, 56);
 
-    s_am_lbl_apo = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(s_am_lbl_apo, "0 W");
-    lv_obj_set_style_text_color(s_am_lbl_apo, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_am_lbl_apo, UI_FONT_28, 0);
-    lv_obj_align(s_am_lbl_apo, LV_ALIGN_TOP_RIGHT, -20, 48);
-
-    lv_obj_t *t_apo = amp_mon_make_track(s_amp_mon_col_l, 19, 86, 452, 30);
-    for (int i = 0; i < AMP_PO_LEDS; i++) {
-        lv_obj_t *seg = lv_obj_create(t_apo);
-        lv_obj_set_size(seg, 12, 22);
-        lv_obj_set_pos(seg, 2 + i * 15, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(0x0C2418), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_apo_leds[i] = seg;
-        s_am_apo_led_st[i] = 0xFFU;
-    }
-    for (int i = 0; i < AMP_PO_TICKS; i++) {
-        amp_mon_add_tick(s_amp_mon_col_l, 21, 118, 2, (i < AMP_PO_TICKS - 1) ? 6 : 5,
-                         (i < AMP_PO_TICKS - 1) ? "0" : NULL, 21, 125, 36,
-                         (i == 0) ? LV_TEXT_ALIGN_LEFT : LV_TEXT_ALIGN_CENTER,
-                         0x00E676U, &s_am_apo_ticks[i],
-                         (i < AMP_PO_TICKS - 1) ? &s_am_apo_tlbls[i] : NULL);
-    }
+    ui_build_led_bar(s_amp_mon_col_l, 19, 86, 452, 30, 2, 12, 22, 15, AMP_PO_LEDS,
+                     NULL, s_am_apo_leds, s_am_apo_led_st);
+    ui_init_amp_po_ticks(s_amp_mon_col_l, 118, s_am_apo_ticks, s_am_apo_tlbls);
 
     /* L2: AMP SWR (20 LEDs, 1.0-3.0) */
-    lv_obj_t *lbl_swr_t = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(lbl_swr_t, "AMP SWR (1.0-3.0)");
-    lv_obj_set_style_text_color(lbl_swr_t, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_swr_t, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_swr_t, 20, 190);
-
+    ui_add_bar_header(s_amp_mon_col_l, "AMP SWR (1.0-3.0)", 190, "1.00 : 1", 0x00E676U, UI_FONT_28, -20, 182,
+                      NULL, &s_am_lbl_aswr);
     s_am_lbl_arev = lv_label_create(s_amp_mon_col_l);
     lv_label_set_text(s_am_lbl_arev, "REF 0.0W");
     lv_obj_set_style_text_color(s_am_lbl_arev, lv_color_hex(0x90A4AE), 0);
     lv_obj_set_style_text_font(s_am_lbl_arev, UI_FONT_14, 0);
     lv_obj_align(s_am_lbl_arev, LV_ALIGN_TOP_RIGHT, -138, 190);
 
-    s_am_lbl_aswr = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(s_am_lbl_aswr, "1.00 : 1");
-    lv_obj_set_style_text_color(s_am_lbl_aswr, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_am_lbl_aswr, UI_FONT_28, 0);
-    lv_obj_align(s_am_lbl_aswr, LV_ALIGN_TOP_RIGHT, -20, 182);
+    ui_build_led_bar(s_amp_mon_col_l, 19, 220, 452, 30, 6, 20, 22, 22, AMP_SWR_LEDS,
+                     &k_zn_swr20, s_am_aswr_leds, s_am_aswr_led_st);
+    ui_add_swr20_ticks(s_amp_mon_col_l, 252, 6, 259);
 
-    lv_obj_t *t_swr = amp_mon_make_track(s_amp_mon_col_l, 19, 220, 452, 30);
-    for (int i = 0; i < AMP_SWR_LEDS; i++) {
-        uint32_t dim_c = (i >= 10) ? 0x2A1012U : ((i >= 4) ? 0x29210CU : 0x0C2418U);
-        lv_obj_t *seg = lv_obj_create(t_swr);
-        lv_obj_set_size(seg, 20, 22);
-        lv_obj_set_pos(seg, 6 + i * 22, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_aswr_leds[i] = seg;
-        s_am_aswr_led_st[i] = 0xFFU;
-    }
-    {
-        static const struct { int seg; const char *txt; uint32_t col; int am; } k_st[5] = {
-            { 0, "1.0", 0x00E676, 0 }, { 4, "1.4", 0xFFD54F, 1 }, { 10, "2.0", 0xFF3B30, 1 },
-            { 15, "2.5", 0xFF3B30, 1 }, { 20, "3.0", 0xFF3B30, 2 },
-        };
-        for (int i = 0; i < 5; i++) {
-            int tx = 25 + k_st[i].seg * 22 - (k_st[i].seg > 0 ? 1 : 0) - (k_st[i].seg == AMP_SWR_LEDS ? 1 : 0);
-            int lx = (k_st[i].am == 0) ? 24 : ((k_st[i].am == 2) ? (464 - 32) : (tx - 15));
-            lv_text_align_t al = (k_st[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_st[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(s_amp_mon_col_l, tx, 252, 2, 6, k_st[i].txt, lx, 259, 32, al, k_st[i].col, NULL, NULL);
-        }
-    }
-
-    /* L3: INPUT POWER (40 log LEDs, 1-40W: Green 1-20W [L1-28], Yellow 21-29W [L29-34], Red 30+ [L35-40]) */
-    lv_obj_t *lbl_in_t = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(lbl_in_t, "INPUT POWER");
-    lv_obj_set_style_text_color(lbl_in_t, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_in_t, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_in_t, 20, 324);
-
-    s_am_lbl_in = lv_label_create(s_amp_mon_col_l);
-    lv_label_set_text(s_am_lbl_in, "0.0 W");
-    lv_obj_set_style_text_color(s_am_lbl_in, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_am_lbl_in, UI_FONT_28, 0);
-    lv_obj_align(s_am_lbl_in, LV_ALIGN_TOP_RIGHT, -20, 316);
-
-    lv_obj_t *t_in = amp_mon_make_track(s_amp_mon_col_l, 19, 354, 452, 30);
-    for (int i = 0; i < AM_IN_LEDS; i++) {
-        uint32_t dim_c = (i >= 34) ? 0x2A1012U : ((i >= 28) ? 0x29210CU : 0x0C2418U);
-        lv_obj_t *seg = lv_obj_create(t_in);
-        lv_obj_set_size(seg, 9, 22);
-        lv_obj_set_pos(seg, 6 + i * 11, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_in_leds[i] = seg;
-        s_am_in_led_st[i] = 0xFFU;
-    }
-    {
-        static const struct { float w; const char *txt; uint32_t col; int am; } k_it[7] = {
-            {  0.0f, "0",  0x00E676, 0 }, {  5.0f, "5",  0x00E676, 1 }, { 10.0f, "10", 0x00E676, 1 },
-            { 15.0f, "15", 0x00E676, 1 }, { 20.0f, "20", 0x00E676, 1 }, { 30.0f, "30", 0xFF3B30, 1 },
-            { 40.0f, "40", 0xFF3B30, 2 },
-        };
-        const float k_denom = 1.79175947f; /* ln(6) */
-        for (int i = 0; i < 7; i++) {
-            float pos = (40.0f * logf(1.0f + k_it[i].w / 8.0f)) / k_denom;
-            int tx = 25 + (int)(pos * 11.0f + 0.5f) - (k_it[i].w > 0.0f ? 1 : 0) - (k_it[i].w >= 40.0f ? 1 : 0);
-            int lx = (k_it[i].am == 0) ? 24 : ((k_it[i].am == 2) ? (463 - 30) : (tx - 14));
-            lv_text_align_t al = (k_it[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_it[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(s_amp_mon_col_l, tx, 386, 2, 6, k_it[i].txt, lx, 393, 30, al, k_it[i].col, NULL, NULL);
-        }
-    }
+    /* L3: INPUT POWER (40 log LEDs, 0-40W) */
+    ui_add_bar_header(s_amp_mon_col_l, "INPUT POWER", 324, "0.0 W", 0x00E676U, UI_FONT_28, -20, 316,
+                      NULL, &s_am_lbl_in);
+    ui_build_led_bar(s_amp_mon_col_l, 19, 354, 452, 30, 6, 9, 22, 11, AM_IN_LEDS,
+                     &k_zn_am_in, s_am_in_leds, s_am_in_led_st);
+    ui_add_log40_ticks(s_amp_mon_col_l, 386, 6, 393);
 
     /* RIGHT COLUMN: PSU & THERMAL (IDD, FAN, TEMPERATURE, VOLTAGE) */
-    lv_obj_t *col_r = lv_obj_create(s_amp_mon_cont);
-    lv_obj_set_size(col_r, 494, 470);
-    lv_obj_set_pos(col_r, 510, 2);
-    lv_obj_set_style_bg_color(col_r, lv_color_hex(0x141A24), 0);
-    lv_obj_set_style_border_color(col_r, lv_color_hex(0x283548), 0);
-    lv_obj_set_style_border_width(col_r, 1, 0);
-    lv_obj_set_style_radius(col_r, 12, 0);
-    lv_obj_set_style_pad_all(col_r, 0, 0);
-    lv_obj_remove_flag(col_r, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t *rhdr = lv_label_create(col_r);
-    lv_label_set_text(rhdr, "PSU & THERMAL");
-    lv_obj_set_style_text_color(rhdr, lv_color_hex(0x90CAF9), 0);
-    lv_obj_set_style_text_font(rhdr, UI_FONT_18, 0);
-    lv_obj_set_pos(rhdr, 20, 12);
+    lv_obj_t *col_r = ui_make_meter_col(s_amp_mon_cont, 510, 2, 470, 1, 0x283548U,
+                                        "PSU & THERMAL", 0x90CAF9U, NULL);
 
     lv_obj_t *btn_cls = lv_button_create(col_r);
     lv_obj_set_size(btn_cls, 90, 30);
@@ -8537,158 +7763,66 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_font(l_cls, UI_FONT_14, 0);
     lv_obj_center(l_cls);
 
-    /* R1 (TOP): IDD CURRENT (0.1-6.0A, 30 LEDs, 0.2 A/LED; Red >= 4.5A, Green otherwise) */
-    lv_obj_t *lbl_at = lv_label_create(col_r);
-    lv_label_set_text(lbl_at, "IDD CURRENT (0.1-6.0A)");
-    lv_obj_set_style_text_color(lbl_at, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_at, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_at, 20, 54);
-
-    s_am_lbl_idd = lv_label_create(col_r);
-    lv_label_set_text(s_am_lbl_idd, "0.0 A");
-    lv_obj_set_style_text_color(s_am_lbl_idd, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_am_lbl_idd, UI_FONT_24, 0);
-    lv_obj_align(s_am_lbl_idd, LV_ALIGN_TOP_RIGHT, -20, 48);
-
-    lv_obj_t *t_a = amp_mon_make_track(col_r, 19, 78, 452, 26);
-    for (int i = 0; i < AM_IDD_LEDS; i++) {
-        uint32_t dim_c = (i >= 22) ? 0x2A1012U : 0x0C2418U;
-        lv_obj_t *seg = lv_obj_create(t_a);
-        lv_obj_set_size(seg, 12, 18);
-        lv_obj_set_pos(seg, 2 + i * 15, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_idd_leds[i] = seg;
-        s_am_idd_led_st[i] = 0xFFU;
-    }
+    /* R1 (TOP): IDD CURRENT (0.1-6.0A, 30 LEDs) */
+    ui_add_bar_header(col_r, "IDD CURRENT (0.1-6.0A)", 54, "0.0 A", 0x00E676U, UI_FONT_24, -20, 48,
+                      NULL, &s_am_lbl_idd);
+    ui_build_led_bar(col_r, 19, 78, 452, 26, 2, 12, 18, 15, AM_IDD_LEDS,
+                     &k_zn_am_idd, s_am_idd_leds, s_am_idd_led_st);
     {
         static const struct { int a10; const char *txt; uint32_t col; int am; } k_at[8] = {
-            { 0, "0", 0x00E676, 0 }, { 10, "1", 0x00E676, 1 }, { 20, "2", 0x00E676, 1 },
-            { 30, "3", 0x00E676, 1 }, { 40, "4", 0x00E676, 1 }, { 45, "4.5", 0xFF3B30, 1 },
-            { 50, "5", 0xFF3B30, 1 }, { 60, "6", 0xFF3B30, 2 },
+            { 0, "0", 0x00E676U, 0 }, { 10, "1", 0x00E676U, 1 }, { 20, "2", 0x00E676U, 1 },
+            { 30, "3", 0x00E676U, 1 }, { 40, "4", 0x00E676U, 1 }, { 45, "4.5", 0xFF3B30U, 1 },
+            { 50, "5", 0xFF3B30U, 1 }, { 60, "6", 0xFF3B30U, 2 },
         };
         for (int i = 0; i < 8; i++) {
-            int tx = 21 + (k_at[i].a10 * 447) / 60;
-            if (k_at[i].a10 == 60) tx -= 1;
-            int lx = (k_at[i].am == 0) ? 20 : ((k_at[i].am == 2) ? (468 - 26) : (tx - 14));
-            lv_text_align_t al = (k_at[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_at[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(col_r, tx, 106, 2, 5, k_at[i].txt, lx, 112, 28, al, k_at[i].col, NULL, NULL);
+            int tx = 21 + (k_at[i].a10 * 447) / 60 - (k_at[i].a10 == 60 ? 1 : 0);
+            ui_add_aligned_tick(col_r, tx, 106, 5, k_at[i].txt, k_at[i].am,
+                                20, 468 - 26, 14, 112, 28, k_at[i].col, NULL, NULL);
         }
     }
 
-    /* R2: FAN (0-100%, 25 LEDs; Blue 0-30, Green 31-60, Yellow 61-70, Red 71+) */
-    lv_obj_t *lbl_ft = lv_label_create(col_r);
-    lv_label_set_text(lbl_ft, "FAN (0-100%)");
-    lv_obj_set_style_text_color(lbl_ft, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_ft, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_ft, 20, 158);
-
-    s_am_lbl_fan = lv_label_create(col_r);
-    lv_label_set_text(s_am_lbl_fan, "0%");
-    lv_obj_set_style_text_color(s_am_lbl_fan, lv_color_hex(0x42A5F5), 0);
-    lv_obj_set_style_text_font(s_am_lbl_fan, UI_FONT_24, 0);
-    lv_obj_align(s_am_lbl_fan, LV_ALIGN_TOP_RIGHT, -20, 152);
-
-    lv_obj_t *t_f = amp_mon_make_track(col_r, 19, 182, 452, 26);
-    for (int i = 0; i < AM_FAN_LEDS; i++) {
-        uint32_t dim_c = (i >= 18) ? 0x2A1012U : ((i >= 15) ? 0x29210CU : ((i >= 8) ? 0x0C2418U : 0x0E1F33U));
-        lv_obj_t *seg = lv_obj_create(t_f);
-        lv_obj_set_size(seg, 15, 18);
-        lv_obj_set_pos(seg, 2 + i * 18, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_fan_leds[i] = seg;
-        s_am_fan_led_st[i] = 0xFFU;
-    }
+    /* R2: FAN (0-100%, 25 LEDs) */
+    ui_add_bar_header(col_r, "FAN (0-100%)", 158, "0%", 0x42A5F5U, UI_FONT_24, -20, 152,
+                      NULL, &s_am_lbl_fan);
+    ui_build_led_bar(col_r, 19, 182, 452, 26, 2, 15, 18, 18, AM_FAN_LEDS,
+                     &k_zn_am_fan, s_am_fan_leds, s_am_fan_led_st);
     {
         static const struct { int pct; const char *txt; uint32_t col; int am; } k_ft[5] = {
-            { 0, "0", 0x42A5F5, 0 }, { 30, "30", 0x42A5F5, 1 }, { 60, "60", 0x00E676, 1 },
-            { 70, "70", 0xFFD54F, 1 }, { 100, "100", 0xFF3B30, 2 },
+            { 0, "0", 0x42A5F5U, 0 }, { 30, "30", 0x42A5F5U, 1 }, { 60, "60", 0x00E676U, 1 },
+            { 70, "70", 0xFFD54FU, 1 }, { 100, "100", 0xFF3B30U, 2 },
         };
         for (int i = 0; i < 5; i++) {
-            int tx = 21 + (k_ft[i].pct * 447) / 100;
-            if (k_ft[i].pct == 100) tx -= 1;
-            int lx = (k_ft[i].am == 0) ? 20 : ((k_ft[i].am == 2) ? (468 - 32) : (tx - 14));
-            lv_text_align_t al = (k_ft[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_ft[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(col_r, tx, 210, 2, 5, k_ft[i].txt, lx, 216, 32, al, k_ft[i].col, NULL, NULL);
+            int tx = 21 + (k_ft[i].pct * 447) / 100 - (k_ft[i].pct == 100 ? 1 : 0);
+            ui_add_aligned_tick(col_r, tx, 210, 5, k_ft[i].txt, k_ft[i].am,
+                                20, 468 - 32, 14, 216, 32, k_ft[i].col, NULL, NULL);
         }
     }
 
-    /* R3: TEMPERATURE (20-60 C, 40 LEDs; Blue 20-30, Green 31-40, Yellow 41-45, Red 46+) */
-    lv_obj_t *lbl_tt = lv_label_create(col_r);
-    lv_label_set_text(lbl_tt, "TEMPERATURE (20-60 C)");
-    lv_obj_set_style_text_color(lbl_tt, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_tt, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_tt, 20, 262);
-
-    s_am_lbl_temp = lv_label_create(col_r);
-    lv_label_set_text(s_am_lbl_temp, "0.0 C");
-    lv_obj_set_style_text_color(s_am_lbl_temp, lv_color_hex(0x42A5F5), 0);
-    lv_obj_set_style_text_font(s_am_lbl_temp, UI_FONT_24, 0);
-    lv_obj_align(s_am_lbl_temp, LV_ALIGN_TOP_RIGHT, -20, 256);
-
-    lv_obj_t *t_tp = amp_mon_make_track(col_r, 19, 286, 452, 26);
-    for (int i = 0; i < AM_TEMP_LEDS; i++) {
-        uint32_t dim_c = (i >= 25) ? 0x2A1012U : ((i >= 20) ? 0x29210CU : ((i >= 10) ? 0x0C2418U : 0x0E1F33U));
-        lv_obj_t *seg = lv_obj_create(t_tp);
-        lv_obj_set_size(seg, 9, 18);
-        lv_obj_set_pos(seg, 6 + i * 11, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(dim_c), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_temp_leds[i] = seg;
-        s_am_temp_led_st[i] = 0xFFU;
-    }
+    /* R3: TEMPERATURE (20-60 C, 40 LEDs) */
+    ui_add_bar_header(col_r, "TEMPERATURE (20-60 C)", 262, "0.0 C", 0x42A5F5U, UI_FONT_24, -20, 256,
+                      NULL, &s_am_lbl_temp);
+    ui_build_led_bar(col_r, 19, 286, 452, 26, 6, 9, 18, 11, AM_TEMP_LEDS,
+                     &k_zn_am_tmp, s_am_temp_leds, s_am_temp_led_st);
     {
         static const struct { int c; const char *txt; uint32_t col; int am; } k_tt[5] = {
-            { 20, "20", 0x42A5F5, 0 }, { 30, "30", 0x42A5F5, 1 }, { 40, "40", 0x00E676, 1 },
-            { 45, "45", 0xFFD54F, 1 }, { 60, "60", 0xFF3B30, 2 },
+            { 20, "20", 0x42A5F5U, 0 }, { 30, "30", 0x42A5F5U, 1 }, { 40, "40", 0x00E676U, 1 },
+            { 45, "45", 0xFFD54FU, 1 }, { 60, "60", 0xFF3B30U, 2 },
         };
         for (int i = 0; i < 5; i++) {
             int seg_i = k_tt[i].c - 20;
             int tx = 25 + seg_i * 11 - (seg_i > 0 ? 1 : 0) - (seg_i == AM_TEMP_LEDS ? 1 : 0);
-            int lx = (k_tt[i].am == 0) ? 24 : ((k_tt[i].am == 2) ? (463 - 28) : (tx - 13));
-            lv_text_align_t al = (k_tt[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_tt[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(col_r, tx, 314, 2, 5, k_tt[i].txt, lx, 320, 28, al, k_tt[i].col, NULL, NULL);
+            ui_add_aligned_tick(col_r, tx, 314, 5, k_tt[i].txt, k_tt[i].am,
+                                24, 463 - 28, 13, 320, 28, k_tt[i].col, NULL, NULL);
         }
     }
 
     /* R4: VOLTAGE (30-60V, 30 LEDs; LOW green 40-45V, HIGH green 50-55V) */
-    lv_obj_t *lbl_vt = lv_label_create(col_r);
-    lv_label_set_text(lbl_vt, "VOLTAGE (30-60V)");
-    lv_obj_set_style_text_color(lbl_vt, lv_color_hex(0xB0BEC5), 0);
-    lv_obj_set_style_text_font(lbl_vt, UI_FONT_14, 0);
-    lv_obj_set_pos(lbl_vt, 20, 366);
-
-    s_am_lbl_volt = lv_label_create(col_r);
-    lv_label_set_text(s_am_lbl_volt, "0.0 V");
-    lv_obj_set_style_text_color(s_am_lbl_volt, lv_color_hex(0x90A4AE), 0);
-    lv_obj_set_style_text_font(s_am_lbl_volt, UI_FONT_24, 0);
-    lv_obj_align(s_am_lbl_volt, LV_ALIGN_TOP_RIGHT, -20, 360);
-
-    lv_obj_t *t_v = amp_mon_make_track(col_r, 19, 390, 452, 26);
-    for (int i = 0; i < AM_VOLT_LEDS; i++) {
-        lv_obj_t *seg = lv_obj_create(t_v);
-        lv_obj_set_size(seg, 12, 18);
-        lv_obj_set_pos(seg, 2 + i * 15, 3);
-        lv_obj_set_style_bg_color(seg, lv_color_hex(0x29210C), 0);
-        lv_obj_set_style_border_width(seg, 0, 0);
-        lv_obj_set_style_radius(seg, 2, 0);
-        lv_obj_set_style_pad_all(seg, 0, 0);
-        lv_obj_remove_flag(seg, LV_OBJ_FLAG_SCROLLABLE);
-        s_am_volt_leds[i] = seg;
-        s_am_volt_led_st[i] = 0xFFU;
+    ui_add_bar_header(col_r, "VOLTAGE (30-60V)", 366, "0.0 V", 0x90A4AEU, UI_FONT_24, -20, 360,
+                      NULL, &s_am_lbl_volt);
+    {
+        static const led_zones_t k_zn_v_init = { 30, 30, 30, LED_Z_AMBER, LED_Z_AMBER, LED_Z_AMBER, LED_Z_AMBER };
+        ui_build_led_bar(col_r, 19, 390, 452, 26, 2, 12, 18, 15, AM_VOLT_LEDS,
+                         &k_zn_v_init, s_am_volt_leds, s_am_volt_led_st);
     }
     {
         static const struct { int v; const char *txt; int am; } k_vt[AM_VOLT_TICKS] = {
@@ -8696,13 +7830,10 @@ static void build_amp_mon_overlay(lv_obj_t *scr)
             { 50, "50", 1 }, { 55, "55", 1 }, { 60, "60", 2 },
         };
         for (int i = 0; i < AM_VOLT_TICKS; i++) {
-            int tx = 21 + ((k_vt[i].v - 30) * 447) / 30;
-            if (k_vt[i].v == 60) tx -= 1;
-            int lx = (k_vt[i].am == 0) ? 20 : ((k_vt[i].am == 2) ? (468 - 28) : (tx - 13));
-            lv_text_align_t al = (k_vt[i].am == 0) ? LV_TEXT_ALIGN_LEFT
-                               : ((k_vt[i].am == 2) ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_CENTER);
-            amp_mon_add_tick(col_r, tx, 418, 2, 5, k_vt[i].txt, lx, 424, 28, al,
-                             0xFFD54FU, &s_am_volt_ticks[i], &s_am_volt_tlbls[i]);
+            int tx = 21 + ((k_vt[i].v - 30) * 447) / 30 - (k_vt[i].v == 60 ? 1 : 0);
+            ui_add_aligned_tick(col_r, tx, 418, 5, k_vt[i].txt, k_vt[i].am,
+                                20, 468 - 28, 13, 424, 28, 0xFFD54FU,
+                                &s_am_volt_ticks[i], &s_am_volt_tlbls[i]);
         }
     }
 }
@@ -8852,12 +7983,7 @@ void ui_panel_update_amp_state(const amp_status_t *st)
         }
         s_amp_last_hw_pk_x10 = st->out_fwd_peak_x10;
 
-        s_amp_po_target = out_w_f;
-        s_amp_pk_w      = pk_w_f;
-        if (kick_w_f >= s_amp_po_env) {
-            s_amp_po_env = kick_w_f;
-            s_amp_po_hold_until_ms = now_ms + AMP_LED_PEP_HOLD_MS;
-        }
+        led_bar_phys_kick(&s_tx_amp_po, out_w_f, kick_w_f, AM_PO_HOLD_MS, now_ms);
 
         uint16_t held_apo = txt_peak_hold_update(&s_ph_amp_po, kick_w, now_ms);
         uint16_t amb_w = high_mode ? 420U : 360U;
@@ -8865,19 +7991,14 @@ void ui_panel_update_amp_state(const amp_status_t *st)
         uint32_t apo_col = (held_apo > red_w) ? 0xFF3B30 : ((held_apo > amb_w) ? 0xFFD54F : 0x00E676);
         lv_label_set_text_fmt(s_d_lbl_apo, "%u W", (unsigned)held_apo);
         lv_obj_set_style_text_color(s_d_lbl_apo, lv_color_hex(apo_col), 0);
-        lv_label_set_text_fmt(s_d_lbl_apk, "PK %u W", (unsigned)pk_w);
 
         uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
         if (st->out_fwd_x10 > 0U) {
             s_amp_swr_has_rf = true;
             float swr_f = (swr > 300U) ? 300.0f : (float)swr;
-            s_amp_swr_target = swr_f;
-            if (swr_f >= s_amp_swr_env) {
-                s_amp_swr_env = swr_f;
-                s_amp_swr_hold_until_ms = now_ms + AMP_SWR_HOLD_MS;
-            }
+            led_bar_phys_kick(&s_tx_amp_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
         } else {
-            s_amp_swr_target = 100.0f;
+            s_tx_amp_swr.target = 100.0f;
         }
 
         uint16_t held_aswr = txt_peak_hold_update(&s_ph_amp_swr,
@@ -9731,8 +8852,7 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
             }
             {
                 uint32_t now_ms = lv_tick_get();
-                radio_tx_led_reset(now_ms);
-                dual_amp_led_reset(now_ms);
+                tx_bars_reset(now_ms);
                 txt_peak_hold_reset(&s_ph_rad_po,  0.0f,   now_ms);
                 txt_peak_hold_reset(&s_ph_rad_swr, 0.0f,   now_ms);
                 txt_peak_hold_reset(&s_ph_rad_alc, 0.0f,   now_ms);
@@ -9775,25 +8895,21 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
 
         uint16_t r_w      = cat_meter_po_watts(st->po_raw);
         uint16_t r_w_held = cat_meter_po_watts(held_po_raw);
-        uint16_t r_pk     = cat_meter_po_watts(st->po_peak_raw);
 
-        rad_ramp_set_target(&s_rad_po_ramp, (float)r_w, now_ms);
-        s_rad_po_pk_w = (float)r_pk;
+        led_bar_phys_kick(&s_tx_rad_po, (float)r_w, (float)r_w, AM_PO_HOLD_MS, now_ms);
 
         uint16_t swr_live = cat_meter_swr_x10(st->swr_raw);
         if (st->po_raw > 0U || st->swr_raw > 0U) {
             s_rad_swr_has_rf = true;
             float swr_f = (swr_live > 30U) ? 30.0f : (float)swr_live;
             if (swr_f < 10.0f) swr_f = 10.0f;
-            rad_ramp_set_target(&s_rad_swr_ramp, swr_f, now_ms);
+            led_bar_phys_kick(&s_tx_rad_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
         } else {
-            rad_ramp_set_target(&s_rad_swr_ramp, 10.0f, now_ms);
+            s_tx_rad_swr.target = 10.0f;
         }
 
         uint8_t alc_log = alc_to_log(st->alc_raw);
-        uint8_t alc_pk  = alc_to_log(st->alc_peak_raw);
-        rad_ramp_set_target(&s_rad_alc_ramp, (float)alc_log, now_ms);
-        s_rad_alc_pk_log = (float)alc_pk;
+        led_bar_phys_kick(&s_tx_rad_alc, (float)alc_log, (float)alc_log, AM_IN_HOLD_MS, now_ms);
 
         /* Radio-Only readouts (0-120W: Yellow 80-99W, Red >=100W; SWR: Yellow 1.4-1.9, Red >=2.0) */
         uint32_t po_col = (r_w_held >= 100U) ? 0xFF3B30 : ((r_w_held >= 80U) ? 0xFFD54F : 0x00E676);
@@ -9813,9 +8929,9 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         lv_label_set_text(s_lbl_alc_val, (held_alc_raw > 70U) ? "OVER" : "OK");
         lv_obj_set_style_text_color(s_lbl_alc_val, lv_color_hex(alc_col), 0);
 
-        /* Dual-Stack Left Column readouts (Drive 0-35W: Yellow >=20W, Red >=30W; SWR unified) */
+        /* Dual-Stack Left Column readouts (Drive 0-40W log: Green <=20W, Yellow 21-29W, Red >=30W) */
         if (s_d_lbl_rpo && s_d_lbl_rswr && s_d_lbl_ralc) {
-            uint32_t rpo_col = (r_w_held >= 30U) ? 0xFF3B30 : ((r_w_held >= 20U) ? 0xFFD54F : 0x00E676);
+            uint32_t rpo_col = (r_w_held >= 30U) ? 0xFF3B30 : ((r_w_held > 20U) ? 0xFFD54F : 0x00E676);
             lv_label_set_text_fmt(s_d_lbl_rpo, "%u W", (unsigned)r_w_held);
             lv_obj_set_style_text_color(s_d_lbl_rpo, lv_color_hex(rpo_col), 0);
 
