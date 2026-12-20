@@ -32,6 +32,10 @@
 #define AMP_GRACE_AFTER_WD_MS  10000U
 #define AMP_RF_STALE_MS        3000U
 #define AMP_BOOT_RETRY_MS      2500U
+#define AMP_WAIT_SYNC_INIT_MS  600U
+#define AMP_WAIT_SYNC_FAST_MS  1500U
+#define AMP_WAIT_SYNC_SLOW_MS  3000U
+#define AMP_WAIT_SYNC_FAST_MAX 4U
 #define SL_STREAM_INTERVAL_MS  100U
 #define AMP_REMOTE_RF_FRESH_MS 350U
 #define AMP_FLASH_PERIOD_MS    250U
@@ -71,6 +75,9 @@ static struct {
     bool              last_tx_enabled;
     bool              quiescent_known;
     bool              last_quiescent;
+    bool              wait_sync_active;
+    uint32_t          wait_sync_next_ms;
+    uint8_t           wait_sync_retries;
 
     uint8_t           flash_steps_rem;
     uint32_t          flash_last_ms;
@@ -151,6 +158,15 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.st.out_fwd_peak_x10 = 0;
         s_amp.st.swr_x100 = 100;
         s_amp.st.rf_seq++;
+    }
+
+    if (next == AMP_STATE_WAIT) {
+        s_amp.wait_sync_active  = true;
+        s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+        s_amp.wait_sync_retries = 0;
+    } else {
+        s_amp.wait_sync_active  = false;
+        s_amp.wait_sync_retries = 0;
     }
 
     if (next == AMP_STATE_QUIESCENT) {
@@ -235,6 +251,8 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.last_tx_enabled = false;
     s_amp.quiescent_known = false;
     s_amp.last_quiescent = false;
+    s_amp.wait_sync_active = false;
+    s_amp.wait_sync_retries = 0;
 
     if (!s_amp.grace_active) {
         /* Fresh session from OFFLINE: reset operate CAT latch */
@@ -274,6 +292,8 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.grace_active = false;
     s_amp.closing_from_watchdog = false;
     s_amp.wake_guard_active = false;
+    s_amp.wait_sync_active = false;
+    s_amp.wait_sync_retries = 0;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
                    s_amp.st.disconnect_flash_active;
@@ -362,13 +382,31 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         bool bypass = ((flags & 0x0001U) != 0U);
         bool pwr_changed = (s_amp.st.power_level != pl[2]);
         s_amp.st.power_level = pl[2];
-        amp_op_state_t next = (s_amp.quiescent_known && s_amp.last_quiescent)
-                                  ? AMP_STATE_QUIESCENT
-                                  : (bypass ? AMP_STATE_STANDBY
-                                            : ((s_amp.tx_enabled_known && s_amp.last_tx_enabled)
-                                                   ? AMP_STATE_OPERATE : AMP_STATE_WAIT));
         amp_op_state_t prev = s_amp.st.state;
+        amp_op_state_t next;
+        if (s_amp.quiescent_known && s_amp.last_quiescent) {
+            next = AMP_STATE_QUIESCENT;
+        } else if (bypass) {
+            next = AMP_STATE_STANDBY;
+        } else if (s_amp.tx_enabled_known) {
+            next = s_amp.last_tx_enabled ? AMP_STATE_OPERATE : AMP_STATE_WAIT;
+        } else if (prev == AMP_STATE_OPERATE) {
+            /* Hold OPERATE across brief reconnect until first 0x0002 state confirms tx_en */
+            next = AMP_STATE_OPERATE;
+            if (!s_amp.wait_sync_active) {
+                s_amp.wait_sync_active  = true;
+                s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_FAST_MS;
+                s_amp.wait_sync_retries = 0;
+            }
+        } else {
+            next = AMP_STATE_WAIT;
+        }
         apply_op_state(next, now_ms);
+        if (next == AMP_STATE_WAIT && !s_amp.wait_sync_active) {
+            s_amp.wait_sync_active  = true;
+            s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+            s_amp.wait_sync_retries = 0;
+        }
         if (next == prev && (recovered || pwr_changed)) notify_amp_state();
     } else if (type == SL_MSG_BACKEND_RF && plen == 22U) {
         s_amp.last_rf_rx_ms       = now_ms;
@@ -426,6 +464,14 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 apply_op_state(next, now_ms);
                 return;
             }
+            if (next != AMP_STATE_WAIT) {
+                s_amp.wait_sync_active  = false;
+                s_amp.wait_sync_retries = 0;
+            } else if (!s_amp.wait_sync_active) {
+                s_amp.wait_sync_active  = true;
+                s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+                s_amp.wait_sync_retries = 0;
+            }
         }
         if (changed || recovered) {
             s_amp.st.state_seq++;
@@ -453,6 +499,22 @@ void amp_client_tick(uint32_t now_ms)
         } else if (!s_amp.settings_received) {
             send_sl_command(SL_CMD_SETTINGS_REQ, 0, 0);
         }
+    }
+
+    /* Re-query ControlLink snapshot if stuck in WAIT or awaiting post-reconnect tx_en */
+    if (s_amp.ws_open && s_amp.stream_configured && s_amp.wait_sync_active &&
+        (s_amp.st.state == AMP_STATE_WAIT ||
+         (s_amp.st.state == AMP_STATE_OPERATE && !s_amp.tx_enabled_known)) &&
+        (int32_t)(now_ms - s_amp.wait_sync_next_ms) >= 0) {
+        if (send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0)) {
+            if (s_amp.wait_sync_retries < 255U) {
+                s_amp.wait_sync_retries++;
+            }
+        }
+        uint32_t next_delay = (s_amp.wait_sync_retries > AMP_WAIT_SYNC_FAST_MAX)
+                                  ? AMP_WAIT_SYNC_SLOW_MS
+                                  : AMP_WAIT_SYNC_FAST_MS;
+        s_amp.wait_sync_next_ms = now_ms + next_delay;
     }
 
     if (s_amp.ws_open && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
@@ -567,6 +629,8 @@ void amp_client_set_remote_client_mode(bool enable)
     if (s_amp.remote_client_mode == enable) return;
     s_amp.remote_client_mode = enable;
     s_amp.remote_fast_rf_ms  = 0;
+    s_amp.wait_sync_active   = false;
+    s_amp.wait_sync_retries  = 0;
     if (enable) {
         memset(&s_amp.st, 0, sizeof(s_amp.st));
         s_amp.st.state = AMP_STATE_OFFLINE;
