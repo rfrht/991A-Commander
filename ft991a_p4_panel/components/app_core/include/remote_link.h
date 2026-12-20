@@ -68,7 +68,6 @@ typedef struct {
 } remote_scope_frame_t;
 
 typedef void (*remote_cat_rx_cb_t)(const char *cat_cmd, void *ctx);
-typedef void (*remote_ctrl_cb_t)(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *ctx);
 typedef void (*remote_status_cb_t)(const remote_status_t *st, void *ctx);
 typedef void (*remote_scope_hw_cb_t)(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
                                      int16_t gain_db10, int16_t ppm, void *ctx);
@@ -85,7 +84,6 @@ typedef void (*remote_scope_hw_cb_t)(bool active, uint32_t if_hz, uint32_t sampl
 #define REMOTE_CTRL_AMP_POWER_OFF  10U /* no args */
 
 void remote_link_init(remote_cat_rx_cb_t cat_rx_cb, void *cat_ctx);
-void remote_link_set_ctrl_cb(remote_ctrl_cb_t ctrl_cb, void *ctx);
 void remote_link_set_status_cb(remote_status_cb_t st_cb, void *ctx);
 void remote_link_set_scope_hw_cb(remote_scope_hw_cb_t cb, void *ctx);
 void remote_link_set_local_sdr_present(bool present);

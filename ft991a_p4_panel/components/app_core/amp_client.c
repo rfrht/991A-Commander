@@ -1,5 +1,7 @@
 #include "amp_client.h"
 #include "btn_store.h"
+#include "remote_link.h"
+#include "wire_le.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -91,36 +93,6 @@ static uint16_t sl_crc16(const uint8_t *buf, size_t len)
     return crc;
 }
 
-static uint16_t rd_u16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static int16_t rd_i16(const uint8_t *p)
-{
-    return (int16_t)rd_u16(p);
-}
-
-static uint32_t rd_u32(const uint8_t *p)
-{
-    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static void wr_u16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-}
-
-static void wr_u32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
 static void notify_amp_state(void)
 {
     if (s_amp.state_cb) {
@@ -137,16 +109,16 @@ static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
     frame[1] = SL_MAGIC1;
     frame[2] = SL_VERSION;
     frame[3] = SL_MSG_COMMAND;
-    wr_u16(frame + 4, ++s_amp.tx_seq);
-    wr_u16(frame + 6, 8U);
+    wire_wr_u16(frame + 4, ++s_amp.tx_seq);
+    wire_wr_u16(frame + 6, 8U);
 
-    wr_u32(frame + 8, ++s_amp.cmd_id);
+    wire_wr_u32(frame + 8, ++s_amp.cmd_id);
     frame[12] = cmd;
     frame[13] = flags;
-    wr_u16(frame + 14, val);
+    wire_wr_u16(frame + 14, val);
 
     uint16_t crc = sl_crc16(frame, SL_HDR_SIZE + 8U);
-    wr_u16(frame + 16, crc);
+    wire_wr_u16(frame + 16, crc);
 
     return (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0);
 }
@@ -338,10 +310,10 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     if (data[0] != SL_MAGIC0 || data[1] != SL_MAGIC1 || data[2] != SL_VERSION) return;
 
     uint8_t  type = data[3];
-    uint16_t plen = rd_u16(data + 6);
+    uint16_t plen = wire_rd_u16(data + 6);
     if (len != (size_t)(SL_HDR_SIZE + plen + SL_CRC_SIZE)) return;
 
-    uint16_t exp_crc = rd_u16(data + SL_HDR_SIZE + plen);
+    uint16_t exp_crc = wire_rd_u16(data + SL_HDR_SIZE + plen);
     uint16_t act_crc = sl_crc16(data, SL_HDR_SIZE + plen);
     if (act_crc != exp_crc) {
         if (!(is_tail_nul_recoverable(type) &&
@@ -362,7 +334,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     if (type == SL_MSG_ACK && plen == 6U) {
         if (pl[4] == 0U) {
             printf("[AMP] Command ACK error: id=%lu err=%u\n",
-                   (unsigned long)rd_u32(pl), (unsigned)pl[5]);
+                   (unsigned long)wire_rd_u32(pl), (unsigned)pl[5]);
             fflush(stdout);
         }
         if (recovered) notify_amp_state();
@@ -380,7 +352,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             s_amp.stream_configured = true;
             send_sl_command(SL_CMD_STREAM_CFG, 1, SL_STREAM_INTERVAL_MS);
         }
-        uint16_t flags = rd_u16(pl);
+        uint16_t flags = wire_rd_u16(pl);
         bool bypass = ((flags & 0x0001U) != 0U);
         bool pwr_changed = (s_amp.st.power_level != pl[2]);
         s_amp.st.power_level = pl[2];
@@ -394,11 +366,11 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         if (next == prev && (recovered || pwr_changed)) notify_amp_state();
     } else if (type == SL_MSG_BACKEND_RF && plen == 22U) {
         s_amp.last_rf_rx_ms       = now_ms;
-        s_amp.st.in_fwd_x10       = rd_u16(pl + 0);
-        s_amp.st.out_fwd_x10      = rd_u16(pl + 2);
-        s_amp.st.out_rev_x10      = rd_u16(pl + 4);
-        s_amp.st.out_fwd_peak_x10 = rd_u16(pl + 8);
-        uint16_t gamma_10k        = rd_u16(pl + 20);
+        s_amp.st.in_fwd_x10       = wire_rd_u16(pl + 0);
+        s_amp.st.out_fwd_x10      = wire_rd_u16(pl + 2);
+        s_amp.st.out_rev_x10      = wire_rd_u16(pl + 4);
+        s_amp.st.out_fwd_peak_x10 = wire_rd_u16(pl + 8);
+        uint16_t gamma_10k        = wire_rd_u16(pl + 20);
         if (s_amp.st.out_fwd_x10 == 0U) {
             s_amp.st.swr_x100 = 100U;
         } else if (gamma_10k >= 8000U) {
@@ -411,15 +383,15 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         }
         notify_amp_state();
     } else if (type == SL_MSG_BACKEND_STATE && plen == 26U) {
-        uint16_t flags = rd_u16(pl);
+        uint16_t flags = wire_rd_u16(pl);
         bool changed = false;
         if (flags & 0x0001U) {
-            s_amp.st.psu_amps_x10  = rd_u16(pl + 3);
-            s_amp.st.psu_volts_x10 = rd_u16(pl + 5);
+            s_amp.st.psu_amps_x10  = wire_rd_u16(pl + 3);
+            s_amp.st.psu_volts_x10 = wire_rd_u16(pl + 5);
             changed = true;
         }
         if (flags & 0x0004U) {
-            s_amp.st.temp_c_x10 = rd_i16(pl + 13);
+            s_amp.st.temp_c_x10 = wire_rd_i16(pl + 13);
             changed = true;
         }
         if (flags & 0x0008U) {
@@ -522,7 +494,7 @@ bool amp_client_toggle_bypass(void)
 {
     if (s_amp.remote_client_mode) {
         if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE || !s_amp.remote_ctrl_cb) return false;
-        s_amp.remote_ctrl_cb(8U, s_amp.remote_ctrl_ctx);
+        s_amp.remote_ctrl_cb(REMOTE_CTRL_AMP_BYPASS, s_amp.remote_ctrl_ctx);
         return true;
     }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE) return false;
@@ -547,7 +519,7 @@ bool amp_client_power_off(void)
             s_amp.st.state == AMP_STATE_QUIESCENT || !s_amp.remote_ctrl_cb) {
             return false;
         }
-        s_amp.remote_ctrl_cb(10U, s_amp.remote_ctrl_ctx);
+        s_amp.remote_ctrl_cb(REMOTE_CTRL_AMP_POWER_OFF, s_amp.remote_ctrl_ctx);
         return true;
     }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||
@@ -569,7 +541,7 @@ bool amp_client_toggle_power_level(void)
             s_amp.st.state == AMP_STATE_QUIESCENT || !s_amp.remote_ctrl_cb) {
             return false;
         }
-        s_amp.remote_ctrl_cb(9U, s_amp.remote_ctrl_ctx);
+        s_amp.remote_ctrl_cb(REMOTE_CTRL_AMP_PWR_LVL, s_amp.remote_ctrl_ctx);
         return true;
     }
     if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE ||

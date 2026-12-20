@@ -3,6 +3,7 @@
 #endif
 #include "remote_link.h"
 #include "audio_bridge.h"
+#include "wire_le.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +33,7 @@ typedef pthread_mutex_t rl_mutex_t;
 #define RL_LOCK(m)         pthread_mutex_lock(&(m))
 #define RL_UNLOCK(m)       pthread_mutex_unlock(&(m))
 #elif defined(ESP_PLATFORM)
+#include "esp_attr.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 typedef struct {
@@ -41,11 +43,16 @@ typedef struct {
 #define RL_MUTEX_INIT(m)   do { (m).h = xSemaphoreCreateMutexStatic(&(m).buf); } while (0)
 #define RL_LOCK(m)         do { if ((m).h) xSemaphoreTake((m).h, portMAX_DELAY); } while (0)
 #define RL_UNLOCK(m)       do { if ((m).h) xSemaphoreGive((m).h); } while (0)
+#define RL_EXT_BSS         EXT_RAM_BSS_ATTR
 #else
 typedef int rl_mutex_t;
 #define RL_MUTEX_INIT(m)   ((void)(m))
 #define RL_LOCK(m)         ((void)(m))
 #define RL_UNLOCK(m)       ((void)(m))
+#endif
+
+#ifndef RL_EXT_BSS
+#define RL_EXT_BSS
 #endif
 
 #define RL_MAGIC0           0x46U /* 'F' */
@@ -105,32 +112,6 @@ typedef int rl_mutex_t;
 #define RL_MAX_SRV_CLIENTS  8
 #endif
 
-static uint16_t rd_u16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-static int16_t rd_i16(const uint8_t *p)
-{
-    return (int16_t)rd_u16(p);
-}
-static uint32_t rd_u32(const uint8_t *p)
-{
-    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static void wr_u16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-}
-static void wr_u32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
 static const int8_t k_ima_idx_tbl[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8,
     -1, -1, -1, -1, 2, 4, 6, 8
@@ -152,7 +133,7 @@ typedef struct {
 
 static size_t ima_encode_block(ima_state_t *st, const int16_t *pcm, size_t n_smps, uint8_t *out)
 {
-    wr_u16(out, (uint16_t)st->pred);
+    wire_wr_u16(out, (uint16_t)st->pred);
     out[2] = (uint8_t)st->idx;
     out[3] = 0;
 
@@ -191,7 +172,7 @@ static size_t ima_encode_block(ima_state_t *st, const int16_t *pcm, size_t n_smp
 static size_t ima_decode_block(const uint8_t *in, size_t in_len, int16_t *pcm_out, size_t max_smps)
 {
     if (in_len < 4U) return 0;
-    int pred = rd_i16(in);
+    int pred = wire_rd_i16(in);
     int idx  = (int)in[2];
     if (idx < 0) idx = 0;
     if (idx > 88) idx = 88;
@@ -219,6 +200,14 @@ static size_t ima_decode_block(const uint8_t *in, size_t in_len, int16_t *pcm_ou
 }
 
 typedef struct {
+    bool     seq_valid;
+    uint16_t last_seq;
+    uint32_t ok_win;
+    uint32_t lost_win;
+    uint16_t loss_pct_x10;
+} rl_udp_loss_t;
+
+typedef struct {
     int                tcp_fd;
     bool               welcomed;
     uint32_t           session_id;
@@ -238,11 +227,7 @@ typedef struct {
     uint32_t           last_scope_tx_ms;
     uint32_t           last_scope_seq;
 
-    bool               udp_rx_seq_valid;
-    uint16_t           udp_rx_last_seq;
-    uint32_t           udp_rx_ok_win;
-    uint32_t           udp_rx_lost_win;
-    uint16_t           loss_pct_x10;
+    rl_udp_loss_t      udp_loss;
 
     bool               analog_meter_active;
     bool               qrm_console_active;
@@ -259,8 +244,6 @@ static struct {
 
     remote_cat_rx_cb_t cat_rx_cb;
     void              *cat_ctx;
-    remote_ctrl_cb_t   ctrl_cb;
-    void              *ctrl_ctx;
     remote_status_cb_t status_cb;
     void              *status_ctx;
     remote_scope_hw_cb_t scope_hw_cb;
@@ -291,12 +274,8 @@ static struct {
     bool               srv_scope_active;
     int                srv_scope_hw_owner;
     remote_scope_cfg_t srv_scope_hw_cfg;
-    scope_spectrum_t   srv_scope_snap;
     uint32_t           srv_scope_seq;
     bool               srv_scope_snap_valid;
-
-    /* Client-side received remote scope frame */
-    remote_scope_frame_t cli_scope_frame;
 
     /* Shared sockets + CLIENT-role connection state */
     int                tcp_listen_fd;
@@ -322,10 +301,7 @@ static struct {
     uint8_t            tcp_rx_buf[RL_TCP_HDR_SZ + RL_MAX_TCP_PAYLOAD];
     size_t             tcp_rx_len;
 
-    bool               udp_rx_seq_valid;
-    uint16_t           udp_rx_last_seq;
-    uint32_t           udp_rx_ok_win;
-    uint32_t           udp_rx_lost_win;
+    rl_udp_loss_t      udp_loss;
     uint32_t           last_audio_rx_ms;
     float              jitter_est_ms;
     float              rtt_est_ms;
@@ -333,7 +309,6 @@ static struct {
     uint32_t           bytes_tx_win;
 
     rl_mutex_t         aud_lock;
-    int16_t            aud_ring[RL_AUDIO_RING_SMPS];
     uint32_t           aud_wr;
     uint32_t           aud_rd;
     int32_t            decim_acc;
@@ -350,11 +325,52 @@ static struct {
     uint8_t            udp_tx_buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
     uint8_t            udp_rx_buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
     int16_t            audio_mono_tmp[RL_WAN_FRAME_SMPS];
-    int16_t            audio_out48_tmp[RL_WAN_FRAME_SMPS * 3U * 2U];
-    uint8_t            scope_levels_tmp[SCOPE_DISP_W];
-    uint8_t            scope_valid_tmp[SCOPE_DISP_W];
-    uint8_t            scope_pl_tmp[12U + SCOPE_DISP_W];
 } s_rl;
+
+/* Large scope & audio buffers placed in PSRAM on ESP32-P4 to preserve internal SRAM */
+static RL_EXT_BSS scope_spectrum_t     s_srv_scope_snap;
+static RL_EXT_BSS remote_scope_frame_t s_cli_scope_frame;
+static RL_EXT_BSS int16_t              s_aud_ring[RL_AUDIO_RING_SMPS];
+static RL_EXT_BSS int16_t              s_audio_out48_tmp[RL_WAN_FRAME_SMPS * 3U * 2U];
+static RL_EXT_BSS uint8_t              s_scope_levels_tmp[SCOPE_DISP_W];
+static RL_EXT_BSS uint8_t              s_scope_valid_tmp[SCOPE_DISP_W];
+static RL_EXT_BSS uint8_t              s_scope_pl_tmp[12U + SCOPE_DISP_W];
+
+static bool rl_udp_loss_track(rl_udp_loss_t *u, uint16_t seq, uint16_t *out_missed)
+{
+    uint16_t missed = 0;
+    if (u->seq_valid) {
+        uint16_t diff = (uint16_t)(seq - u->last_seq);
+        if (diff == 0 || diff > 32768U) {
+            return false;
+        }
+        if (diff > 1U) {
+            missed = (uint16_t)(diff - 1U);
+            if (missed > 10U) missed = 10U;
+            u->lost_win += missed;
+        }
+    }
+    u->seq_valid = true;
+    u->last_seq  = seq;
+    u->ok_win++;
+    if (out_missed) *out_missed = missed;
+    return true;
+}
+
+static uint16_t rl_udp_loss_rollup(rl_udp_loss_t *u)
+{
+    uint32_t tot = u->ok_win + u->lost_win;
+    if (tot > 0U) {
+        uint32_t l10 = (u->lost_win * 1000U) / tot;
+        if (l10 > 1000U) l10 = 1000U;
+        u->loss_pct_x10 = (uint16_t)l10;
+    } else {
+        u->loss_pct_x10 = 0U;
+    }
+    u->ok_win   = 0;
+    u->lost_win = 0;
+    return u->loss_pct_x10;
+}
 
 static void set_nonblock(int fd)
 {
@@ -524,8 +540,8 @@ static bool tcp_send_raw(int fd, uint16_t *seq, uint8_t type, const uint8_t *pl,
     buf[2] = RL_PROTO_VER;
     buf[3] = type;
     uint16_t next_seq = seq ? (++(*seq)) : 0U;
-    wr_u16(buf + 4, next_seq);
-    wr_u16(buf + 6, plen);
+    wire_wr_u16(buf + 4, next_seq);
+    wire_wr_u16(buf + 6, plen);
     if (plen > 0 && pl) {
         memcpy(buf + RL_TCP_HDR_SZ, pl, plen);
     }
@@ -605,9 +621,9 @@ static void udp_send_raw(const struct sockaddr_in *dst, uint32_t sid, uint16_t *
     buf[1] = RL_MAGIC1;
     buf[2] = RL_PROTO_VER;
     buf[3] = type;
-    wr_u32(buf + 4, sid);
-    wr_u16(buf + 8, seq ? (++(*seq)) : 0U);
-    wr_u16(buf + 10, plen);
+    wire_wr_u32(buf + 4, sid);
+    wire_wr_u16(buf + 8, seq ? (++(*seq)) : 0U);
+    wire_wr_u16(buf + 10, plen);
     if (plen > 0 && pl) {
         memcpy(buf + RL_UDP_HDR_SZ, pl, plen);
     }
@@ -921,9 +937,7 @@ static void drop_client_session(void)
     s_rl.st.rx_kbps = 0;
     s_rl.st.tx_kbps = 0;
     s_rl.st.uptime_sec = 0;
-    s_rl.udp_rx_seq_valid = false;
-    s_rl.udp_rx_ok_win = 0;
-    s_rl.udp_rx_lost_win = 0;
+    memset(&s_rl.udp_loss, 0, sizeof(s_rl.udp_loss));
     s_rl.last_audio_rx_ms = 0;
     s_rl.jitter_est_ms = 0.0f;
     s_rl.rtt_est_ms = 0.0f;
@@ -967,7 +981,7 @@ static void close_all_sockets(void)
 static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ])
 {
     memset(out, 0, RL_RIG_WIRE_SZ);
-    wr_u32(out + 0, st->vfo_a_hz);
+    wire_wr_u32(out + 0, st->vfo_a_hz);
     uint16_t flags = 0;
     if (st->online)          flags |= (1U << 0);
     if (st->is_tx)           flags |= (1U << 1);
@@ -985,7 +999,7 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
     if (st->dsp_dnf_on)      flags |= (1U << 13);
     if (st->clar_rx_on)      flags |= (1U << 14);
     if (st->dvs_mute_tx)     flags |= (1U << 15);
-    wr_u16(out + 4, flags);
+    wire_wr_u16(out + 4, flags);
 
     out[6]  = st->po_raw;
     out[7]  = st->swr_raw;
@@ -1000,16 +1014,16 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
 
     out[16] = (uint8_t)st->dvs_bank;
     out[17] = (uint8_t)st->dvs_btn;
-    wr_u16(out + 18, st->dvs_rem_sec);
-    wr_u16(out + 20, st->swr_trip_x10);
-    wr_u16(out + 22, st->mem_ch);
+    wire_wr_u16(out + 18, st->dvs_rem_sec);
+    wire_wr_u16(out + 20, st->swr_trip_x10);
+    wire_wr_u16(out + 22, st->mem_ch);
 
-    wr_u16(out + 24, st->dsp_rx_mask);
-    wr_u16(out + 26, (uint16_t)st->dsp_shift_hz);
+    wire_wr_u16(out + 24, st->dsp_rx_mask);
+    wire_wr_u16(out + 26, (uint16_t)st->dsp_shift_hz);
     out[28] = st->dsp_width_idx;
-    wr_u16(out + 30, st->dsp_contour_hz);
-    wr_u16(out + 32, st->dsp_notch_hz);
-    wr_u16(out + 34, (uint16_t)st->clar_offset_hz);
+    wire_wr_u16(out + 30, st->dsp_contour_hz);
+    wire_wr_u16(out + 32, st->dsp_notch_hz);
+    wire_wr_u16(out + 34, (uint16_t)st->clar_offset_hz);
 
     memcpy(out + 36, st->mode_str, 12);
     memcpy(out + 48, st->op_mode_str, 12);
@@ -1022,8 +1036,8 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
 static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *st)
 {
     memset(st, 0, sizeof(*st));
-    st->vfo_a_hz      = rd_u32(in + 0);
-    uint16_t flags    = rd_u16(in + 4);
+    st->vfo_a_hz      = wire_rd_u32(in + 0);
+    uint16_t flags    = wire_rd_u16(in + 4);
     st->online        = (flags & (1U << 0)) != 0;
     st->is_tx         = (flags & (1U << 1)) != 0;
     st->is_busy       = (flags & (1U << 2)) != 0;
@@ -1054,16 +1068,16 @@ static void unpack_rig_state(const uint8_t in[RL_RIG_WIRE_SZ], cat_rig_state_t *
 
     st->dvs_bank      = (int8_t)in[16];
     st->dvs_btn       = (int8_t)in[17];
-    st->dvs_rem_sec   = rd_u16(in + 18);
-    st->swr_trip_x10  = rd_u16(in + 20);
-    st->mem_ch        = rd_u16(in + 22);
+    st->dvs_rem_sec   = wire_rd_u16(in + 18);
+    st->swr_trip_x10  = wire_rd_u16(in + 20);
+    st->mem_ch        = wire_rd_u16(in + 22);
 
-    st->dsp_rx_mask   = rd_u16(in + 24);
-    st->dsp_shift_hz  = rd_i16(in + 26);
+    st->dsp_rx_mask   = wire_rd_u16(in + 24);
+    st->dsp_shift_hz  = wire_rd_i16(in + 26);
     st->dsp_width_idx = in[28];
-    st->dsp_contour_hz= rd_u16(in + 30);
-    st->dsp_notch_hz  = rd_u16(in + 32);
-    st->clar_offset_hz= rd_i16(in + 34);
+    st->dsp_contour_hz= wire_rd_u16(in + 30);
+    st->dsp_notch_hz  = wire_rd_u16(in + 32);
+    st->clar_offset_hz= wire_rd_i16(in + 34);
 
     memcpy(st->mode_str, in + 36, 11);
     st->mode_str[11] = '\0';
@@ -1094,14 +1108,14 @@ static void pack_amp_state(const amp_status_t *st, uint8_t out[RL_AMP_WIRE_SZ])
                        (st->disconnect_flash_on ? 4U : 0U));
     out[2] = st->power_level;
     out[3] = st->fan_pct;
-    wr_u16(out + 4,  (uint16_t)st->temp_c_x10);
-    wr_u16(out + 6,  st->psu_volts_x10);
-    wr_u16(out + 8,  st->psu_amps_x10);
-    wr_u16(out + 10, st->in_fwd_x10);
-    wr_u16(out + 12, st->out_fwd_x10);
-    wr_u16(out + 14, st->out_rev_x10);
-    wr_u16(out + 16, st->out_fwd_peak_x10);
-    wr_u16(out + 18, st->swr_x100);
+    wire_wr_u16(out + 4,  (uint16_t)st->temp_c_x10);
+    wire_wr_u16(out + 6,  st->psu_volts_x10);
+    wire_wr_u16(out + 8,  st->psu_amps_x10);
+    wire_wr_u16(out + 10, st->in_fwd_x10);
+    wire_wr_u16(out + 12, st->out_fwd_x10);
+    wire_wr_u16(out + 14, st->out_rev_x10);
+    wire_wr_u16(out + 16, st->out_fwd_peak_x10);
+    wire_wr_u16(out + 18, st->swr_x100);
 }
 
 static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
@@ -1113,14 +1127,14 @@ static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
     st->disconnect_flash_on     = (in[1] & 4U) != 0U;
     st->power_level             = in[2];
     st->fan_pct                 = in[3];
-    st->temp_c_x10              = rd_i16(in + 4);
-    st->psu_volts_x10           = rd_u16(in + 6);
-    st->psu_amps_x10            = rd_u16(in + 8);
-    st->in_fwd_x10              = rd_u16(in + 10);
-    st->out_fwd_x10             = rd_u16(in + 12);
-    st->out_rev_x10             = rd_u16(in + 14);
-    st->out_fwd_peak_x10        = rd_u16(in + 16);
-    st->swr_x100                = rd_u16(in + 18);
+    st->temp_c_x10              = wire_rd_i16(in + 4);
+    st->psu_volts_x10           = wire_rd_u16(in + 6);
+    st->psu_amps_x10            = wire_rd_u16(in + 8);
+    st->in_fwd_x10              = wire_rd_u16(in + 10);
+    st->out_fwd_x10             = wire_rd_u16(in + 12);
+    st->out_rev_x10             = wire_rd_u16(in + 14);
+    st->out_fwd_peak_x10        = wire_rd_u16(in + 16);
+    st->swr_x100                = wire_rd_u16(in + 18);
 }
 
 static void pack_scope_cfg(const remote_scope_cfg_t *c, uint8_t out[RL_SCOPE_CFG_WIRE_SZ])
@@ -1132,13 +1146,13 @@ static void pack_scope_cfg(const remote_scope_cfg_t *c, uint8_t out[RL_SCOPE_CFG
     out[1] = (uint8_t)c->floor_db;
     out[2] = c->span_db;
     out[3] = 0U;
-    wr_u32(out + 4,  c->if_hz);
-    wr_u32(out + 8,  c->sample_rate_hz);
-    wr_u32(out + 12, c->disp_min_hz);
-    wr_u32(out + 16, c->disp_max_hz);
-    wr_u32(out + 20, (uint32_t)c->mode_if_offset_hz);
-    wr_u16(out + 24, (uint16_t)c->gain_db10);
-    wr_u16(out + 26, (uint16_t)c->ppm);
+    wire_wr_u32(out + 4,  c->if_hz);
+    wire_wr_u32(out + 8,  c->sample_rate_hz);
+    wire_wr_u32(out + 12, c->disp_min_hz);
+    wire_wr_u32(out + 16, c->disp_max_hz);
+    wire_wr_u32(out + 20, (uint32_t)c->mode_if_offset_hz);
+    wire_wr_u16(out + 24, (uint16_t)c->gain_db10);
+    wire_wr_u16(out + 26, (uint16_t)c->ppm);
 }
 
 static void unpack_scope_cfg(const uint8_t in[RL_SCOPE_CFG_WIRE_SZ], remote_scope_cfg_t *c)
@@ -1149,13 +1163,13 @@ static void unpack_scope_cfg(const uint8_t in[RL_SCOPE_CFG_WIRE_SZ], remote_scop
     c->invert_spectrum   = (in[0] & 4U) != 0U;
     c->floor_db          = (int8_t)in[1];
     c->span_db           = in[2];
-    c->if_hz             = rd_u32(in + 4);
-    c->sample_rate_hz    = rd_u32(in + 8);
-    c->disp_min_hz       = rd_u32(in + 12);
-    c->disp_max_hz       = rd_u32(in + 16);
-    c->mode_if_offset_hz = (int32_t)rd_u32(in + 20);
-    c->gain_db10         = rd_i16(in + 24);
-    c->ppm               = rd_i16(in + 26);
+    c->if_hz             = wire_rd_u32(in + 4);
+    c->sample_rate_hz    = wire_rd_u32(in + 8);
+    c->disp_min_hz       = wire_rd_u32(in + 12);
+    c->disp_max_hz       = wire_rd_u32(in + 16);
+    c->mode_if_offset_hz = (int32_t)wire_rd_u32(in + 20);
+    c->gain_db10         = wire_rd_i16(in + 24);
+    c->ppm               = wire_rd_i16(in + 26);
 }
 
 static void pump_server_scope(uint32_t now_ms)
@@ -1178,7 +1192,7 @@ static void pump_server_scope(uint32_t now_ms)
     }
     if (!any_due) return;
 
-    if (scope_dsp_get_snapshot(&s_rl.srv_scope_snap, &s_rl.srv_scope_seq)) {
+    if (scope_dsp_get_snapshot(&s_srv_scope_snap, &s_rl.srv_scope_seq)) {
         s_rl.srv_scope_snap_valid = true;
     }
     if (!s_rl.srv_scope_snap_valid) return;
@@ -1186,9 +1200,9 @@ static void pump_server_scope(uint32_t now_ms)
     const cat_rig_state_t *rig = cat_engine_get_state();
     uint32_t vfo_hz = (rig && rig->vfo_a_hz > 0U) ? rig->vfo_a_hz : 14200000U;
 
-    uint8_t *levels = s_rl.scope_levels_tmp;
-    uint8_t *valid  = s_rl.scope_valid_tmp;
-    uint8_t *pl     = s_rl.scope_pl_tmp;
+    uint8_t *levels = s_scope_levels_tmp;
+    uint8_t *valid  = s_scope_valid_tmp;
+    uint8_t *pl     = s_scope_pl_tmp;
 
     for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
         rl_srv_client_t *c = &s_rl.srv[i];
@@ -1202,7 +1216,7 @@ static void pump_server_scope(uint32_t now_ms)
         c->last_scope_tx_ms = now_ms;
         c->last_scope_seq   = s_rl.srv_scope_seq;
 
-        scope_dsp_map_to_display(&s_rl.srv_scope_snap,
+        scope_dsp_map_to_display(&s_srv_scope_snap,
                                  vfo_hz,
                                  c->scope_cfg.mode_if_offset_hz,
                                  c->scope_cfg.disp_min_hz,
@@ -1221,10 +1235,10 @@ static void pump_server_scope(uint32_t now_ms)
             }
         }
 
-        wr_u32(pl + 0, s_rl.srv_scope_snap.sample_rate_hz);
-        wr_u16(pl + 4, vx0);
-        wr_u16(pl + 6, vx1);
-        pl[8] = (uint8_t)((s_rl.srv_scope_snap.live_hw ? 1U : 0U) |
+        wire_wr_u32(pl + 0, s_srv_scope_snap.sample_rate_hz);
+        wire_wr_u16(pl + 4, vx0);
+        wire_wr_u16(pl + 6, vx1);
+        pl[8] = (uint8_t)((s_srv_scope_snap.live_hw ? 1U : 0U) |
                           (c->scope_cfg.hi_res ? 2U : 0U));
         pl[9] = 0U;
 
@@ -1240,7 +1254,7 @@ static void pump_server_scope(uint32_t now_ms)
                 pl[12U + k] = (a > b) ? a : b; /* peak-hold decimation keeps narrow carriers bright */
             }
         }
-        wr_u16(pl + 10, n_cols);
+        wire_wr_u16(pl + 10, n_cols);
         udp_send_slot(c, RL_UDP_SCOPE_ROW, pl, (uint16_t)(12U + n_cols));
     }
 }
@@ -1275,7 +1289,7 @@ void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
             if (used >= RL_AUDIO_RING_SMPS - 1U) {
                 s_rl.aud_rd += RL_WAN_FRAME_SMPS;
             }
-            s_rl.aud_ring[s_rl.aud_wr & RL_AUDIO_RING_MASK] = mono;
+            s_aud_ring[s_rl.aud_wr & RL_AUDIO_RING_MASK] = mono;
             s_rl.aud_wr++;
         }
     }
@@ -1285,7 +1299,7 @@ void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
 static void push_decoded_16k_mono_to_bridge(const int16_t *mono, size_t n_smps)
 {
     if (!mono || n_smps == 0 || n_smps > RL_WAN_FRAME_SMPS) return;
-    int16_t *out48 = s_rl.audio_out48_tmp;
+    int16_t *out48 = s_audio_out48_tmp;
     int16_t prev = s_rl.upsample_prev;
 
     for (size_t i = 0; i < n_smps; i++) {
@@ -1340,7 +1354,7 @@ static void pump_outgoing_audio(void)
         RL_LOCK(s_rl.aud_lock);
         if ((s_rl.aud_wr - s_rl.aud_rd) >= frame_smps) {
             for (size_t i = 0; i < frame_smps; i++) {
-                pcm[i] = s_rl.aud_ring[(s_rl.aud_rd + i) & RL_AUDIO_RING_MASK];
+                pcm[i] = s_aud_ring[(s_rl.aud_rd + i) & RL_AUDIO_RING_MASK];
             }
             s_rl.aud_rd += (uint32_t)frame_smps;
             have = true;
@@ -1351,7 +1365,7 @@ static void pump_outgoing_audio(void)
         if (codec == REMOTE_CODEC_PCM16) {
             uint8_t pl[RL_LAN_FRAME_SMPS * 2U];
             for (size_t i = 0; i < frame_smps; i++) {
-                wr_u16(pl + i * 2U, (uint16_t)pcm[i]);
+                wire_wr_u16(pl + i * 2U, (uint16_t)pcm[i]);
             }
             if (srv_dst) udp_send_slot(srv_dst, RL_UDP_AUDIO_PCM16, pl, (uint16_t)(frame_smps * 2U));
             else         udp_send_client(RL_UDP_AUDIO_PCM16, pl, (uint16_t)(frame_smps * 2U));
@@ -1434,7 +1448,7 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
         c->session_id         = alloc_srv_session_id(now_ms);
         c->welcomed           = true;
         c->connected_since_ms = now_ms;
-        c->udp_rx_seq_valid   = false;
+        memset(&c->udp_loss, 0, sizeof(c->udp_loss));
         if (!was_any) {
             s_rl.connected_since_ms = now_ms;
         }
@@ -1444,8 +1458,8 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
         w[1] = (uint8_t)eff_prof;
         w[2] = (uint8_t)c->codec;
         w[3] = s_rl.local_sdr_present ? 1U : 0U;
-        wr_u16(w + 4, (uint16_t)(timeout_ms_for_profile(eff_prof) / 1000U));
-        wr_u32(w + 6, c->session_id);
+        wire_wr_u16(w + 4, (uint16_t)(timeout_ms_for_profile(eff_prof) / 1000U));
+        wire_wr_u32(w + 6, c->session_id);
 
         if (!srv_send_tcp(slot, RL_TCP_WELCOME, w, sizeof(w))) {
             return;
@@ -1505,58 +1519,43 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
         }
     } else if (type == RL_TCP_CTRL && plen >= 9U) {
         uint8_t ctype = pl[0];
-        uint32_t a0 = rd_u32(pl + 1);
-        uint32_t a1 = rd_u32(pl + 5);
+        uint32_t a0 = wire_rd_u32(pl + 1);
+        uint32_t a1 = wire_rd_u32(pl + 5);
         if (ctype == REMOTE_CTRL_ANALOG_METER) {
             c->analog_meter_active = (a0 != 0U);
-            if (s_rl.ctrl_cb) {
-                s_rl.ctrl_cb(ctype, a0, a1, s_rl.ctrl_ctx);
-            } else {
-                srv_sync_shared_modes();
-            }
+            srv_sync_shared_modes();
         } else if (ctype == REMOTE_CTRL_QRM_CONSOLE) {
             bool en = (a0 != 0U);
+            bool was_qrm = s_rl.srv_qrm_active;
             c->qrm_console_active = en;
-            if (s_rl.ctrl_cb) {
-                s_rl.ctrl_cb(ctype, a0, a1, s_rl.ctrl_ctx);
-            } else {
-                bool was_qrm = s_rl.srv_qrm_active;
-                srv_sync_shared_modes();
-                if (en && was_qrm) {
-                    /* Fresh 11-command DSP readback for newly joining QRM client */
-                    cat_engine_request_qrm_sync();
-                }
+            srv_sync_shared_modes();
+            if (en && was_qrm) {
+                /* Fresh 11-command DSP readback for newly joining QRM client */
+                cat_engine_request_qrm_sync();
             }
-        } else if (s_rl.ctrl_cb) {
-            if (ctype == REMOTE_CTRL_DVS_TOGGLE) {
-                s_rl.tx_owner_slot   = slot;
-                s_rl.tx_owner_set_ms = now_ms;
-            } else if (ctype == REMOTE_CTRL_DVS_STOP && s_rl.tx_owner_slot == slot) {
-                s_rl.tx_owner_slot = -1;
-            }
-            s_rl.ctrl_cb(ctype, a0, a1, s_rl.ctrl_ctx);
-        } else {
-            if (ctype == REMOTE_CTRL_TX_METER_SEL)      cat_engine_set_tx_meter_sel((uint8_t)a0);
-            else if (ctype == REMOTE_CTRL_QRM_SYNC)     cat_engine_request_qrm_sync();
-            else if (ctype == REMOTE_CTRL_SWR_RESET)    cat_engine_reset_swr_trip();
-            else if (ctype == REMOTE_CTRL_DVS_TOGGLE) {
-                s_rl.tx_owner_slot   = slot;
-                s_rl.tx_owner_set_ms = now_ms;
-                bool mute_tx = ((a0 >> 24) & 0x01U) != 0U;
-                int bnk = (int)((a0 >> 16) & 0xFFU);
-                int btn = (int)((a0 >> 8) & 0xFFU);
-                uint8_t ch = (uint8_t)(a0 & 0xFFU);
-                cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1, mute_tx);
-            } else if (ctype == REMOTE_CTRL_DVS_STOP) {
-                if (s_rl.tx_owner_slot == slot) s_rl.tx_owner_slot = -1;
-                cat_engine_dvs_stop();
-            } else if (ctype == REMOTE_CTRL_AMP_BYPASS) {
-                (void)amp_client_toggle_bypass();
-            } else if (ctype == REMOTE_CTRL_AMP_PWR_LVL) {
-                (void)amp_client_toggle_power_level();
-            } else if (ctype == REMOTE_CTRL_AMP_POWER_OFF) {
-                (void)amp_client_power_off();
-            }
+        } else if (ctype == REMOTE_CTRL_TX_METER_SEL) {
+            cat_engine_set_tx_meter_sel((uint8_t)a0);
+        } else if (ctype == REMOTE_CTRL_QRM_SYNC) {
+            cat_engine_request_qrm_sync();
+        } else if (ctype == REMOTE_CTRL_SWR_RESET) {
+            cat_engine_reset_swr_trip();
+        } else if (ctype == REMOTE_CTRL_DVS_TOGGLE) {
+            s_rl.tx_owner_slot   = slot;
+            s_rl.tx_owner_set_ms = now_ms;
+            bool mute_tx = ((a0 >> 24) & 0x01U) != 0U;
+            int bnk = (int)((a0 >> 16) & 0xFFU);
+            int btn = (int)((a0 >> 8) & 0xFFU);
+            uint8_t ch = (uint8_t)(a0 & 0xFFU);
+            cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1, mute_tx);
+        } else if (ctype == REMOTE_CTRL_DVS_STOP) {
+            if (s_rl.tx_owner_slot == slot) s_rl.tx_owner_slot = -1;
+            cat_engine_dvs_stop();
+        } else if (ctype == REMOTE_CTRL_AMP_BYPASS) {
+            (void)amp_client_toggle_bypass();
+        } else if (ctype == REMOTE_CTRL_AMP_PWR_LVL) {
+            (void)amp_client_toggle_power_level();
+        } else if (ctype == REMOTE_CTRL_AMP_POWER_OFF) {
+            (void)amp_client_power_off();
         }
     } else if (type == RL_TCP_SCOPE_CFG && plen >= RL_SCOPE_CFG_WIRE_SZ) {
         remote_scope_cfg_t nc;
@@ -1601,10 +1600,10 @@ static void handle_client_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t pl
         }
 #endif
         s_rl.st.remote_sdr_present = (pl[3] != 0U);
-        s_rl.session_id            = rd_u32(pl + 6);
+        s_rl.session_id            = wire_rd_u32(pl + 6);
         s_rl.st.connected = true;
         s_rl.connected_since_ms = now_ms;
-        s_rl.udp_rx_seq_valid = false;
+        memset(&s_rl.udp_loss, 0, sizeof(s_rl.udp_loss));
         audio_ring_reset();
         codecs_init_for_codec(&s_rl.st.codec);
         if (s_rl.st.codec == REMOTE_CODEC_NONE) {
@@ -1644,62 +1643,80 @@ static void handle_client_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t pl
     }
 }
 
+typedef void (*rl_tcp_frame_fn_t)(int ctx_id, uint8_t type, const uint8_t *pl, uint16_t plen, uint32_t now_ms);
+typedef void (*rl_tcp_drop_fn_t)(int ctx_id);
+
+static void rl_tcp_rx_pump(int *fd_ptr, uint8_t *rx_buf, size_t rx_cap, size_t *rx_len,
+                           int ctx_id, const char *peer_tag,
+                           rl_tcp_frame_fn_t on_frame, rl_tcp_drop_fn_t on_drop,
+                           uint32_t now_ms)
+{
+    for (int iter = 0; iter < 8 && *fd_ptr >= 0; iter++) {
+        size_t space = rx_cap - *rx_len;
+        if (space == 0) {
+            *rx_len = 0;
+            space = rx_cap;
+        }
+        ssize_t n = recv(*fd_ptr, rx_buf + *rx_len, space, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            on_drop(ctx_id);
+            break;
+        }
+        if (n == 0) {
+            on_drop(ctx_id);
+            break;
+        }
+        s_rl.bytes_rx_win += (uint32_t)n;
+        *rx_len += (size_t)n;
+
+        while (*fd_ptr >= 0 && *rx_len >= RL_TCP_HDR_SZ) {
+            if (rx_buf[0] != RL_MAGIC0 || rx_buf[1] != RL_MAGIC1 ||
+                rx_buf[2] != RL_PROTO_VER) {
+                printf("[REMOTE] Corrupt TCP frame header (%s) - dropping\n", peer_tag);
+                fflush(stdout);
+                on_drop(ctx_id);
+                break;
+            }
+            uint8_t  type = rx_buf[3];
+            uint16_t plen = wire_rd_u16(rx_buf + 6);
+            if (plen > RL_MAX_TCP_PAYLOAD) {
+                printf("[REMOTE] Oversized TCP frame (%u B, %s) - dropping\n",
+                       (unsigned)plen, peer_tag);
+                fflush(stdout);
+                on_drop(ctx_id);
+                break;
+            }
+            size_t total = RL_TCP_HDR_SZ + (size_t)plen;
+            if (*rx_len < total) break;
+
+            on_frame(ctx_id, type, rx_buf + RL_TCP_HDR_SZ, plen, now_ms);
+            if (*fd_ptr < 0) break;
+
+            size_t rem = *rx_len - total;
+            if (rem > 0) {
+                memmove(rx_buf, rx_buf + total, rem);
+            }
+            *rx_len = rem;
+        }
+    }
+}
+
+static void srv_tcp_drop_cb(int slot) { drop_server_client(slot, true); }
+static void cli_tcp_drop_cb(int unused) { (void)unused; drop_client_session(); }
+static void cli_tcp_frame_cb(int unused, uint8_t type, const uint8_t *pl, uint16_t plen, uint32_t now_ms)
+{
+    (void)unused;
+    handle_client_tcp_frame(type, pl, plen, now_ms);
+}
+
 static void poll_server_tcp_rx(uint32_t now_ms)
 {
     for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
         rl_srv_client_t *c = &s_rl.srv[i];
         if (c->tcp_fd < 0) continue;
-
-        for (int iter = 0; iter < 8 && c->tcp_fd >= 0; iter++) {
-            size_t space = sizeof(c->tcp_rx_buf) - c->tcp_rx_len;
-            if (space == 0) {
-                c->tcp_rx_len = 0;
-                space = sizeof(c->tcp_rx_buf);
-            }
-            ssize_t n = recv(c->tcp_fd, c->tcp_rx_buf + c->tcp_rx_len, space, 0);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                drop_server_client(i, true);
-                break;
-            }
-            if (n == 0) {
-                drop_server_client(i, true);
-                break;
-            }
-            s_rl.bytes_rx_win += (uint32_t)n;
-            c->tcp_rx_len += (size_t)n;
-
-            while (c->tcp_fd >= 0 && c->tcp_rx_len >= RL_TCP_HDR_SZ) {
-                if (c->tcp_rx_buf[0] != RL_MAGIC0 || c->tcp_rx_buf[1] != RL_MAGIC1 ||
-                    c->tcp_rx_buf[2] != RL_PROTO_VER) {
-                    printf("[REMOTE] Corrupt TCP frame header from %s - dropping client #%d\n",
-                           c->peer_ip, i + 1);
-                    fflush(stdout);
-                    drop_server_client(i, true);
-                    break;
-                }
-                uint8_t  type = c->tcp_rx_buf[3];
-                uint16_t plen = rd_u16(c->tcp_rx_buf + 6);
-                if (plen > RL_MAX_TCP_PAYLOAD) {
-                    printf("[REMOTE] Oversized TCP frame (%u B) from %s - dropping client #%d\n",
-                           (unsigned)plen, c->peer_ip, i + 1);
-                    fflush(stdout);
-                    drop_server_client(i, true);
-                    break;
-                }
-                size_t total = RL_TCP_HDR_SZ + (size_t)plen;
-                if (c->tcp_rx_len < total) break;
-
-                handle_server_tcp_frame(i, type, c->tcp_rx_buf + RL_TCP_HDR_SZ, plen, now_ms);
-                if (c->tcp_fd < 0) break;
-
-                size_t rem = c->tcp_rx_len - total;
-                if (rem > 0) {
-                    memmove(c->tcp_rx_buf, c->tcp_rx_buf + total, rem);
-                }
-                c->tcp_rx_len = rem;
-            }
-        }
+        rl_tcp_rx_pump(&c->tcp_fd, c->tcp_rx_buf, sizeof(c->tcp_rx_buf), &c->tcp_rx_len,
+                       i, c->peer_ip, handle_server_tcp_frame, srv_tcp_drop_cb, now_ms);
     }
 }
 
@@ -1737,128 +1754,67 @@ static void poll_client_tcp_rx(uint32_t now_ms)
         uint8_t hello[8];
         hello[0] = (uint8_t)s_rl.cfg.profile;
         hello[1] = local_codec_caps();
-        wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
-        wr_u32(hello + 4, 0U);
+        wire_wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
+        wire_wr_u32(hello + 4, 0U);
         if (cli_send_tcp(RL_TCP_HELLO, hello, sizeof(hello))) {
             s_rl.last_rx_ms = now_ms;
         }
         return;
     }
 
-    for (int iter = 0; iter < 8; iter++) {
-        size_t space = sizeof(s_rl.tcp_rx_buf) - s_rl.tcp_rx_len;
-        if (space == 0) {
-            s_rl.tcp_rx_len = 0;
-            space = sizeof(s_rl.tcp_rx_buf);
-        }
-        ssize_t n = recv(s_rl.tcp_fd, s_rl.tcp_rx_buf + s_rl.tcp_rx_len, space, 0);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            drop_client_session();
-            return;
-        }
-        if (n == 0) {
-            drop_client_session();
-            return;
-        }
-        s_rl.bytes_rx_win += (uint32_t)n;
-        s_rl.tcp_rx_len += (size_t)n;
+    rl_tcp_rx_pump(&s_rl.tcp_fd, s_rl.tcp_rx_buf, sizeof(s_rl.tcp_rx_buf), &s_rl.tcp_rx_len,
+                   0, "link", cli_tcp_frame_cb, cli_tcp_drop_cb, now_ms);
+}
 
-        while (s_rl.tcp_rx_len >= RL_TCP_HDR_SZ) {
-            if (s_rl.tcp_rx_buf[0] != RL_MAGIC0 || s_rl.tcp_rx_buf[1] != RL_MAGIC1 ||
-                s_rl.tcp_rx_buf[2] != RL_PROTO_VER) {
-                printf("[REMOTE] Corrupt TCP frame header - dropping link\n");
-                fflush(stdout);
-                drop_client_session();
-                return;
-            }
-            uint8_t  type = s_rl.tcp_rx_buf[3];
-            uint16_t plen = rd_u16(s_rl.tcp_rx_buf + 6);
-            if (plen > RL_MAX_TCP_PAYLOAD) {
-                printf("[REMOTE] Oversized TCP frame (%u B) - dropping link\n", (unsigned)plen);
-                fflush(stdout);
-                drop_client_session();
-                return;
-            }
-            size_t total = RL_TCP_HDR_SZ + (size_t)plen;
-            if (s_rl.tcp_rx_len < total) break;
-
-            handle_client_tcp_frame(type, s_rl.tcp_rx_buf + RL_TCP_HDR_SZ, plen, now_ms);
-            if (s_rl.tcp_fd < 0) return;
-
-            size_t rem = s_rl.tcp_rx_len - total;
-            if (rem > 0) {
-                memmove(s_rl.tcp_rx_buf, s_rl.tcp_rx_buf + total, rem);
-            }
-            s_rl.tcp_rx_len = rem;
+static void rl_update_audio_jitter(float expected_ms, uint32_t now_ms)
+{
+    if (s_rl.last_audio_rx_ms != 0U) {
+        float dt = (float)(now_ms - s_rl.last_audio_rx_ms);
+        float d = dt - expected_ms;
+        if (d < 0.0f) d = -d;
+        if (d < 200.0f) {
+            s_rl.jitter_est_ms += (d - s_rl.jitter_est_ms) * 0.125f;
+            s_rl.st.jitter_ms = (uint16_t)(s_rl.jitter_est_ms + 0.5f);
         }
     }
+    s_rl.last_audio_rx_ms = now_ms;
 }
 
 static void handle_audio_udp_rx(uint8_t type, const uint8_t *pl, uint16_t plen,
                                 uint16_t missed, uint32_t now_ms)
 {
     (void)missed;
+    int16_t *mono = s_rl.audio_mono_tmp;
+    size_t n_dec = 0;
+    float expected_ms = 20.0f;
+
     if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && (plen & 1U) == 0U) {
         size_t n_smps = plen / 2U;
         if (n_smps <= RL_WAN_FRAME_SMPS) {
-            int16_t *mono = s_rl.audio_mono_tmp;
             for (size_t i = 0; i < n_smps; i++) {
-                mono[i] = rd_i16(pl + i * 2U);
+                mono[i] = wire_rd_i16(pl + i * 2U);
             }
-            if (s_rl.last_audio_rx_ms != 0U) {
-                float expected = (float)n_smps * 1000.0f / (float)RL_AUDIO_RATE_HZ;
-                float dt = (float)(now_ms - s_rl.last_audio_rx_ms);
-                float d = dt - expected;
-                if (d < 0.0f) d = -d;
-                if (d < 200.0f) {
-                    s_rl.jitter_est_ms += (d - s_rl.jitter_est_ms) * 0.125f;
-                    s_rl.st.jitter_ms = (uint16_t)(s_rl.jitter_est_ms + 0.5f);
-                }
-            }
-            s_rl.last_audio_rx_ms = now_ms;
-            push_decoded_16k_mono_to_bridge(mono, n_smps);
+            expected_ms = (float)n_smps * 1000.0f / (float)RL_AUDIO_RATE_HZ;
+            n_dec = n_smps;
         }
     }
 #if defined(HAVE_OPUS)
     else if (type == RL_UDP_AUDIO_OPUS && s_rl.opus_dec && plen > 0) {
-        int16_t *mono = s_rl.audio_mono_tmp;
         if (missed > 0 && missed <= 2U) {
             int n_plc = opus_decode(s_rl.opus_dec, NULL, 0, mono, (int)RL_WAN_FRAME_SMPS, 0);
             if (n_plc > 0) push_decoded_16k_mono_to_bridge(mono, (size_t)n_plc);
         }
-        int n_dec = opus_decode(s_rl.opus_dec, pl, (opus_int32)plen, mono, (int)RL_WAN_FRAME_SMPS, 0);
-        if (n_dec > 0) {
-            if (s_rl.last_audio_rx_ms != 0U) {
-                float dt = (float)(now_ms - s_rl.last_audio_rx_ms);
-                float d = dt - 20.0f;
-                if (d < 0.0f) d = -d;
-                if (d < 200.0f) {
-                    s_rl.jitter_est_ms += (d - s_rl.jitter_est_ms) * 0.125f;
-                    s_rl.st.jitter_ms = (uint16_t)(s_rl.jitter_est_ms + 0.5f);
-                }
-            }
-            s_rl.last_audio_rx_ms = now_ms;
-            push_decoded_16k_mono_to_bridge(mono, (size_t)n_dec);
-        }
+        int n = opus_decode(s_rl.opus_dec, pl, (opus_int32)plen, mono, (int)RL_WAN_FRAME_SMPS, 0);
+        if (n > 0) n_dec = (size_t)n;
     }
 #endif
     else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U) {
-        int16_t *mono = s_rl.audio_mono_tmp;
-        size_t n_dec = ima_decode_block(pl, plen, mono, RL_WAN_FRAME_SMPS);
-        if (n_dec > 0) {
-            if (s_rl.last_audio_rx_ms != 0U) {
-                float dt = (float)(now_ms - s_rl.last_audio_rx_ms);
-                float d = dt - 20.0f;
-                if (d < 0.0f) d = -d;
-                if (d < 200.0f) {
-                    s_rl.jitter_est_ms += (d - s_rl.jitter_est_ms) * 0.125f;
-                    s_rl.st.jitter_ms = (uint16_t)(s_rl.jitter_est_ms + 0.5f);
-                }
-            }
-            s_rl.last_audio_rx_ms = now_ms;
-            push_decoded_16k_mono_to_bridge(mono, n_dec);
-        }
+        n_dec = ima_decode_block(pl, plen, mono, RL_WAN_FRAME_SMPS);
+    }
+
+    if (n_dec > 0U) {
+        rl_update_audio_jitter(expected_ms, now_ms);
+        push_decoded_16k_mono_to_bridge(mono, n_dec);
     }
 }
 
@@ -1880,9 +1836,9 @@ static void poll_udp_rx(uint32_t now_ms)
         if (buf[0] != RL_MAGIC0 || buf[1] != RL_MAGIC1 || buf[2] != RL_PROTO_VER) continue;
 
         uint8_t  type = buf[3];
-        uint32_t sid  = rd_u32(buf + 4);
-        uint16_t seq  = rd_u16(buf + 8);
-        uint16_t plen = rd_u16(buf + 10);
+        uint32_t sid  = wire_rd_u32(buf + 4);
+        uint16_t seq  = wire_rd_u16(buf + 8);
+        uint16_t plen = wire_rd_u16(buf + 10);
         if (plen > RL_MAX_UDP_PAYLOAD || (size_t)n < RL_UDP_HDR_SZ + (size_t)plen) continue;
 
         const uint8_t *pl = buf + RL_UDP_HDR_SZ;
@@ -1898,26 +1854,13 @@ static void poll_udp_rx(uint32_t now_ms)
             c->peer_udp_valid = true;
 
             uint16_t missed = 0;
-            if (c->udp_rx_seq_valid) {
-                uint16_t diff = (uint16_t)(seq - c->udp_rx_last_seq);
-                if (diff == 0 || diff > 32768U) {
-                    continue;
-                }
-                if (diff > 1U) {
-                    missed = (uint16_t)(diff - 1U);
-                    if (missed > 10U) missed = 10U;
-                    c->udp_rx_lost_win += missed;
-                }
-            }
-            c->udp_rx_seq_valid = true;
-            c->udp_rx_last_seq = seq;
-            c->udp_rx_ok_win++;
+            if (!rl_udp_loss_track(&c->udp_loss, seq, &missed)) continue;
 
             if (type == RL_UDP_HB_PING && plen >= 8U) {
                 uint8_t pong[10];
                 memcpy(pong, pl, 4);
-                wr_u32(pong + 4, now_ms);
-                wr_u16(pong + 8, c->loss_pct_x10);
+                wire_wr_u32(pong + 4, now_ms);
+                wire_wr_u16(pong + 8, c->udp_loss.loss_pct_x10);
                 udp_send_slot(c, RL_UDP_HB_PONG, pong, sizeof(pong));
             } else if (type == RL_UDP_AUDIO_PCM16 || type == RL_UDP_AUDIO_OPUS || type == RL_UDP_AUDIO_ADPCM) {
                 if (slot != s_rl.audio_slot || !c->has_audio || !s_rl.rig_online || s_rl.cfg.no_audio) {
@@ -1934,23 +1877,10 @@ static void poll_udp_rx(uint32_t now_ms)
         s_rl.last_rx_ms = now_ms;
 
         uint16_t missed = 0;
-        if (s_rl.udp_rx_seq_valid) {
-            uint16_t diff = (uint16_t)(seq - s_rl.udp_rx_last_seq);
-            if (diff == 0 || diff > 32768U) {
-                continue;
-            }
-            if (diff > 1U) {
-                missed = (uint16_t)(diff - 1U);
-                if (missed > 10U) missed = 10U;
-                s_rl.udp_rx_lost_win += missed;
-            }
-        }
-        s_rl.udp_rx_seq_valid = true;
-        s_rl.udp_rx_last_seq = seq;
-        s_rl.udp_rx_ok_win++;
+        if (!rl_udp_loss_track(&s_rl.udp_loss, seq, &missed)) continue;
 
         if (type == RL_UDP_HB_PONG && plen >= 10U) {
-            uint32_t sent_ms = rd_u32(pl);
+            uint32_t sent_ms = wire_rd_u32(pl);
             uint32_t rtt = now_ms - sent_ms;
             if (rtt < 5000U) {
                 if (s_rl.rtt_est_ms <= 0.1f) s_rl.rtt_est_ms = (float)rtt;
@@ -1967,36 +1897,36 @@ static void poll_udp_rx(uint32_t now_ms)
                                            (flags & 1U) != 0, (flags & 2U) != 0, (flags & 4U) != 0,
                                            now_ms);
         } else if (type == RL_UDP_AMP_RF && plen >= 10U) {
-            amp_client_apply_remote_rf(rd_u16(pl + 0), rd_u16(pl + 2),
-                                       rd_u16(pl + 4), rd_u16(pl + 6),
-                                       rd_u16(pl + 8));
+            amp_client_apply_remote_rf(wire_rd_u16(pl + 0), wire_rd_u16(pl + 2),
+                                       wire_rd_u16(pl + 4), wire_rd_u16(pl + 6),
+                                       wire_rd_u16(pl + 8));
         } else if (type == RL_UDP_SCOPE_ROW && plen >= 12U) {
-            uint32_t srate  = rd_u32(pl + 0);
-            uint16_t vx0    = rd_u16(pl + 4);
-            uint16_t vx1    = rd_u16(pl + 6);
+            uint32_t srate  = wire_rd_u32(pl + 0);
+            uint16_t vx0    = wire_rd_u16(pl + 4);
+            uint16_t vx1    = wire_rd_u16(pl + 6);
             uint8_t  sflags = pl[8];
-            uint16_t n_cols = rd_u16(pl + 10);
+            uint16_t n_cols = wire_rd_u16(pl + 10);
             if ((size_t)plen >= 12U + (size_t)n_cols &&
                 (n_cols == SCOPE_DISP_W || n_cols == SCOPE_DISP_W / 2U)) {
                 const uint8_t *cols = pl + 12U;
                 if (n_cols == SCOPE_DISP_W) {
-                    memcpy(s_rl.cli_scope_frame.levels, cols, SCOPE_DISP_W);
+                    memcpy(s_cli_scope_frame.levels, cols, SCOPE_DISP_W);
                 } else {
                     /* Linear 2x horizontal upscale from 480 -> 960 */
                     for (uint16_t i = 0; i < n_cols; i++) {
                         uint8_t c0 = cols[i];
                         uint8_t c1 = (i + 1U < n_cols) ? cols[i + 1U] : c0;
-                        s_rl.cli_scope_frame.levels[i * 2U]      = c0;
-                        s_rl.cli_scope_frame.levels[i * 2U + 1U] = (uint8_t)(((uint16_t)c0 + (uint16_t)c1) >> 1);
+                        s_cli_scope_frame.levels[i * 2U]      = c0;
+                        s_cli_scope_frame.levels[i * 2U + 1U] = (uint8_t)(((uint16_t)c0 + (uint16_t)c1) >> 1);
                     }
                 }
                 for (uint16_t x = 0; x < SCOPE_DISP_W; x++) {
-                    s_rl.cli_scope_frame.valid[x] = (vx0 < SCOPE_DISP_W && x >= vx0 && x <= vx1) ? 1U : 0U;
+                    s_cli_scope_frame.valid[x] = (vx0 < SCOPE_DISP_W && x >= vx0 && x <= vx1) ? 1U : 0U;
                 }
-                s_rl.cli_scope_frame.sample_rate_hz = srate;
-                s_rl.cli_scope_frame.live_hw        = (sflags & 1U) != 0U;
-                s_rl.cli_scope_frame.hi_res         = (sflags & 2U) != 0U;
-                s_rl.cli_scope_frame.seq++;
+                s_cli_scope_frame.sample_rate_hz = srate;
+                s_cli_scope_frame.live_hw        = (sflags & 1U) != 0U;
+                s_cli_scope_frame.hi_res         = (sflags & 2U) != 0U;
+                s_cli_scope_frame.seq++;
             }
         }
     }
@@ -2107,8 +2037,8 @@ static void start_client_connect(uint32_t now_ms)
         uint8_t hello[8];
         hello[0] = (uint8_t)s_rl.cfg.profile;
         hello[1] = local_codec_caps();
-        wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
-        wr_u32(hello + 4, 0U);
+        wire_wr_u16(hello + 2, (uint16_t)(active_timeout_ms() / 1000U));
+        wire_wr_u32(hello + 4, 0U);
         (void)cli_send_tcp(RL_TCP_HELLO, hello, sizeof(hello));
     }
 }
@@ -2122,6 +2052,9 @@ static void audio_tap_adapter(const int16_t *pcm, size_t frames, void *ctx)
 void remote_link_init(remote_cat_rx_cb_t cat_rx_cb, void *cat_ctx)
 {
     memset(&s_rl, 0, sizeof(s_rl));
+    memset(&s_srv_scope_snap, 0, sizeof(s_srv_scope_snap));
+    memset(&s_cli_scope_frame, 0, sizeof(s_cli_scope_frame));
+    memset(s_aud_ring, 0, sizeof(s_aud_ring));
     RL_MUTEX_INIT(s_rl.aud_lock);
     srv_init_slots();
     s_rl.tcp_listen_fd       = -1;
@@ -2132,12 +2065,6 @@ void remote_link_init(remote_cat_rx_cb_t cat_rx_cb, void *cat_ctx)
     s_rl.cat_rx_cb     = cat_rx_cb;
     s_rl.cat_ctx       = cat_ctx;
     s_rl.inited        = true;
-}
-
-void remote_link_set_ctrl_cb(remote_ctrl_cb_t ctrl_cb, void *ctx)
-{
-    s_rl.ctrl_cb  = ctrl_cb;
-    s_rl.ctrl_ctx = ctx;
 }
 
 void remote_link_set_status_cb(remote_status_cb_t st_cb, void *ctx)
@@ -2308,9 +2235,9 @@ void remote_link_tick(uint32_t now_ms)
         if (s_rl.last_hb_tx_ms == 0U || (now_ms - s_rl.last_hb_tx_ms) >= hb_int) {
             s_rl.last_hb_tx_ms = now_ms;
             uint8_t ping[8];
-            wr_u32(ping + 0, now_ms);
-            wr_u16(ping + 4, s_rl.st.loss_pct_x10);
-            wr_u16(ping + 6, s_rl.st.jitter_ms);
+            wire_wr_u32(ping + 0, now_ms);
+            wire_wr_u16(ping + 4, s_rl.st.loss_pct_x10);
+            wire_wr_u16(ping + 6, s_rl.st.jitter_ms);
             udp_send_client(RL_UDP_HB_PING, ping, sizeof(ping));
         }
     }
@@ -2330,32 +2257,12 @@ void remote_link_tick(uint32_t now_ms)
                 for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
                     rl_srv_client_t *c = &s_rl.srv[i];
                     if (c->tcp_fd < 0 || !c->welcomed) continue;
-                    uint32_t tot = c->udp_rx_ok_win + c->udp_rx_lost_win;
-                    if (tot > 0U) {
-                        uint32_t l10 = (c->udp_rx_lost_win * 1000U) / tot;
-                        if (l10 > 1000U) l10 = 1000U;
-                        c->loss_pct_x10 = (uint16_t)l10;
-                    } else {
-                        c->loss_pct_x10 = 0U;
-                    }
-                    c->udp_rx_ok_win   = 0;
-                    c->udp_rx_lost_win = 0;
-                    if (c->loss_pct_x10 > max_loss) {
-                        max_loss = c->loss_pct_x10;
-                    }
+                    uint16_t cl = rl_udp_loss_rollup(&c->udp_loss);
+                    if (cl > max_loss) max_loss = cl;
                 }
                 s_rl.st.loss_pct_x10 = max_loss;
             } else {
-                uint32_t tot = s_rl.udp_rx_ok_win + s_rl.udp_rx_lost_win;
-                if (tot > 0U) {
-                    uint32_t l10 = (s_rl.udp_rx_lost_win * 1000U) / tot;
-                    if (l10 > 1000U) l10 = 1000U;
-                    s_rl.st.loss_pct_x10 = (uint16_t)l10;
-                } else {
-                    s_rl.st.loss_pct_x10 = 0U;
-                }
-                s_rl.udp_rx_ok_win = 0;
-                s_rl.udp_rx_lost_win = 0;
+                s_rl.st.loss_pct_x10 = rl_udp_loss_rollup(&s_rl.udp_loss);
             }
             s_rl.bytes_rx_win = 0;
             s_rl.bytes_tx_win = 0;
@@ -2400,8 +2307,8 @@ bool remote_link_send_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1)
     }
     uint8_t pl[9];
     pl[0] = ctrl_type;
-    wr_u32(pl + 1, arg0);
-    wr_u32(pl + 5, arg1);
+    wire_wr_u32(pl + 1, arg0);
+    wire_wr_u32(pl + 5, arg1);
     (void)cli_send_tcp(RL_TCP_CTRL, pl, sizeof(pl));
     return true;
 }
@@ -2495,11 +2402,11 @@ bool remote_link_send_scope_cfg(const remote_scope_cfg_t *cfg)
 bool remote_link_get_scope_frame(remote_scope_frame_t *out, uint32_t *last_seq)
 {
     if (!out || !last_seq) return false;
-    if (s_rl.cli_scope_frame.seq == *last_seq || s_rl.cli_scope_frame.sample_rate_hz == 0U) {
+    if (s_cli_scope_frame.seq == *last_seq || s_cli_scope_frame.sample_rate_hz == 0U) {
         return false;
     }
-    *out = s_rl.cli_scope_frame;
-    *last_seq = s_rl.cli_scope_frame.seq;
+    *out = s_cli_scope_frame;
+    *last_seq = s_cli_scope_frame.seq;
     return true;
 }
 
@@ -2512,11 +2419,11 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
     /* Fast RF watts/SWR stream over UDP during OPERATE */
     if (st->state == AMP_STATE_OPERATE) {
         uint8_t rf[10];
-        wr_u16(rf + 0, st->in_fwd_x10);
-        wr_u16(rf + 2, st->out_fwd_x10);
-        wr_u16(rf + 4, st->out_rev_x10);
-        wr_u16(rf + 6, st->out_fwd_peak_x10);
-        wr_u16(rf + 8, st->swr_x100);
+        wire_wr_u16(rf + 0, st->in_fwd_x10);
+        wire_wr_u16(rf + 2, st->out_fwd_x10);
+        wire_wr_u16(rf + 4, st->out_rev_x10);
+        wire_wr_u16(rf + 6, st->out_fwd_peak_x10);
+        wire_wr_u16(rf + 8, st->swr_x100);
 
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
             rl_srv_client_t *c = &s_rl.srv[i];

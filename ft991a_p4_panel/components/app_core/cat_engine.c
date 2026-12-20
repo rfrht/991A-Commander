@@ -3,6 +3,7 @@
 #endif
 #include "cat_engine.h"
 #include "btn_store.h"
+#include "remote_link.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -443,7 +444,7 @@ static void dvs_fire_channel(uint32_t now_ms)
 void cat_engine_dvs_stop(void)
 {
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(7U, 0, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_DVS_STOP, 0, 0, s_cat.remote_ctrl_ctx);
         return;
     }
     if (!s_cat.state.dvs_active) return;
@@ -466,7 +467,7 @@ void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause
                           (((uint32_t)(bank_idx & 0xFF)) << 16) |
                           (((uint32_t)(btn_idx & 0xFF)) << 8) |
                           ((uint32_t)(ch & 0xFF));
-        s_cat.remote_ctrl_cb(6U, packed, (uint32_t)pause_sec, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_DVS_TOGGLE, packed, (uint32_t)pause_sec, s_cat.remote_ctrl_ctx);
         return;
     }
     if (s_cat.state.swr_tripped) return;
@@ -495,7 +496,7 @@ void cat_engine_dvs_toggle(int bank_idx, int btn_idx, uint8_t ch, uint16_t pause
 void cat_engine_reset_swr_trip(void)
 {
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(5U, 0, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_SWR_RESET, 0, 0, s_cat.remote_ctrl_ctx);
     }
     if (!s_cat.state.swr_tripped) return;
     s_cat.state.swr_tripped = false;
@@ -541,7 +542,7 @@ void cat_engine_set_analog_meter_mode(bool enable)
     s_cat.rm0_last_if_ms = s_cat.last_now_ms;
 
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(1U, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_ANALOG_METER, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
     } else if (enable && s_cat.poll_enabled && s_cat.tx_fn) {
         /* Sync current TX meter selection & TX status, then kick off ping-pong */
         send_raw_internal("MS;TX;", false);
@@ -577,7 +578,7 @@ void cat_engine_set_tx_meter_sel(uint8_t ms_code)
     s_cat.rm0_peak_ms = s_cat.last_now_ms;
     s_cat.rm0_last_tx_ms = s_cat.last_now_ms;
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(2U, (uint32_t)ms_code, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_TX_METER_SEL, (uint32_t)ms_code, 0, s_cat.remote_ctrl_ctx);
     } else {
         char cmd[8];
         snprintf(cmd, sizeof(cmd), "MS%u;", (unsigned)ms_code);
@@ -598,7 +599,7 @@ void cat_engine_set_qrm_console_mode(bool enable)
         s_cat.qrm_burst_step = 255;
     }
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(3U, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_QRM_CONSOLE, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
     }
     notify_state();
 }
@@ -607,7 +608,7 @@ void cat_engine_request_qrm_sync(void)
 {
     s_cat.qrm_burst_step = 0;
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
-        s_cat.remote_ctrl_cb(4U, 0, 0, s_cat.remote_ctrl_ctx);
+        s_cat.remote_ctrl_cb(REMOTE_CTRL_QRM_SYNC, 0, 0, s_cat.remote_ctrl_ctx);
     }
 }
 
@@ -1022,13 +1023,6 @@ static const char *pick_priority_unpolled_button(uint32_t now_ms)
     return pick_priority_unpolled_in(btns, count, now_ms);
 }
 
-static const char *pick_priority_unpolled_scope_button(uint32_t now_ms)
-{
-    int count = 0;
-    cat_btn_t *sc_btns = btn_store_get_scope_buttons(&count);
-    return pick_priority_unpolled_in(sc_btns, count, now_ms);
-}
-
 static const char *pick_next_due_in(cat_btn_t *btns, int count, uint8_t *cursor, uint32_t now_ms)
 {
     if (!btns || count <= 0 || !cursor) return NULL;
@@ -1131,6 +1125,25 @@ static void send_remote_btn_poll(const char *cmd)
     }
     buf[len] = '\0';
     (void)s_cat.remote_cat_tx_cb(buf, len, s_cat.remote_cat_tx_ctx);
+}
+
+static void remote_poll_deck(cat_btn_t *btns, int count, uint8_t *cursor, uint32_t now_ms)
+{
+    if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
+        const char *prio = pick_priority_unpolled_in(btns, count, now_ms);
+        if (prio) {
+            s_cat.remote_last_poll_ms = now_ms;
+            send_remote_btn_poll(prio);
+            return;
+        }
+    }
+    if ((now_ms - s_cat.remote_last_poll_ms) >= 350U) {
+        const char *due = pick_next_due_in(btns, count, cursor, now_ms);
+        if (due) {
+            s_cat.remote_last_poll_ms = now_ms;
+            send_remote_btn_poll(due);
+        }
+    }
 }
 
 void cat_engine_tick(uint32_t now_ms)
@@ -1245,37 +1258,13 @@ void cat_engine_tick(uint32_t now_ms)
                     }
                 }
             } else if (s_cat.state.scope_mode) {
-                if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
-                    const char *sc_prio = pick_priority_unpolled_scope_button(now_ms);
-                    if (sc_prio) {
-                        s_cat.remote_last_poll_ms = now_ms;
-                        send_remote_btn_poll(sc_prio);
-                        return;
-                    }
-                }
-                if ((now_ms - s_cat.remote_last_poll_ms) >= 350U) {
-                    const char *sc_q = pick_next_due_scope_button_poll(now_ms);
-                    if (sc_q) {
-                        s_cat.remote_last_poll_ms = now_ms;
-                        send_remote_btn_poll(sc_q);
-                    }
-                }
+                int sc_cnt = 0;
+                cat_btn_t *sc_btns = btn_store_get_scope_buttons(&sc_cnt);
+                remote_poll_deck(sc_btns, sc_cnt, &s_cat.scope_btn_poll_cursor, now_ms);
             } else if (!s_cat.state.qrm_console_mode) {
-                if ((now_ms - s_cat.remote_last_poll_ms) >= 120U) {
-                    const char *prio_q = pick_priority_unpolled_button(now_ms);
-                    if (prio_q) {
-                        s_cat.remote_last_poll_ms = now_ms;
-                        send_remote_btn_poll(prio_q);
-                        return;
-                    }
-                }
-                if ((now_ms - s_cat.remote_last_poll_ms) >= 350U) {
-                    const char *btn_q = pick_next_due_button_poll(now_ms);
-                    if (btn_q) {
-                        s_cat.remote_last_poll_ms = now_ms;
-                        send_remote_btn_poll(btn_q);
-                    }
-                }
+                int cnt = 0;
+                cat_btn_t *btns = btn_store_get_all(&cnt);
+                remote_poll_deck(btns, cnt, &s_cat.btn_poll_cursor, now_ms);
             }
         }
         return;
@@ -1609,100 +1598,55 @@ void cat_format_state_timer(uint32_t elapsed_sec, char *out, size_t out_sz)
     }
 }
 
-uint16_t cat_meter_po_watts(uint8_t raw)
+typedef struct {
+    uint8_t  raw;
+    uint16_t val;
+} cat_lut_pt_t;
+
+static uint16_t cat_lut_interp(uint8_t raw, const cat_lut_pt_t *lut, size_t n)
 {
-    static const struct {
-        uint8_t  raw;
-        uint16_t watts;
-    } lut[] = {
-        {   0,   0 },
-        {  35,   5 },
-        {  61,  10 },
-        {  85,  20 },
-        { 111,  30 },
-        { 150,  50 },
-        { 204, 100 },
-        { 255, 150 },
-    };
-    const size_t n = sizeof(lut) / sizeof(lut[0]);
-
-    if (raw == 0) return 0;
-
     for (size_t i = 1; i < n; i++) {
         if (raw <= lut[i].raw) {
             uint32_t r0 = lut[i - 1].raw;
             uint32_t r1 = lut[i].raw;
-            uint32_t w0 = lut[i - 1].watts;
-            uint32_t w1 = lut[i].watts;
-            return (uint16_t)(w0 + ((uint32_t)(raw - r0) * (w1 - w0) + (r1 - r0) / 2U) / (r1 - r0));
+            uint32_t v0 = lut[i - 1].val;
+            uint32_t v1 = lut[i].val;
+            return (uint16_t)(v0 + ((uint32_t)(raw - r0) * (v1 - v0) + (r1 - r0) / 2U) / (r1 - r0));
         }
     }
-    return lut[n - 1].watts;
+    return lut[n - 1].val;
+}
+
+uint16_t cat_meter_po_watts(uint8_t raw)
+{
+    static const cat_lut_pt_t lut[] = {
+        {   0,   0 }, {  35,   5 }, {  61,  10 }, {  85,  20 },
+        { 111,  30 }, { 150,  50 }, { 204, 100 }, { 255, 150 },
+    };
+    if (raw == 0) return 0;
+    return cat_lut_interp(raw, lut, sizeof(lut) / sizeof(lut[0]));
 }
 
 uint16_t cat_meter_swr_x10(uint8_t raw)
 {
-    static const struct {
-        uint8_t  raw;
-        uint16_t swr10;
-    } lut[] = {
-        {   0, 10 }, /* 1.0 */
-        {  13, 11 }, /* 1.1 */
-        {  24, 12 }, /* 1.2 */
-        {  35, 13 }, /* 1.3 */
-        {  52, 15 }, /* 1.5 */
-        {  89, 20 }, /* 2.0 */
-        { 130, 30 }, /* 3.0 */
-        { 170, 50 }, /* 5.0 */
-        { 212, 99 }, /* 9.9 */
+    static const cat_lut_pt_t lut[] = {
+        {   0, 10 }, {  13, 11 }, {  24, 12 }, {  35, 13 },
+        {  52, 15 }, {  89, 20 }, { 130, 30 }, { 170, 50 },
+        { 212, 99 },
     };
-    const size_t n = sizeof(lut) / sizeof(lut[0]);
-
     if (raw == 0) return 10;
     if (raw >= 213) return 999;
-
-    for (size_t i = 1; i < n; i++) {
-        if (raw <= lut[i].raw) {
-            uint32_t r0 = lut[i - 1].raw;
-            uint32_t r1 = lut[i].raw;
-            uint32_t s0 = lut[i - 1].swr10;
-            uint32_t s1 = lut[i].swr10;
-            return (uint16_t)(s0 + ((uint32_t)(raw - r0) * (s1 - s0) + (r1 - r0) / 2U) / (r1 - r0));
-        }
-    }
-    return 999;
+    return cat_lut_interp(raw, lut, sizeof(lut) / sizeof(lut[0]));
 }
 
 void cat_format_smeter(uint8_t raw, char *out, size_t out_sz)
 {
     if (!out || out_sz == 0) return;
 
-    static const struct {
-        uint8_t raw;
-        uint8_t s_unit;
-    } s_lut[] = {
-        {   0, 0 },
-        {  10, 1 },
-        {  23, 2 },
-        {  40, 3 },
-        {  50, 4 },
-        {  65, 5 },
-        {  80, 6 },
-        {  95, 7 },
-        { 114, 8 },
-        { 130, 9 },
-    };
-    static const struct {
-        uint8_t raw;
-        uint8_t db;
-    } p_lut[] = {
-        { 130,  0 },
-        { 150, 10 },
-        { 170, 20 },
-        { 190, 30 },
-        { 215, 40 },
-        { 235, 50 },
-        { 255, 60 },
+    static const uint8_t s_raw[] = { 0, 10, 23, 40, 50, 65, 80, 95, 114, 130 };
+    static const cat_lut_pt_t p_lut[] = {
+        { 130,  0 }, { 150, 10 }, { 170, 20 }, { 190, 30 },
+        { 215, 40 }, { 235, 50 }, { 255, 60 },
     };
 
     if (raw < 10U) {
@@ -1712,31 +1656,21 @@ void cat_format_smeter(uint8_t raw, char *out, size_t out_sz)
     if (raw <= 130U) {
         uint8_t best = 1;
         uint8_t best_diff = 255;
-        for (size_t i = 1; i < sizeof(s_lut) / sizeof(s_lut[0]); i++) {
-            uint8_t diff = (raw >= s_lut[i].raw) ? (uint8_t)(raw - s_lut[i].raw)
-                                                 : (uint8_t)(s_lut[i].raw - raw);
+        for (size_t i = 1; i < sizeof(s_raw) / sizeof(s_raw[0]); i++) {
+            uint8_t diff = (raw >= s_raw[i]) ? (uint8_t)(raw - s_raw[i])
+                                             : (uint8_t)(s_raw[i] - raw);
             if (diff <= best_diff) {
                 best_diff = diff;
-                best = s_lut[i].s_unit;
+                best = (uint8_t)i;
             }
         }
         snprintf(out, out_sz, "S%u", (unsigned)best);
         return;
     }
 
-    for (size_t i = 1; i < sizeof(p_lut) / sizeof(p_lut[0]); i++) {
-        if (raw <= p_lut[i].raw) {
-            uint32_t r0 = p_lut[i - 1].raw;
-            uint32_t r1 = p_lut[i].raw;
-            uint32_t d0 = p_lut[i - 1].db;
-            uint32_t d1 = p_lut[i].db;
-            uint32_t db = d0 + ((uint32_t)(raw - r0) * (d1 - d0) + (r1 - r0) / 2U) / (r1 - r0);
-            if (db == 0U) snprintf(out, out_sz, "S9");
-            else snprintf(out, out_sz, "S9+%u", (unsigned)db);
-            return;
-        }
-    }
-    snprintf(out, out_sz, "S9+60");
+    uint16_t db = cat_lut_interp(raw, p_lut, sizeof(p_lut) / sizeof(p_lut[0]));
+    if (db == 0U) snprintf(out, out_sz, "S9");
+    else snprintf(out, out_sz, "S9+%u", (unsigned)db);
 }
 
 bool cat_dsp_is_cw_mode(const char *mode_str)
