@@ -1,6 +1,8 @@
 #include "p4_display.h"
 
 #include <math.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
@@ -53,6 +55,7 @@ static lv_indev_t *s_touch_indev = NULL;
 
 static bool s_bl_inited = false;
 static bool s_bl_on = false;
+static bool s_panel_sleeping = false;
 static uint8_t s_bl_saved_pct = 100;
 
 /* Guition JC1060P470C_I_W_Y (P4V3X / New Panel) JD9165 init sequence */
@@ -176,7 +179,7 @@ void ft991a_set_backlight_pct(uint8_t pct)
         return;
     }
     s_bl_saved_pct = pct;
-    if (s_bl_on) {
+    if (s_bl_on && !s_panel_sleeping) {
         apply_backlight_hw(pct);
     }
 }
@@ -184,8 +187,39 @@ void ft991a_set_backlight_pct(uint8_t pct)
 void ft991a_set_backlight(bool on)
 {
     s_bl_on = on;
-    apply_backlight_hw(on ? s_bl_saved_pct : 0U);
-    ESP_LOGI(TAG, "Backlight %s (%u%%)", on ? "ON" : "OFF", (unsigned)(on ? s_bl_saved_pct : 0U));
+    uint8_t eff_pct = (on && !s_panel_sleeping) ? s_bl_saved_pct : 0U;
+    apply_backlight_hw(eff_pct);
+    ESP_LOGI(TAG, "Backlight %s (%u%%)", on ? "ON" : "OFF", (unsigned)eff_pct);
+}
+
+void p4_display_set_sleep(bool sleep)
+{
+    if (s_panel_sleeping == sleep) return;
+    s_panel_sleeping = sleep;
+
+    if (sleep) {
+        s_bl_on = false;
+        apply_backlight_hw(0U);
+        if (s_dbi_io) {
+            const uint8_t page0 = 0x00U;
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x30, &page0, 1));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x28, NULL, 0));
+            vTaskDelay(pdMS_TO_TICKS(20));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x10, NULL, 0));
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        ESP_LOGI(TAG, "JD9165 panel entered sleep");
+    } else {
+        if (s_dbi_io) {
+            const uint8_t page0 = 0x00U;
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x30, &page0, 1));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x11, NULL, 0));
+            vTaskDelay(pdMS_TO_TICKS(120));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_tx_param(s_dbi_io, 0x29, NULL, 0));
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        ESP_LOGI(TAG, "JD9165 panel resumed from sleep");
+    }
 }
 
 static esp_err_t init_gt911_at_addr(uint8_t dev_addr, bool hw_reset, esp_lcd_touch_handle_t *out_tp)

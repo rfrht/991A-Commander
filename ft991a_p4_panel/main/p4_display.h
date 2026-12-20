@@ -24,6 +24,9 @@ void p4_display_unlock(void);
 void ft991a_set_backlight_pct(uint8_t pct);
 void ft991a_set_backlight(bool on);
 
+/* Put JD9165 LCD glass into DCS Sleep-In (0x28/0x10) or wake via Sleep-Out (0x11/0x29). */
+void p4_display_set_sleep(bool sleep);
+
 lv_display_t *p4_display_get_disp(void);
 lv_indev_t   *p4_display_get_touch_indev(void);
 

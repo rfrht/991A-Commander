@@ -32,6 +32,7 @@
 
 static int s_serial_fd = -1;
 static bool s_headless = false;
+static bool s_sim_quiesced = false;
 static volatile sig_atomic_t s_quit = 0;
 static bool s_last_rig_online = false;
 static bool s_last_sdr_present = false;
@@ -279,6 +280,35 @@ static void on_sim_standby(bool sleeping)
     fflush(stdout);
 }
 
+static void on_sim_quiesce(bool quiesce)
+{
+    if (s_headless || s_sim_quiesced == quiesce) return;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    uint32_t now_ms = sim_now_ms();
+    s_sim_quiesced = quiesce;
+    if (quiesce) {
+        printf("[QUIESCE] Tier 2 quiesce active (:9911 closed, HTTP/audio/amp paused - tap to wake)\n");
+        fflush(stdout);
+        remote_link_shutdown();
+        sim_http_set_enabled(false);
+        sim_amp_ws_configure(false, cfg->amp.ip);
+        sim_audio_configure(false, cfg->remote.role);
+        cat_engine_set_polling(false, 125);
+    } else {
+        printf("[QUIESCE] Resuming from Tier 2 quiesce\n");
+        fflush(stdout);
+        cat_engine_set_polling(s_serial_fd >= 0, 125);
+        remote_link_apply_config(&cfg->remote, now_ms);
+        bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
+                         (cfg->remote.role != REMOTE_ROLE_CLIENT);
+        sim_amp_ws_configure(local_amp, cfg->amp.ip);
+        sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+        if (cfg->http_enabled) {
+            sim_http_init(SIM_HTTP_PORT, SIM_JSON_PATH);
+        }
+    }
+}
+
 static void on_sim_scope_cfg(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
                              int16_t gain_db10, int16_t ppm)
 {
@@ -341,6 +371,7 @@ int main(int argc, char **argv)
         ui_panel_init(on_ui_btn_cat_tx);
         ui_panel_set_http_toggle_cb(on_sim_http_toggle);
         ui_panel_set_standby_cb(on_sim_standby);
+        ui_panel_set_quiesce_cb(on_sim_quiesce);
         ui_panel_set_remote_cfg_cb(on_sim_remote_cfg_changed);
         ui_panel_set_scope_cfg_cb(on_sim_scope_cfg);
     }
@@ -394,6 +425,13 @@ int main(int argc, char **argv)
     }
 
     while (!s_quit) {
+        if (!s_headless && s_sim_quiesced) {
+            uint32_t sleep_ms = lv_timer_handler();
+            if (sleep_ms > 25) sleep_ms = 25;
+            usleep(sleep_ms * 1000);
+            continue;
+        }
+
         uint32_t now_ms = sim_now_ms();
 
         if (s_serial_fd >= 0) {

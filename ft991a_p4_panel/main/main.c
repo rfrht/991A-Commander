@@ -42,6 +42,9 @@ static const char *TAG = "ft991a_p4";
 static httpd_handle_t s_httpd = NULL;
 static bool           s_net_has_ip = false;
 static char           s_active_ip[24] = "";
+static bool           s_quiesced = false;
+static bool           s_quiesce_req_pending = false;
+static bool           s_quiesce_req_val = false;
 
 /* Synchronizes btn_store/cat_engine access between httpd task and app_main */
 static SemaphoreHandle_t s_state_lock = NULL;
@@ -54,6 +57,16 @@ static bool              s_pending_cfg_ok = false;
 static void on_esp_standby(bool sleeping)
 {
     ft991a_set_backlight(!sleeping);
+}
+
+static void on_esp_quiesce(bool quiesce)
+{
+    if (quiesce) {
+        /* Immediate visual cue at the 400 ms long-press threshold */
+        ft991a_set_backlight(false);
+    }
+    s_quiesce_req_val     = quiesce;
+    s_quiesce_req_pending = true;
 }
 
 static void on_esp_backlight_changed(uint8_t pct, bool commit)
@@ -128,6 +141,13 @@ void ft991a_init_sntp(void)
     ESP_LOGI(TAG, "SNTP client started (pool.ntp.org)");
 }
 
+void ft991a_stop_sntp(void)
+{
+    if (!esp_sntp_enabled()) return;
+    esp_sntp_stop();
+    ESP_LOGI(TAG, "SNTP client stopped");
+}
+
 static esp_err_t http_root_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
@@ -191,6 +211,12 @@ static esp_err_t http_cfg_post_handler(httpd_req_t *req)
     (void)xSemaphoreTake(s_cfg_done_sem, 0);
 
     xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+    if (s_quiesced) {
+        xSemaphoreGiveRecursive(s_state_lock);
+        xSemaphoreGive(s_cfg_req_lock);
+        free(buf);
+        return httpd_resp_send_500(req);
+    }
     s_pending_cfg_json = buf;
     s_pending_cfg_done = false;
     s_pending_cfg_ok   = false;
@@ -253,7 +279,7 @@ void ft991a_stop_http_server(void)
 static void on_esp_http_toggle(bool enable)
 {
     if (enable) {
-        if (s_net_has_ip) {
+        if (s_net_has_ip && !s_quiesced) {
             ft991a_start_http_server();
         }
     } else {
@@ -332,7 +358,7 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
 static void apply_esp_remote_config(uint32_t now_ms)
 {
     const panel_remote_cfg_t *rcfg = &btn_store_get_cfg()->remote;
-    if (rcfg->role == REMOTE_ROLE_LOCAL || s_net_has_ip) {
+    if (!s_quiesced && (rcfg->role == REMOTE_ROLE_LOCAL || s_net_has_ip)) {
         remote_link_apply_config(rcfg, now_ms);
     } else {
         panel_remote_cfg_t idle_cfg = *rcfg;
@@ -414,6 +440,7 @@ void app_main(void)
     ui_panel_set_net_status("NO LINK");
     ui_panel_set_http_toggle_cb(on_esp_http_toggle);
     ui_panel_set_standby_cb(on_esp_standby);
+    ui_panel_set_quiesce_cb(on_esp_quiesce);
     ui_panel_set_backlight_cb(on_esp_backlight_changed);
     ui_panel_set_remote_cfg_cb(on_esp_remote_cfg_changed);
     ui_panel_set_scope_available(false);
@@ -448,7 +475,9 @@ void app_main(void)
     uint8_t rx_buf[128];
     while (1) {
         int n = 0;
-        if (is_client) {
+        if (s_quiesced) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        } else if (is_client) {
             vTaskDelay(pdMS_TO_TICKS(4));
         } else {
             n = uart_read_bytes(CAT_UART_PORT, rx_buf, sizeof(rx_buf), pdMS_TO_TICKS(5));
@@ -459,43 +488,6 @@ void app_main(void)
         if (s_state_lock) {
             xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
         }
-
-        ui_net_state_t nst;
-        char active_ip[24];
-        if (p4_net_poll_state(&nst, active_ip, sizeof(active_ip))) {
-            ui_panel_update_net_state(&nst);
-            bool prev_has_ip = s_net_has_ip;
-            bool has_ip = (active_ip[0] != '\0');
-            bool ip_changed = (strcmp(active_ip, s_active_ip) != 0);
-            s_net_has_ip = has_ip;
-            snprintf(s_active_ip, sizeof(s_active_ip), "%s", active_ip);
-            if (has_ip) {
-                char url[40];
-                snprintf(url, sizeof(url), "%s:%u", active_ip, (unsigned)HTTP_SERVER_PORT);
-                ui_panel_set_net_status(url);
-                ft991a_init_sntp();
-                if (btn_store_get_cfg()->http_enabled) {
-                    ft991a_start_http_server();
-                }
-            } else {
-                ui_panel_set_net_status("NO LINK");
-                ft991a_stop_http_server();
-            }
-            if (has_ip != prev_has_ip) {
-                apply_esp_remote_config(now_ms);
-            } else if (has_ip && ip_changed) {
-                remote_link_force_reconnect(now_ms);
-            }
-        }
-
-        if (n > 0) {
-            cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
-        }
-
-        remote_link_tick(now_ms);
-        amp_client_tick(now_ms);
-        cat_engine_tick(now_ms);
-        ui_panel_tick();
 
         if (s_pending_cfg_json != NULL) {
             bool ok = panel_json_apply_config(s_pending_cfg_json);
@@ -512,6 +504,122 @@ void app_main(void)
             if (s_cfg_done_sem) {
                 xSemaphoreGive(s_cfg_done_sem);
             }
+        }
+
+        bool do_quiesce = false;
+        bool do_wake    = false;
+        if (s_quiesce_req_pending) {
+            s_quiesce_req_pending = false;
+            if (s_quiesce_req_val && !s_quiesced) {
+                s_quiesced = true;
+                remote_link_shutdown();
+                cat_engine_set_polling(false, 125);
+                do_quiesce = true;
+            } else if (!s_quiesce_req_val && s_quiesced) {
+                do_wake = true;
+            }
+        }
+
+        if (do_quiesce) {
+            if (s_state_lock) {
+                xSemaphoreGiveRecursive(s_state_lock);
+            }
+            p4_display_unlock();
+
+            /* Stop HTTP/SNTP and sleep JD9165 outside display/state locks to prevent deadlocks */
+            ft991a_stop_http_server();
+            ft991a_stop_sntp();
+            p4_display_set_sleep(true);
+            ESP_LOGI(TAG, "Unit quiesced (panel sleep, :9911 closed, HTTP/SNTP stopped)");
+            continue;
+        }
+
+        if (do_wake) {
+            if (s_state_lock) {
+                xSemaphoreGiveRecursive(s_state_lock);
+            }
+            p4_display_unlock();
+
+            /* Wake JD9165 glass before restoring network services and backlight */
+            p4_display_set_sleep(false);
+
+            uint32_t wake_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            p4_display_lock(0);
+            if (s_state_lock) {
+                xSemaphoreTakeRecursive(s_state_lock, portMAX_DELAY);
+            }
+            s_quiesced = false;
+            is_client = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);
+            if (!is_client) {
+                (void)uart_flush_input(CAT_UART_PORT);
+            }
+            cat_engine_set_polling(true, 125);
+            apply_esp_remote_config(wake_ms);
+            lv_display_t *disp = p4_display_get_disp();
+            if (disp) {
+                lv_refr_now(disp);
+            }
+            bool want_sntp = s_net_has_ip;
+            bool want_http = s_net_has_ip && btn_store_get_cfg()->http_enabled;
+            if (s_state_lock) {
+                xSemaphoreGiveRecursive(s_state_lock);
+            }
+            p4_display_unlock();
+
+            ft991a_set_backlight(true);
+            if (want_sntp) {
+                ft991a_init_sntp();
+            }
+            if (want_http) {
+                ft991a_start_http_server();
+            }
+            ESP_LOGI(TAG, "Unit resumed from quiesce");
+            continue;
+        }
+
+        ui_net_state_t nst;
+        char active_ip[24];
+        if (p4_net_poll_state(&nst, active_ip, sizeof(active_ip))) {
+            ui_panel_update_net_state(&nst);
+            bool prev_has_ip = s_net_has_ip;
+            bool has_ip = (active_ip[0] != '\0');
+            bool ip_changed = (strcmp(active_ip, s_active_ip) != 0);
+            s_net_has_ip = has_ip;
+            snprintf(s_active_ip, sizeof(s_active_ip), "%s", active_ip);
+            if (has_ip) {
+                char url[40];
+                snprintf(url, sizeof(url), "%s:%u", active_ip, (unsigned)HTTP_SERVER_PORT);
+                ui_panel_set_net_status(url);
+                if (!s_quiesced) {
+                    ft991a_init_sntp();
+                    if (btn_store_get_cfg()->http_enabled) {
+                        ft991a_start_http_server();
+                    }
+                }
+            } else {
+                ui_panel_set_net_status("NO LINK");
+                if (!s_quiesced) {
+                    ft991a_stop_http_server();
+                }
+            }
+            if (!s_quiesced) {
+                if (has_ip != prev_has_ip) {
+                    apply_esp_remote_config(now_ms);
+                } else if (has_ip && ip_changed) {
+                    remote_link_force_reconnect(now_ms);
+                }
+            }
+        }
+
+        if (!s_quiesced) {
+            if (n > 0) {
+                cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
+            }
+
+            remote_link_tick(now_ms);
+            amp_client_tick(now_ms);
+            cat_engine_tick(now_ms);
+            ui_panel_tick();
         }
 
         is_client = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);

@@ -927,10 +927,19 @@ static lv_obj_t *s_lbl_swr_alarm_val = NULL;
 static lv_obj_t *s_lbl_swr_alarm_sub = NULL;
 static bool      s_in_swr_alarm = false;
 
-/* Touch-Only Display Standby Shield */
+/* Touch-Only Display Standby & Manual Tier 2 Quiesce Shield */
+#define SLEEP_QUIESCE_WAKE_GUARD_MS 650U
 static lv_obj_t       *s_sleep_shield = NULL;
 static ui_standby_cb_t s_standby_cb = NULL;
+static ui_quiesce_cb_t s_quiesce_cb = NULL;
 static bool            s_sleeping = false;
+static bool            s_sleep_quiesced = false;
+static uint32_t        s_sleep_wake_guard_until_ms = 0;
+static bool            s_pwr_long_press_consumed = false;
+
+static void rem_kb_set_visible(bool show);
+static void wifi_kb_set_visible(bool show);
+static void clar_stop_repeat(void);
 
 typedef struct {
     const char *label;      /* Button text */
@@ -985,26 +994,65 @@ static const band_def_t k_bands[12] = {
     { "430", "BS16;", 420000000UL, 450000000UL, 0xEC407A },
 };
 
-static void set_standby_state(bool sleep_now)
+static void ui_close_all_modals(void)
 {
-    if (s_sleeping == sleep_now) return;
-    s_sleeping = sleep_now;
-    if (s_sleep_shield) {
-        if (sleep_now) {
+    rem_kb_set_visible(false);
+    if (s_rem_modal)    lv_obj_add_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
+    wifi_kb_set_visible(false);
+    if (s_wifi_modal)   lv_obj_add_flag(s_wifi_modal, LV_OBJ_FLAG_HIDDEN);
+    if (s_cfg_ip_modal) lv_obj_add_flag(s_cfg_ip_modal, LV_OBJ_FLAG_HIDDEN);
+    clar_stop_repeat();
+    if (s_clar_modal)   lv_obj_add_flag(s_clar_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void set_standby_state(bool sleep_now, bool quiesce_mode)
+{
+    if (sleep_now) {
+        if (s_sleeping && (s_sleep_quiesced || !quiesce_mode)) return;
+        s_sleeping = true;
+        s_sleep_quiesced = quiesce_mode;
+        if (quiesce_mode) {
+            ui_close_other_overlays(UI_OV_NONE);
+            ui_close_all_modals();
+            uint32_t g = lv_tick_get() + SLEEP_QUIESCE_WAKE_GUARD_MS;
+            s_sleep_wake_guard_until_ms = (g == 0U) ? 1U : g;
+        } else {
+            s_sleep_wake_guard_until_ms = 0U;
+        }
+        if (s_sleep_shield) {
             lv_obj_remove_flag(s_sleep_shield, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(s_sleep_shield);
-        } else {
+        }
+        if (quiesce_mode && s_quiesce_cb) {
+            s_quiesce_cb(true);
+        } else if (s_standby_cb) {
+            s_standby_cb(true);
+        }
+    } else {
+        if (!s_sleeping) return;
+        bool was_quiesced = s_sleep_quiesced;
+        s_sleeping = false;
+        s_sleep_quiesced = false;
+        s_sleep_wake_guard_until_ms = 0U;
+        if (s_sleep_shield) {
             lv_obj_add_flag(s_sleep_shield, LV_OBJ_FLAG_HIDDEN);
         }
-    }
-    if (s_standby_cb) {
-        s_standby_cb(sleep_now);
+        if (was_quiesced && s_quiesce_cb) {
+            s_quiesce_cb(false);
+        } else if (s_standby_cb) {
+            s_standby_cb(false);
+        }
     }
 }
 
 void ui_panel_set_standby_cb(ui_standby_cb_t cb)
 {
     s_standby_cb = cb;
+}
+
+void ui_panel_set_quiesce_cb(ui_quiesce_cb_t cb)
+{
+    s_quiesce_cb = cb;
 }
 
 static void ameter_update_needle_geom(bool force_needle, bool force_peak);
@@ -1018,7 +1066,7 @@ static void tx_bars_tick(uint32_t now_ms);
 
 void ui_panel_tick(void)
 {
-    if (lv_display_get_default() == NULL) {
+    if (lv_display_get_default() == NULL || s_sleep_quiesced) {
         return;
     }
     if (s_scissor_save_slot > 0U || s_scissor_flash_until_ms != 0U) {
@@ -1107,7 +1155,7 @@ void ui_panel_tick(void)
     uint32_t inactive_ms = lv_display_get_inactive_time(NULL);
     uint32_t limit_ms = timeout_min * 60000UL;
     if (inactive_ms >= limit_ms) {
-        set_standby_state(true);
+        set_standby_state(true, false);
     }
 }
 
@@ -1115,11 +1163,15 @@ static void sleep_shield_event_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_sleeping) return;
+    if (s_sleep_wake_guard_until_ms != 0U &&
+        (int32_t)(lv_tick_get() - s_sleep_wake_guard_until_ms) < 0) {
+        return;
+    }
     lv_indev_t *indev = lv_indev_active();
     if (indev) {
         lv_indev_wait_release(indev);
     }
-    set_standby_state(false);
+    set_standby_state(false, false);
 }
 
 static void swr_alarm_reset_cb(lv_event_t *e)
@@ -1416,9 +1468,16 @@ static void ui_panel_reload_buttons(void)      { deck_reload(UI_DECK_MAIN); }
 static void reload_tx_buttons(void)            { deck_reload(UI_DECK_TX); }
 static void reload_scope_buttons(void)         { deck_reload(UI_DECK_SCOPE); }
 
+static void pwr_btn_press_cb(lv_event_t *e)
+{
+    (void)e;
+    s_pwr_long_press_consumed = false;
+}
+
 static void pwr_btn_event_cb(lv_event_t *e)
 {
     (void)e;
+    if (s_pwr_long_press_consumed) return;
     const panel_cfg_t *cfg = btn_store_get_cfg();
     const cat_rig_state_t *st = cat_engine_get_state();
     if (!cfg->pwr.enabled) return;
@@ -1427,6 +1486,21 @@ static void pwr_btn_event_cb(lv_event_t *e)
     if (cmd && cmd[0] != '\0') {
         ui_send_cat(cmd);
     }
+}
+
+static void pwr_btn_long_press_cb(lv_event_t *e)
+{
+    (void)e;
+    s_pwr_long_press_consumed = true;
+    lv_indev_t *indev = lv_indev_active();
+    if (indev) {
+        lv_indev_wait_release(indev);
+    }
+    const cat_rig_state_t *st = cat_engine_get_state();
+    if (s_in_swr_alarm || s_in_tx_view || (st && st->is_tx)) {
+        return;
+    }
+    set_standby_state(true, true);
 }
 
 void ui_panel_set_http_toggle_cb(ui_http_toggle_cb_t cb)
@@ -8146,7 +8220,9 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_set_style_bg_color(s_btn_pwr, lv_color_hex(0x3B0A0E), 0);
     lv_obj_set_style_border_width(s_btn_pwr, 2, 0);
     lv_obj_set_style_border_color(s_btn_pwr, lv_color_hex(0xFF3B30), 0);
-    lv_obj_add_event_cb(s_btn_pwr, pwr_btn_event_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_btn_pwr, pwr_btn_press_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_btn_pwr, pwr_btn_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_btn_pwr, pwr_btn_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     s_lbl_pwr = lv_label_create(s_btn_pwr);
     lv_label_set_text(s_lbl_pwr, LV_SYMBOL_POWER);
@@ -8579,7 +8655,7 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
     if (s_swr_alarm_cont) {
         if (st->swr_tripped) {
             if (s_sleeping) {
-                set_standby_state(false);
+                set_standby_state(false, false);
             }
             if (!s_in_swr_alarm) {
                 s_in_swr_alarm = true;
@@ -8703,9 +8779,9 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         }
     }
 
-    /* Wake display immediately if TX begins while in standby */
-    if (st->trx_state == CAT_TRX_TX && s_sleeping) {
-        set_standby_state(false);
+    /* Wake auto-standby immediately if TX begins; manual quiesce stays dark until tapped */
+    if (st->trx_state == CAT_TRX_TX && s_sleeping && !s_sleep_quiesced) {
+        set_standby_state(false, false);
     }
 
     if (s_in_ameter_view) {
