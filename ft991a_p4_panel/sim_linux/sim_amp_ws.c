@@ -62,11 +62,24 @@ static struct {
     size_t          rx_len;
 } s_wake;
 
+static void ws_arm_quickack(int fd)
+{
+#ifdef TCP_QUICKACK
+    if (fd >= 0) {
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+    }
+#else
+    (void)fd;
+#endif
+}
+
 static void ws_set_sock_opts(int fd)
 {
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    ws_arm_quickack(fd);
 }
 
 static int ws_open_nb_tcp(const char *ip)
@@ -427,10 +440,12 @@ void sim_amp_ws_poll(uint32_t now_ms)
         return;
     }
 
-    for (int iter = 0; iter < 8 && s_ws.fd >= 0; iter++) {
+    bool got_rx = false;
+    for (int iter = 0; iter < 16 && s_ws.fd >= 0; iter++) {
         if (s_ws.rx_len >= WS_RX_BUF_SZ) break;
         ssize_t n = recv(s_ws.fd, s_ws.rx + s_ws.rx_len, WS_RX_BUF_SZ - s_ws.rx_len, 0);
         if (n > 0) {
+            got_rx = true;
             s_ws.rx_len += (size_t)n;
             if (s_ws.state == WS_HANDSHAKE) {
                 int hs = ws_scan_handshake_101(s_ws.rx, &s_ws.rx_len);
@@ -458,6 +473,9 @@ void sim_amp_ws_poll(uint32_t now_ms)
         } else {
             break;
         }
+    }
+    if (got_rx && s_ws.fd >= 0) {
+        ws_arm_quickack(s_ws.fd);
     }
 
     if (s_ws.state == WS_HANDSHAKE && (now_ms - s_ws.state_ms) >= WS_CONNECT_TMO_MS) {

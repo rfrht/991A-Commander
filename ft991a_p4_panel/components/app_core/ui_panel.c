@@ -238,6 +238,7 @@ static led_bar_phys_t s_tx_rad_alc = {0};
 static led_bar_phys_t s_tx_amp_po  = {0};
 static led_bar_phys_t s_tx_amp_swr = { 100.0f, 100.0f, 100.0f, 100.0f, 0, 0 };
 static uint16_t  s_amp_last_hw_pk_x10 = 0;
+static uint32_t  s_tx_amp_last_rf_seq = 0;
 static bool      s_rad_swr_has_rf = false;
 static bool      s_amp_swr_has_rf = false;
 static uint32_t  s_tx_led_last_tick_ms = 0;
@@ -247,6 +248,19 @@ static txt_peak_hold_t s_ph_rad_alc = {0};
 static txt_peak_hold_t s_ph_amp_po = {0};
 static txt_peak_hold_t s_ph_amp_swr = { 100.0f, 0, 0 };
 static txt_peak_hold_t s_ph_amp_rev = {0};
+static uint8_t   s_tx_rad_txt_po_raw = 0;
+static uint8_t   s_tx_rad_txt_swr_raw = 0;
+static uint8_t   s_tx_rad_txt_alc_raw = 0;
+static uint16_t  s_tx_rad_lbl_po_drawn = 0xFFFFU;
+static uint16_t  s_tx_rad_lbl_swr_drawn = 0xFFFFU;
+static uint8_t   s_tx_rad_lbl_alc_drawn = 0xFFU;
+static uint16_t  s_tx_amp_txt_po_raw = 0;
+static uint16_t  s_tx_amp_txt_swr_raw = 100U;
+static uint16_t  s_tx_amp_txt_rev_raw = 0;
+static uint16_t  s_tx_amp_lbl_po_drawn = 0xFFFFU;
+static uint16_t  s_tx_amp_lbl_swr_drawn = 0xFFFFU;
+static uint16_t  s_tx_amp_lbl_rev_drawn = 0xFFFFU;
+static int       s_tx_amp_lbl_scale_drawn = -1;
 static txt_peak_hold_t s_ph_ameter_val = {0};
 static int       s_ph_ameter_last_scale = -1;
 static int       s_prev_amp_ui_state = -1;
@@ -368,8 +382,11 @@ static char      s_freq_digits[8] = "";
 #define AMETER_BG_HEX           0x090D14U
 
 /* Analog Meter PO Snappy PEP envelope + v37 2-stage S-curve mechanical needle ballistics */
+#define METER_PHYS_MIN_DT_MS    8U
 #define AMETER_PO_PEP_HOLD_MS   150U
 #define AMETER_PO_PEP_DECAY_MS  360.0f
+#define AMETER_AMP_PEP_HOLD_MS  280U
+#define AMETER_AMP_PEP_DECAY_MS 400.0f
 #define AMETER_PO_ATK_MS        36.0f
 #define AMETER_PO_DEC_MS        120.0f
 #define AMETER_AMP_PEAK_HOLD_MS 2000U
@@ -430,6 +447,9 @@ static uint8_t   s_ameter_last_drawn_peak = 255;
 static int       s_ameter_last_peak_scale = -1;
 static uint8_t   s_ameter_amp_peak_raw = 0;
 static uint32_t  s_ameter_amp_peak_ms = 0;
+static uint32_t  s_ameter_last_amp_rf_seq = 0;
+static uint16_t  s_ameter_last_amp_hw_pk_x10 = 0;
+static uint16_t  s_ameter_amp_txt_raw_w = 0;
 static int       s_ameter_active_scale = -1;
 static int       s_ameter_bg_rendered_scale = -1;
 static int       s_ameter_bg_rendered_po_mode = -1;
@@ -476,15 +496,17 @@ static uint32_t  s_amp_wake_block_until_ms = 0;
 #define AM_FAN_LEDS         25
 #define AM_VOLT_TICKS       6
 
-/* Linear Management screen exclusive snappy single-stage decays & 2s zone-colored peak pips */
+/* Segmented LED bar ballistics: Radio keeps 160 ms hold; Amp uses wider hold to bridge Wi-Fi drops */
 #define AM_PO_ATK_MS        25.0f
 #define AM_PO_HOLD_MS       160U
+#define AM_AMP_PO_HOLD_MS   280U
 #define AM_PO_DEC_MS        240.0f
 #define AM_SWR_ATK_MS       30.0f
 #define AM_SWR_HOLD_MS      220U
 #define AM_SWR_DEC_MS       220.0f
 #define AM_IN_ATK_MS        25.0f
 #define AM_IN_HOLD_MS       160U
+#define AM_AMP_IN_HOLD_MS   240U
 #define AM_IN_DEC_MS        220.0f
 #define AM_IDD_ATK_MS       25.0f
 #define AM_IDD_HOLD_MS      150U
@@ -537,6 +559,8 @@ static led_bar_phys_t s_am_swr = { 100.0f, 100.0f, 100.0f, 100.0f, 0, 0 };
 static led_bar_phys_t s_am_in  = {0};
 static led_bar_phys_t s_am_idd = {0};
 static uint16_t  s_am_last_hw_pk_x10 = 0;
+static uint32_t  s_am_last_rf_seq = 0;
+static uint32_t  s_am_last_state_seq = 0;
 static bool      s_am_swr_has_rf = false;
 
 static float     s_am_volt_target = 0.0f;
@@ -981,6 +1005,7 @@ void ui_panel_set_standby_cb(ui_standby_cb_t cb)
 }
 
 static void ameter_update_needle_geom(bool force_needle, bool force_peak);
+static void ameter_render_amp_val_label(uint16_t raw_w, bool amp_high, uint32_t now_ms);
 static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t now_ms,
                             bool use_pep, uint32_t hold_ms, float env_dec_ms,
                             float tau_atk, float tau_dec);
@@ -1049,10 +1074,12 @@ void ui_panel_tick(void)
             peak_dirty = true;
         }
 
-        bool     use_pep = (s_ameter_active_scale == AMETER_SCALE_PO ||
-                            s_ameter_active_scale == AMETER_SCALE_AMP);
-        uint32_t hold_ms = use_pep ? AMETER_PO_PEP_HOLD_MS : 0U;
-        float    env_dec = use_pep ? AMETER_PO_PEP_DECAY_MS : 0.0f;
+        bool     is_amp  = (s_ameter_active_scale == AMETER_SCALE_AMP);
+        bool     use_pep = (s_ameter_active_scale == AMETER_SCALE_PO || is_amp);
+        uint32_t hold_ms = is_amp ? AMETER_AMP_PEP_HOLD_MS
+                                  : (use_pep ? AMETER_PO_PEP_HOLD_MS : 0U);
+        float    env_dec = is_amp ? AMETER_AMP_PEP_DECAY_MS
+                                  : (use_pep ? AMETER_PO_PEP_DECAY_MS : 0.0f);
         float    tau_atk = use_pep ? AMETER_PO_ATK_MS : 45.0f;
         float    tau_dec = use_pep ? AMETER_PO_DEC_MS : 140.0f;
 
@@ -1060,6 +1087,11 @@ void ui_panel_tick(void)
                                      use_pep, hold_ms, env_dec, tau_atk, tau_dec);
         if (moved || peak_dirty) {
             ameter_update_needle_geom(false, peak_dirty);
+        }
+        if (is_amp) {
+            const amp_status_t *amp_st = amp_client_get_status();
+            bool amp_high = (amp_st && amp_st->power_level != 0U);
+            ameter_render_amp_val_label(s_ameter_amp_txt_raw_w, amp_high, now_ms);
         }
     }
 
@@ -2334,7 +2366,7 @@ static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t n
                             float tau_atk, float tau_dec)
 {
     uint32_t dt_ms = now_ms - p->last_tick_ms;
-    if (dt_ms < 16U) return false;
+    if (dt_ms < METER_PHYS_MIN_DT_MS) return false;
     p->last_tick_ms = now_ms;
     if (dt_ms > 100U) dt_ms = 100U;
     float dt = (float)dt_ms;
@@ -2752,6 +2784,20 @@ static uint8_t ameter_amp_watts_x10_to_raw(uint16_t w_x10, bool high_mode)
     return (uint8_t)r;
 }
 
+static void ameter_render_amp_val_label(uint16_t raw_w, bool amp_high, uint32_t now_ms)
+{
+    if (!s_ameter_lbl_mode || !s_ameter_lbl_val) return;
+    uint16_t held_w = txt_peak_hold_update(&s_ph_ameter_val, raw_w, now_ms);
+    uint16_t amb_w = amp_high ? 420U : 360U;
+    uint16_t red_w = amp_high ? 500U : 420U;
+    uint32_t col = (held_w > red_w) ? 0xFF3B30U : ((held_w > amb_w) ? 0xFFD54FU : 0x00E676U);
+    char vbuf[20];
+    snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)held_w);
+    ameter_set_corner_labels(amp_high ? "TX  " LV_SYMBOL_CHARGE "  AMP HIGH"
+                                      : "TX  " LV_SYMBOL_CHARGE "  AMP LOW",
+                             0x00E676U, vbuf, col);
+}
+
 static void ameter_update_ui(const cat_rig_state_t *st)
 {
     if (!st || !s_in_ameter_view) return;
@@ -2785,80 +2831,96 @@ static void ameter_update_ui(const cat_rig_state_t *st)
     ameter_refresh_buttons(st->meter_sel, amp_oper);
 
     uint32_t now_ms = lv_tick_get();
-    uint8_t cur_raw = st->rm0_raw;
-    uint8_t cur_pk  = st->rm0_peak_raw;
 
     if (scale_changed) {
         s_ameter_phys.env = 0.0f;
         s_ameter_phys.hold_until_ms = now_ms;
         s_ameter_amp_peak_raw = 0;
         s_ameter_amp_peak_ms = now_ms;
+        s_ameter_last_amp_rf_seq = 0;
+        s_ameter_last_amp_hw_pk_x10 = amp_st ? amp_st->out_fwd_peak_x10 : 0U;
+        s_ameter_amp_txt_raw_w = 0;
+        s_ph_ameter_last_scale = scale;
+        txt_peak_hold_reset(&s_ph_ameter_val, 0.0f, now_ms);
     }
 
     if (scale == AMETER_SCALE_AMP && amp_st) {
-        cur_raw = ameter_amp_watts_x10_to_raw(amp_st->out_fwd_x10, amp_high);
-        if (cur_raw >= s_ameter_amp_peak_raw) {
-            s_ameter_amp_peak_raw = cur_raw;
-            s_ameter_amp_peak_ms = now_ms;
+        if (!scale_changed && amp_st->rf_seq == s_ameter_last_amp_rf_seq) {
+            return;
         }
-        cur_pk = s_ameter_amp_peak_raw;
+        s_ameter_last_amp_rf_seq = amp_st->rf_seq;
+
+        uint16_t out_w    = (uint16_t)((amp_st->out_fwd_x10 + 5U) / 10U);
+        uint16_t kick_w   = out_w;
+        uint8_t  out_raw  = ameter_amp_watts_x10_to_raw(amp_st->out_fwd_x10, amp_high);
+        uint8_t  kick_raw = out_raw;
+        if (amp_st->out_fwd_peak_x10 > s_ameter_last_amp_hw_pk_x10 &&
+            amp_st->out_fwd_peak_x10 > amp_st->out_fwd_x10) {
+            kick_raw = ameter_amp_watts_x10_to_raw(amp_st->out_fwd_peak_x10, amp_high);
+            kick_w   = (uint16_t)((amp_st->out_fwd_peak_x10 + 5U) / 10U);
+        }
+        s_ameter_last_amp_hw_pk_x10 = amp_st->out_fwd_peak_x10;
+        s_ameter_amp_txt_raw_w      = out_w;
+
+        if (kick_raw >= s_ameter_amp_peak_raw) {
+            s_ameter_amp_peak_raw = kick_raw;
+            s_ameter_amp_peak_ms  = now_ms;
+        }
+        s_ameter_target_raw = out_raw;
+        if (s_ameter_amp_peak_raw != s_ameter_peak_raw) {
+            s_ameter_peak_raw = s_ameter_amp_peak_raw;
+            ameter_update_needle_geom(false, true);
+        }
+        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, AMETER_AMP_PEP_HOLD_MS);
+        ameter_render_amp_val_label(kick_w, amp_high, now_ms);
+        return;
     }
 
-    s_ameter_target_raw = cur_raw;
+    uint8_t cur_raw = st->rm0_raw;
+    uint8_t cur_pk  = st->rm0_peak_raw;
+    bool fresh_rm0  = scale_changed || ((st->meter_rx_mask & CAT_METER_BIT_RM0) != 0U);
+
     if (cur_pk != s_ameter_peak_raw) {
         s_ameter_peak_raw = cur_pk;
         ameter_update_needle_geom(false, true);
     }
+    if (!fresh_rm0) {
+        return;
+    }
 
-    if (scale == AMETER_SCALE_PO || scale == AMETER_SCALE_AMP) {
+    s_ameter_target_raw = cur_raw;
+    if (scale == AMETER_SCALE_PO) {
         meter_phys_kick(&s_ameter_phys, (float)cur_raw, now_ms, AMETER_PO_PEP_HOLD_MS);
     }
 
     if (s_ameter_lbl_mode && s_ameter_lbl_val) {
-        if (scale != s_ph_ameter_last_scale) {
-            s_ph_ameter_last_scale = scale;
-            txt_peak_hold_reset(&s_ph_ameter_val, 0.0f, now_ms);
-        }
-
         char vbuf[20];
-        if (scale == AMETER_SCALE_AMP && amp_st) {
-            uint16_t out_w  = (uint16_t)((amp_st->out_fwd_x10 + 5U) / 10U);
-            uint16_t held_w = txt_peak_hold_update(&s_ph_ameter_val, out_w, now_ms);
-            uint16_t amb_w = amp_high ? 420U : 360U;
-            uint16_t red_w = amp_high ? 500U : 420U;
-            uint32_t col = (held_w > red_w) ? 0xFF3B30U : ((held_w > amb_w) ? 0xFFD54FU : 0x00E676U);
-            snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)held_w);
-            ameter_set_corner_labels(amp_high ? "TX  " LV_SYMBOL_CHARGE "  AMP HIGH"
-                                              : "TX  " LV_SYMBOL_CHARGE "  AMP LOW",
-                                     0x00E676U, vbuf, col);
-        } else {
-            uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, cur_raw, now_ms);
+        uint8_t held_raw = (uint8_t)txt_peak_hold_update(&s_ph_ameter_val, cur_raw, now_ms);
 
-            if (scale == AMETER_SCALE_S) {
-                cat_format_smeter(held_raw, vbuf, sizeof(vbuf));
-                uint32_t col = (held_raw > 130U) ? 0xFF5252U : 0x00E676U;
-                ameter_set_corner_labels("RX  " LV_SYMBOL_VOLUME_MAX "  S-METER", 0x00E676U, vbuf, col);
-            } else if (scale == AMETER_SCALE_PO) {
-                uint16_t w = cat_meter_po_watts(held_raw);
-                uint32_t col = (held_raw > 204U) ? 0xFF3B30U : ((held_raw > 111U) ? 0xFFD54FU : 0x00E676U);
-                snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)w);
-                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  RF POWER", 0xFF5252U, vbuf, col);
-            } else if (scale == AMETER_SCALE_SWR) {
-                uint16_t swr10 = cat_meter_swr_x10(held_raw);
-                uint32_t col = (held_raw > 52U) ? 0xFF3B30U : ((held_raw > 35U) ? 0xFFD54FU : 0x00E676U);
-                if (swr10 >= 999U) {
-                    snprintf(vbuf, sizeof(vbuf), "INF");
-                } else {
-                    snprintf(vbuf, sizeof(vbuf), "%u.%u : 1",
-                             (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
-                }
-                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  SWR", 0xFF5252U, vbuf, col);
+        if (scale == AMETER_SCALE_S) {
+            cat_format_smeter(held_raw, vbuf, sizeof(vbuf));
+            uint32_t col = (held_raw > 130U) ? 0xFF5252U : 0x00E676U;
+            ameter_set_corner_labels("RX  " LV_SYMBOL_VOLUME_MAX "  S-METER", 0x00E676U, vbuf, col);
+        } else if (scale == AMETER_SCALE_PO) {
+            uint16_t w = cat_meter_po_watts(held_raw);
+            uint32_t col = (held_raw > 204U) ? 0xFF3B30U : ((held_raw > 111U) ? 0xFFD54FU : 0x00E676U);
+            snprintf(vbuf, sizeof(vbuf), "%u W", (unsigned)w);
+            ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  RF POWER", 0xFF5252U, vbuf, col);
+        } else if (scale == AMETER_SCALE_SWR) {
+            uint16_t swr10 = cat_meter_swr_x10(held_raw);
+            uint32_t col = (held_raw > 52U) ? 0xFF3B30U : ((held_raw > 35U) ? 0xFFD54FU : 0x00E676U);
+            if (swr10 >= 999U) {
+                snprintf(vbuf, sizeof(vbuf), "INF");
             } else {
-                uint32_t pct = ((uint32_t)alc_to_log(held_raw) * 100U) / 255U;
-                uint32_t col = (held_raw > 70U) ? 0xFF3B30U : 0x42A5F5U;
-                snprintf(vbuf, sizeof(vbuf), "%u%%", (unsigned)pct);
-                ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  ALC", 0x42A5F5U, vbuf, col);
+                snprintf(vbuf, sizeof(vbuf), "%u.%u : 1",
+                         (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
             }
+            ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  SWR", 0xFF5252U, vbuf, col);
+        } else {
+            uint32_t pct = ((uint32_t)alc_to_log(held_raw) * 100U) / 255U;
+            uint32_t col = (held_raw > 70U) ? 0xFF3B30U : 0x42A5F5U;
+            snprintf(vbuf, sizeof(vbuf), "%u%%", (unsigned)pct);
+            ameter_set_corner_labels("TX  " LV_SYMBOL_WIFI "  ALC", 0x42A5F5U, vbuf, col);
         }
     }
 }
@@ -2888,6 +2950,9 @@ static void set_ameter_overlay(bool open)
         s_ameter_last_peak_scale = -1;
         s_ameter_amp_peak_raw = 0;
         s_ameter_amp_peak_ms = now_ms;
+        s_ameter_last_amp_rf_seq = 0;
+        s_ameter_last_amp_hw_pk_x10 = 0;
+        s_ameter_amp_txt_raw_w = 0;
         s_ameter_active_scale = -1;
         s_ameter_last_mode_txt[0] = '\0';
         s_ameter_last_val_txt[0] = '\0';
@@ -6907,19 +6972,122 @@ static void dual_amp_apply_scale(bool high_mode)
     dual_amp_led_render();
 }
 
+static void tx_rad_render_labels(uint8_t po_in, uint8_t swr_in, uint8_t alc_in, uint32_t now_ms)
+{
+    uint8_t held_po_raw  = (uint8_t)txt_peak_hold_update(&s_ph_rad_po, po_in, now_ms);
+    uint8_t held_swr_raw = (uint8_t)txt_peak_hold_update(&s_ph_rad_swr, swr_in, now_ms);
+    uint8_t held_alc_raw = (uint8_t)txt_peak_hold_update(&s_ph_rad_alc, alc_in, now_ms);
+
+    uint16_t r_w_held = cat_meter_po_watts(held_po_raw);
+    if (r_w_held != s_tx_rad_lbl_po_drawn) {
+        s_tx_rad_lbl_po_drawn = r_w_held;
+        if (s_lbl_po_val) {
+            uint32_t po_col = (r_w_held >= 100U) ? 0xFF3B30U : ((r_w_held >= 80U) ? 0xFFD54FU : 0x00E676U);
+            lv_label_set_text_fmt(s_lbl_po_val, "%u W", (unsigned)r_w_held);
+            lv_obj_set_style_text_color(s_lbl_po_val, lv_color_hex(po_col), 0);
+        }
+        if (s_d_lbl_rpo) {
+            uint32_t rpo_col = (r_w_held >= 30U) ? 0xFF3B30U : ((r_w_held > 20U) ? 0xFFD54FU : 0x00E676U);
+            lv_label_set_text_fmt(s_d_lbl_rpo, "%u W", (unsigned)r_w_held);
+            lv_obj_set_style_text_color(s_d_lbl_rpo, lv_color_hex(rpo_col), 0);
+        }
+    }
+
+    uint16_t swr10 = cat_meter_swr_x10(held_swr_raw);
+    if (swr10 != s_tx_rad_lbl_swr_drawn) {
+        s_tx_rad_lbl_swr_drawn = swr10;
+        uint32_t swr_col = (swr10 >= 20U) ? 0xFF3B30U : ((swr10 >= 14U) ? 0xFFD54FU : 0x00E676U);
+        if (s_lbl_swr_val) {
+            if (swr10 >= 999U) lv_label_set_text(s_lbl_swr_val, "INF");
+            else lv_label_set_text_fmt(s_lbl_swr_val, "%u.%u : 1", (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
+            lv_obj_set_style_text_color(s_lbl_swr_val, lv_color_hex(swr_col), 0);
+        }
+        if (s_d_lbl_rswr) {
+            if (swr10 >= 999U) lv_label_set_text(s_d_lbl_rswr, "INF");
+            else lv_label_set_text_fmt(s_d_lbl_rswr, "%u.%u : 1", (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
+            lv_obj_set_style_text_color(s_d_lbl_rswr, lv_color_hex(swr_col), 0);
+        }
+    }
+
+    uint8_t alc_ovr = (held_alc_raw > 70U) ? 1U : 0U;
+    if (alc_ovr != s_tx_rad_lbl_alc_drawn) {
+        s_tx_rad_lbl_alc_drawn = alc_ovr;
+        uint32_t alc_col = alc_ovr ? 0xFF3B30U : 0x42A5F5U;
+        const char *atxt = alc_ovr ? "OVER" : "OK";
+        if (s_lbl_alc_val) {
+            lv_label_set_text(s_lbl_alc_val, atxt);
+            lv_obj_set_style_text_color(s_lbl_alc_val, lv_color_hex(alc_col), 0);
+        }
+        if (s_d_lbl_ralc) {
+            lv_label_set_text(s_d_lbl_ralc, atxt);
+            lv_obj_set_style_text_color(s_d_lbl_ralc, lv_color_hex(alc_col), 0);
+        }
+    }
+}
+
+static void dual_amp_render_rf_labels(uint16_t po_in, uint16_t swr_in, uint16_t rev_in, uint32_t now_ms)
+{
+    bool high_mode   = (s_amp_led_high_mode != 0);
+    bool scale_dirty = (s_amp_led_high_mode != s_tx_amp_lbl_scale_drawn);
+    s_tx_amp_lbl_scale_drawn = s_amp_led_high_mode;
+
+    uint16_t held_apo = txt_peak_hold_update(&s_ph_amp_po, po_in, now_ms);
+    if (s_d_lbl_apo && (held_apo != s_tx_amp_lbl_po_drawn || scale_dirty)) {
+        s_tx_amp_lbl_po_drawn = held_apo;
+        uint16_t amb_w = high_mode ? 420U : 360U;
+        uint16_t red_w = high_mode ? 500U : 420U;
+        uint32_t apo_col = (held_apo > red_w) ? 0xFF3B30U : ((held_apo > amb_w) ? 0xFFD54FU : 0x00E676U);
+        lv_label_set_text_fmt(s_d_lbl_apo, "%u W", (unsigned)held_apo);
+        lv_obj_set_style_text_color(s_d_lbl_apo, lv_color_hex(apo_col), 0);
+    }
+
+    uint16_t held_aswr = txt_peak_hold_update(&s_ph_amp_swr, swr_in, now_ms);
+    if (held_aswr < 100U) held_aswr = 100U;
+    if (s_d_lbl_aswr && held_aswr != s_tx_amp_lbl_swr_drawn) {
+        s_tx_amp_lbl_swr_drawn = held_aswr;
+        uint32_t aswr_col = (held_aswr >= 200U) ? 0xFF3B30U : ((held_aswr >= 140U) ? 0xFFD54FU : 0x00E676U);
+        if (held_aswr >= 999U) lv_label_set_text(s_d_lbl_aswr, "INF");
+        else lv_label_set_text_fmt(s_d_lbl_aswr, "%u.%02u : 1",
+                                   (unsigned)(held_aswr / 100U), (unsigned)(held_aswr % 100U));
+        lv_obj_set_style_text_color(s_d_lbl_aswr, lv_color_hex(aswr_col), 0);
+    }
+
+    uint16_t held_arev = txt_peak_hold_update(&s_ph_amp_rev, rev_in, now_ms);
+    if (s_d_lbl_arev && held_arev != s_tx_amp_lbl_rev_drawn) {
+        s_tx_amp_lbl_rev_drawn = held_arev;
+        lv_label_set_text_fmt(s_d_lbl_arev, "REF %u.%uW",
+                              (unsigned)(held_arev / 10U), (unsigned)(held_arev % 10U));
+    }
+}
+
 static void tx_bars_reset(uint32_t now_ms)
 {
+    const amp_status_t *cur_amp = amp_client_get_status();
     led_bar_phys_reset(&s_tx_rad_po,  0.0f,   now_ms);
     led_bar_phys_reset(&s_tx_rad_swr, 10.0f,  now_ms);
     led_bar_phys_reset(&s_tx_rad_alc, 0.0f,   now_ms);
     led_bar_phys_reset(&s_tx_amp_po,  0.0f,   now_ms);
     led_bar_phys_reset(&s_tx_amp_swr, 100.0f, now_ms);
-    s_amp_last_hw_pk_x10    = 0;
-    s_rad_swr_has_rf        = false;
-    s_amp_swr_has_rf        = false;
-    s_tx_led_last_tick_ms   = now_ms;
-    s_d_lbl_apk_drawn       = 0xFFFFU;
-    s_d_lbl_apk_scale_drawn = -1;
+    s_amp_last_hw_pk_x10     = cur_amp ? cur_amp->out_fwd_peak_x10 : 0U;
+    s_tx_amp_last_rf_seq     = 0;
+    s_rad_swr_has_rf         = false;
+    s_amp_swr_has_rf         = false;
+    s_tx_led_last_tick_ms    = now_ms;
+    s_d_lbl_apk_drawn        = 0xFFFFU;
+    s_d_lbl_apk_scale_drawn  = -1;
+    s_tx_rad_txt_po_raw      = 0;
+    s_tx_rad_txt_swr_raw     = 0;
+    s_tx_rad_txt_alc_raw     = 0;
+    s_tx_rad_lbl_po_drawn    = 0xFFFFU;
+    s_tx_rad_lbl_swr_drawn   = 0xFFFFU;
+    s_tx_rad_lbl_alc_drawn   = 0xFFU;
+    s_tx_amp_txt_po_raw      = 0;
+    s_tx_amp_txt_swr_raw     = 100U;
+    s_tx_amp_txt_rev_raw     = 0;
+    s_tx_amp_lbl_po_drawn    = 0xFFFFU;
+    s_tx_amp_lbl_swr_drawn   = 0xFFFFU;
+    s_tx_amp_lbl_rev_drawn   = 0xFFFFU;
+    s_tx_amp_lbl_scale_drawn = -1;
     radio_tx_led_invalidate();
     memset(s_d_apo_led_st,  0xFF, sizeof(s_d_apo_led_st));
     memset(s_d_aswr_led_st, 0xFF, sizeof(s_d_aswr_led_st));
@@ -6937,7 +7105,7 @@ static void tx_bars_tick(uint32_t now_ms)
     }
 
     uint32_t dt_ms = now_ms - s_tx_led_last_tick_ms;
-    if (dt_ms < 16U) return;
+    if (dt_ms < METER_PHYS_MIN_DT_MS) return;
     s_tx_led_last_tick_ms = now_ms;
     if (dt_ms > 100U) dt_ms = 100U;
     float dt = (float)dt_ms;
@@ -6955,11 +7123,12 @@ static void tx_bars_tick(uint32_t now_ms)
 
     led_bar_phys_step(&s_tx_rad_alc, now_ms, dt, AM_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.5f);
     led_bar_phys_step_peak(&s_tx_rad_alc, s_tx_rad_alc.disp, now_ms, dt, 0.5f);
+    tx_rad_render_labels(s_tx_rad_txt_po_raw, s_tx_rad_txt_swr_raw, s_tx_rad_txt_alc_raw, now_ms);
     radio_tx_led_render();
 
     /* Dual-Stack Right Column (Linear Amp) */
     if (s_tx_dual_cont && !lv_obj_has_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN)) {
-        led_bar_phys_step(&s_tx_amp_po, now_ms, dt, AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+        led_bar_phys_step(&s_tx_amp_po, now_ms, dt, AM_AMP_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
         led_bar_phys_step_peak(&s_tx_amp_po, s_tx_amp_po.disp, now_ms, dt, 0.5f);
 
         led_bar_phys_step(&s_tx_amp_swr, now_ms, dt,
@@ -6968,6 +7137,7 @@ static void tx_bars_tick(uint32_t now_ms)
             s_amp_swr_has_rf = false;
         }
         led_bar_phys_step_peak(&s_tx_amp_swr, s_amp_swr_has_rf ? s_tx_amp_swr.disp : 100.0f, now_ms, dt, 0.4f);
+        dual_amp_render_rf_labels(s_tx_amp_txt_po_raw, s_tx_amp_txt_swr_raw, s_tx_amp_txt_rev_raw, now_ms);
         dual_amp_led_render();
     }
 }
@@ -7253,7 +7423,7 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
     }
     s_am_last_hw_pk_x10 = st->out_fwd_peak_x10;
 
-    led_bar_phys_kick(&s_am_po, out_w_f, kick_w_f, AM_PO_HOLD_MS, now_ms);
+    led_bar_phys_kick(&s_am_po, out_w_f, kick_w_f, AM_AMP_PO_HOLD_MS, now_ms);
 
     uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
     if (st->out_fwd_x10 > 0U) {
@@ -7265,7 +7435,7 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
     }
 
     float in_w_f = (float)st->in_fwd_x10 * 0.1f;
-    led_bar_phys_kick(&s_am_in, in_w_f, in_w_f, AM_IN_HOLD_MS, now_ms);
+    led_bar_phys_kick(&s_am_in, in_w_f, in_w_f, AM_AMP_IN_HOLD_MS, now_ms);
 
     s_am_txt_po_raw  = out_w;
     s_am_txt_swr_raw = (st->out_fwd_x10 > 0U) ? swr : 100U;
@@ -7279,13 +7449,13 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
 static void amp_mon_tick(uint32_t now_ms)
 {
     uint32_t dt_ms = now_ms - s_am_last_tick_ms;
-    if (dt_ms < 16U) return;
+    if (dt_ms < METER_PHYS_MIN_DT_MS) return;
     s_am_last_tick_ms = now_ms;
     if (dt_ms > 100U) dt_ms = 100U;
     float dt = (float)dt_ms;
 
     /* 1. AMP OUTPUT */
-    led_bar_phys_step(&s_am_po, now_ms, dt, AM_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+    led_bar_phys_step(&s_am_po, now_ms, dt, AM_AMP_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
     led_bar_phys_step_peak(&s_am_po, s_am_po.disp, now_ms, dt, 0.5f);
 
     /* 2. AMP SWR */
@@ -7297,7 +7467,7 @@ static void amp_mon_tick(uint32_t now_ms)
     led_bar_phys_step_peak(&s_am_swr, s_am_swr_has_rf ? s_am_swr.disp : 100.0f, now_ms, dt, 0.4f);
 
     /* 3. INPUT POWER */
-    led_bar_phys_step(&s_am_in, now_ms, dt, AM_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
+    led_bar_phys_step(&s_am_in, now_ms, dt, AM_AMP_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
     led_bar_phys_step_peak(&s_am_in, s_am_in.disp, now_ms, dt, 0.12f);
 
     /* 4. IDD CURRENT */
@@ -7342,7 +7512,9 @@ static void set_amp_mon_overlay(bool open)
         led_bar_phys_reset(&s_am_po,  0.0f,   now_ms);
         led_bar_phys_reset(&s_am_swr, 100.0f, now_ms);
         led_bar_phys_reset(&s_am_in,  0.0f,   now_ms);
-        s_am_last_hw_pk_x10 = 0;
+        s_am_last_hw_pk_x10 = ast ? ast->out_fwd_peak_x10 : 0U;
+        s_am_last_rf_seq = 0;
+        s_am_last_state_seq = 0;
         s_am_swr_has_rf = false;
 
         float cur_a = ast ? ((float)ast->psu_amps_x10 * 0.1f) : 0.0f;
@@ -7378,6 +7550,8 @@ static void set_amp_mon_overlay(bool open)
         memset(s_am_temp_led_st, 0xFF, sizeof(s_am_temp_led_st));
         memset(s_am_fan_led_st,  0xFF, sizeof(s_am_fan_led_st));
         if (ast) {
+            s_am_last_state_seq = ast->state_seq;
+            s_am_last_rf_seq    = ast->rf_seq;
             amp_mon_render_vitals(ast, now_ms);
             amp_mon_update_rf(ast, now_ms);
         }
@@ -7668,53 +7842,41 @@ void ui_panel_update_amp_state(const amp_status_t *st)
         bool high_mode = (st->power_level != 0U);
         dual_amp_apply_scale(high_mode);
 
-        uint16_t out_w = (uint16_t)((st->out_fwd_x10 + 5U) / 10U);
-        uint16_t pk_w  = (uint16_t)((st->out_fwd_peak_x10 + 5U) / 10U);
-        float out_w_f  = (float)st->out_fwd_x10 * 0.1f;
-        float pk_w_f   = (float)st->out_fwd_peak_x10 * 0.1f;
+        if (st->rf_seq != s_tx_amp_last_rf_seq || s_tx_amp_last_rf_seq == 0U) {
+            s_tx_amp_last_rf_seq = st->rf_seq ? st->rf_seq : 1U;
 
-        /* Catch real SSB syllable peaks captured by the amp between 150 ms Wi-Fi frames */
-        float kick_w_f = out_w_f;
-        uint16_t kick_w = out_w;
-        if (st->out_fwd_peak_x10 > s_amp_last_hw_pk_x10 && pk_w_f > kick_w_f) {
-            kick_w_f = pk_w_f;
-            kick_w = pk_w;
+            uint16_t out_w = (uint16_t)((st->out_fwd_x10 + 5U) / 10U);
+            uint16_t pk_w  = (uint16_t)((st->out_fwd_peak_x10 + 5U) / 10U);
+            float out_w_f  = (float)st->out_fwd_x10 * 0.1f;
+            float pk_w_f   = (float)st->out_fwd_peak_x10 * 0.1f;
+
+            /* Catch real SSB syllable peaks captured by the amp between Wi-Fi frames */
+            float kick_w_f = out_w_f;
+            uint16_t kick_w = out_w;
+            if (st->out_fwd_peak_x10 > s_amp_last_hw_pk_x10 && pk_w_f > kick_w_f) {
+                kick_w_f = pk_w_f;
+                kick_w = pk_w;
+            }
+            s_amp_last_hw_pk_x10 = st->out_fwd_peak_x10;
+
+            led_bar_phys_kick(&s_tx_amp_po, out_w_f, kick_w_f, AM_AMP_PO_HOLD_MS, now_ms);
+
+            uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
+            if (st->out_fwd_x10 > 0U) {
+                s_amp_swr_has_rf = true;
+                float swr_f = (swr > 300U) ? 300.0f : (float)swr;
+                led_bar_phys_kick(&s_tx_amp_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
+            } else {
+                s_tx_amp_swr.target = 100.0f;
+            }
+
+            s_tx_amp_txt_po_raw  = out_w;
+            s_tx_amp_txt_swr_raw = (st->out_fwd_x10 > 0U) ? swr : 100U;
+            s_tx_amp_txt_rev_raw = st->out_rev_x10;
+
+            dual_amp_render_rf_labels(kick_w, s_tx_amp_txt_swr_raw, s_tx_amp_txt_rev_raw, now_ms);
+            dual_amp_led_render();
         }
-        s_amp_last_hw_pk_x10 = st->out_fwd_peak_x10;
-
-        led_bar_phys_kick(&s_tx_amp_po, out_w_f, kick_w_f, AM_PO_HOLD_MS, now_ms);
-
-        uint16_t held_apo = txt_peak_hold_update(&s_ph_amp_po, kick_w, now_ms);
-        uint16_t amb_w = high_mode ? 420U : 360U;
-        uint16_t red_w = high_mode ? 500U : 420U;
-        uint32_t apo_col = (held_apo > red_w) ? 0xFF3B30 : ((held_apo > amb_w) ? 0xFFD54F : 0x00E676);
-        lv_label_set_text_fmt(s_d_lbl_apo, "%u W", (unsigned)held_apo);
-        lv_obj_set_style_text_color(s_d_lbl_apo, lv_color_hex(apo_col), 0);
-
-        uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
-        if (st->out_fwd_x10 > 0U) {
-            s_amp_swr_has_rf = true;
-            float swr_f = (swr > 300U) ? 300.0f : (float)swr;
-            led_bar_phys_kick(&s_tx_amp_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
-        } else {
-            s_tx_amp_swr.target = 100.0f;
-        }
-
-        uint16_t held_aswr = txt_peak_hold_update(&s_ph_amp_swr,
-                                 (st->out_fwd_x10 > 0U) ? swr : 100U, now_ms);
-        if (held_aswr < 100U) held_aswr = 100U;
-        uint16_t held_arev = txt_peak_hold_update(&s_ph_amp_rev, st->out_rev_x10, now_ms);
-
-        uint32_t aswr_col = (held_aswr >= 200U) ? 0xFF3B30 : ((held_aswr >= 140U) ? 0xFFD54F : 0x00E676);
-        if (held_aswr >= 999U) {
-            lv_label_set_text(s_d_lbl_aswr, "INF");
-        } else {
-            lv_label_set_text_fmt(s_d_lbl_aswr, "%u.%02u : 1",
-                                  (unsigned)(held_aswr / 100U), (unsigned)(held_aswr % 100U));
-        }
-        lv_obj_set_style_text_color(s_d_lbl_aswr, lv_color_hex(aswr_col), 0);
-        lv_label_set_text_fmt(s_d_lbl_arev, "REF %u.%uW",
-                              (unsigned)(held_arev / 10U), (unsigned)(held_arev % 10U));
 
         int temp_c = st->temp_c_x10 / 10;
         lv_label_set_text_fmt(s_d_lbl_vitals,
@@ -7723,13 +7885,18 @@ void ui_panel_update_amp_state(const amp_status_t *st)
                               (unsigned)(st->psu_volts_x10 / 10U), (unsigned)(st->psu_volts_x10 % 10U),
                               (unsigned)(st->psu_amps_x10 / 10U), (unsigned)(st->psu_amps_x10 % 10U),
                               temp_c, (unsigned)st->fan_pct);
-        dual_amp_led_render();
     }
 
     if (s_in_amp_mon_view) {
         uint32_t now_ms = lv_tick_get();
-        amp_mon_render_vitals(st, now_ms);
-        amp_mon_update_rf(st, now_ms);
+        if (state_changed || st->state_seq != s_am_last_state_seq) {
+            s_am_last_state_seq = st->state_seq;
+            amp_mon_render_vitals(st, now_ms);
+        }
+        if (st->rf_seq != s_am_last_rf_seq) {
+            s_am_last_rf_seq = st->rf_seq;
+            amp_mon_update_rf(st, now_ms);
+        }
     }
 
     if (s_in_ameter_view) {
@@ -8595,65 +8762,38 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
         refresh_band_highlights(st->vfo_a_hz);
     }
 
-    /* Update live Radio Segmented LEDs & readouts only while actively transmitting (frozen during 2s hold) */
+    /* Update live Radio Segmented LEDs & readouts only on fresh TX meter frames (frozen during 2s hold) */
     if (st->trx_state == CAT_TRX_TX && s_r_po_leds[0] && s_r_swr_leds[0] && s_r_alc_leds[0]) {
-        uint32_t now_ms = lv_tick_get();
-        uint8_t held_po_raw  = (uint8_t)txt_peak_hold_update(&s_ph_rad_po, st->po_raw, now_ms);
-        uint8_t held_swr_raw = (uint8_t)txt_peak_hold_update(&s_ph_rad_swr,
-                                   (st->po_raw > 0U || st->swr_raw > 0U) ? st->swr_raw : 0U, now_ms);
-        uint8_t held_alc_raw = (uint8_t)txt_peak_hold_update(&s_ph_rad_alc, st->alc_raw, now_ms);
+        uint8_t mmask = st->meter_rx_mask;
+        if (mmask & (CAT_METER_BIT_PO | CAT_METER_BIT_SWR | CAT_METER_BIT_ALC)) {
+            uint32_t now_ms = lv_tick_get();
 
-        uint16_t r_w      = cat_meter_po_watts(st->po_raw);
-        uint16_t r_w_held = cat_meter_po_watts(held_po_raw);
+            if (mmask & CAT_METER_BIT_PO) {
+                uint16_t r_w = cat_meter_po_watts(st->po_raw);
+                led_bar_phys_kick(&s_tx_rad_po, (float)r_w, (float)r_w, AM_PO_HOLD_MS, now_ms);
+                s_tx_rad_txt_po_raw = st->po_raw;
+            }
+            if (mmask & CAT_METER_BIT_SWR) {
+                uint16_t swr_live = cat_meter_swr_x10(st->swr_raw);
+                if (st->po_raw > 0U || st->swr_raw > 0U) {
+                    s_rad_swr_has_rf = true;
+                    float swr_f = (swr_live > 30U) ? 30.0f : (float)swr_live;
+                    if (swr_f < 10.0f) swr_f = 10.0f;
+                    led_bar_phys_kick(&s_tx_rad_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
+                } else {
+                    s_tx_rad_swr.target = 10.0f;
+                }
+                s_tx_rad_txt_swr_raw = (st->po_raw > 0U || st->swr_raw > 0U) ? st->swr_raw : 0U;
+            }
+            if (mmask & CAT_METER_BIT_ALC) {
+                uint8_t alc_log = alc_to_log(st->alc_raw);
+                led_bar_phys_kick(&s_tx_rad_alc, (float)alc_log, (float)alc_log, AM_IN_HOLD_MS, now_ms);
+                s_tx_rad_txt_alc_raw = st->alc_raw;
+            }
 
-        led_bar_phys_kick(&s_tx_rad_po, (float)r_w, (float)r_w, AM_PO_HOLD_MS, now_ms);
-
-        uint16_t swr_live = cat_meter_swr_x10(st->swr_raw);
-        if (st->po_raw > 0U || st->swr_raw > 0U) {
-            s_rad_swr_has_rf = true;
-            float swr_f = (swr_live > 30U) ? 30.0f : (float)swr_live;
-            if (swr_f < 10.0f) swr_f = 10.0f;
-            led_bar_phys_kick(&s_tx_rad_swr, swr_f, swr_f, AM_SWR_HOLD_MS, now_ms);
-        } else {
-            s_tx_rad_swr.target = 10.0f;
+            tx_rad_render_labels(s_tx_rad_txt_po_raw, s_tx_rad_txt_swr_raw, s_tx_rad_txt_alc_raw, now_ms);
+            radio_tx_led_render();
         }
-
-        uint8_t alc_log = alc_to_log(st->alc_raw);
-        led_bar_phys_kick(&s_tx_rad_alc, (float)alc_log, (float)alc_log, AM_IN_HOLD_MS, now_ms);
-
-        /* Radio-Only readouts (0-120W: Yellow 80-99W, Red >=100W; SWR: Yellow 1.4-1.9, Red >=2.0) */
-        uint32_t po_col = (r_w_held >= 100U) ? 0xFF3B30 : ((r_w_held >= 80U) ? 0xFFD54F : 0x00E676);
-        lv_label_set_text_fmt(s_lbl_po_val, "%u W", (unsigned)r_w_held);
-        lv_obj_set_style_text_color(s_lbl_po_val, lv_color_hex(po_col), 0);
-
-        uint16_t swr10 = cat_meter_swr_x10(held_swr_raw);
-        uint32_t swr_col = (swr10 >= 20U) ? 0xFF3B30 : ((swr10 >= 14U) ? 0xFFD54F : 0x00E676);
-        if (swr10 >= 999U) {
-            lv_label_set_text(s_lbl_swr_val, "INF");
-        } else {
-            lv_label_set_text_fmt(s_lbl_swr_val, "%u.%u : 1", (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
-        }
-        lv_obj_set_style_text_color(s_lbl_swr_val, lv_color_hex(swr_col), 0);
-
-        uint32_t alc_col = (held_alc_raw > 70U) ? 0xFF3B30 : 0x42A5F5;
-        lv_label_set_text(s_lbl_alc_val, (held_alc_raw > 70U) ? "OVER" : "OK");
-        lv_obj_set_style_text_color(s_lbl_alc_val, lv_color_hex(alc_col), 0);
-
-        /* Dual-Stack Left Column readouts (Drive 0-40W log: Green <=20W, Yellow 21-29W, Red >=30W) */
-        if (s_d_lbl_rpo && s_d_lbl_rswr && s_d_lbl_ralc) {
-            uint32_t rpo_col = (r_w_held >= 30U) ? 0xFF3B30 : ((r_w_held > 20U) ? 0xFFD54F : 0x00E676);
-            lv_label_set_text_fmt(s_d_lbl_rpo, "%u W", (unsigned)r_w_held);
-            lv_obj_set_style_text_color(s_d_lbl_rpo, lv_color_hex(rpo_col), 0);
-
-            if (swr10 >= 999U) lv_label_set_text(s_d_lbl_rswr, "INF");
-            else lv_label_set_text_fmt(s_d_lbl_rswr, "%u.%u : 1", (unsigned)(swr10 / 10U), (unsigned)(swr10 % 10U));
-            lv_obj_set_style_text_color(s_d_lbl_rswr, lv_color_hex(swr_col), 0);
-
-            lv_label_set_text(s_d_lbl_ralc, (held_alc_raw > 70U) ? "OVER" : "OK");
-            lv_obj_set_style_text_color(s_d_lbl_ralc, lv_color_hex(alc_col), 0);
-        }
-
-        radio_tx_led_render();
     }
 
     if (s_lbl_log) {

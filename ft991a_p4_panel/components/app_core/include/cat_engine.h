@@ -45,6 +45,7 @@ typedef struct {
     uint8_t         alc_raw;
     uint8_t         po_peak_raw;
     uint8_t         alc_peak_raw;
+    uint8_t         meter_rx_mask;     /* Bitmask of meter(s) updated by latest RX frame */
     bool            tx_screen_hold;    /* True for 2s after unkeying TX */
 
     /* High-SWR protection trip state */
@@ -97,6 +98,11 @@ typedef struct {
 #define CAT_DSP_BIT_CONTOUR_LVL (1U << 8)
 #define CAT_DSP_BIT_CONTOUR_W   (1U << 9)
 
+#define CAT_METER_BIT_RM0       (1U << 0)
+#define CAT_METER_BIT_PO        (1U << 1)
+#define CAT_METER_BIT_SWR       (1U << 2)
+#define CAT_METER_BIT_ALC       (1U << 3)
+
 typedef void (*cat_state_cb_t)(const cat_rig_state_t *state, void *user_ctx);
 
 void cat_engine_init(cat_tx_fn_t tx_fn, void *tx_ctx);
@@ -132,7 +138,7 @@ void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
                                     uint8_t po, uint8_t swr, uint8_t alc,
                                     uint8_t po_pk, uint8_t alc_pk,
                                     bool is_tx, bool is_busy, bool online,
-                                    uint32_t now_ms);
+                                    uint8_t meter_mask, uint32_t now_ms);
 
 const cat_rig_state_t *cat_engine_get_state(void);
 void cat_format_freq_mhz(uint32_t hz, char *out, size_t out_sz);

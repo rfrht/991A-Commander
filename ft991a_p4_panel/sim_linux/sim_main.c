@@ -7,6 +7,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/select.h>
 #include <termios.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -443,7 +444,15 @@ int main(int argc, char **argv)
         }
 
         if (s_headless) {
-            usleep(5000);
+            if (s_serial_fd >= 0) {
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(s_serial_fd, &rfds);
+                struct timeval tv = { 0, 2000 }; /* Immediate serial RX wakeup, 2 ms cap */
+                (void)select(s_serial_fd + 1, &rfds, NULL, NULL, &tv);
+            } else {
+                usleep(2000);
+            }
         } else {
             uint32_t sleep_ms = lv_timer_handler();
             if (sleep_ms > 10) sleep_ms = 10;

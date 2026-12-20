@@ -208,6 +208,28 @@ typedef struct {
 } rl_udp_loss_t;
 
 typedef struct {
+    bool    pending;
+    uint8_t rm0_raw;
+    uint8_t rm0_peak_raw;
+    uint8_t po_raw;
+    uint8_t swr_raw;
+    uint8_t alc_raw;
+    uint8_t po_peak_raw;
+    uint8_t alc_peak_raw;
+    uint8_t flags;
+    uint8_t rx_mask;
+} rl_meter_acc_t;
+
+typedef struct {
+    bool     pending;
+    uint16_t in_fwd_x10;
+    uint16_t out_fwd_x10;
+    uint16_t out_rev_x10;
+    uint16_t out_fwd_peak_x10;
+    uint16_t swr_x100;
+} rl_amp_rf_acc_t;
+
+typedef struct {
     int                tcp_fd;
     bool               welcomed;
     uint32_t           session_id;
@@ -226,6 +248,8 @@ typedef struct {
     uint32_t           last_amp_rf_tx_ms;
     uint32_t           last_scope_tx_ms;
     uint32_t           last_scope_seq;
+    rl_meter_acc_t     meter_acc;
+    rl_amp_rf_acc_t    amp_rf_acc;
 
     rl_udp_loss_t      udp_loss;
 
@@ -253,6 +277,7 @@ static struct {
 
     /* Rig & Amp proxy rate limiting / deduplication */
     uint32_t           last_amp_state_tx_ms;
+    uint32_t           last_amp_rf_seq;
     int                last_amp_sent_state;
     uint8_t            last_amp_sent_pwr;
     bool               last_amp_sent_flash;
@@ -953,7 +978,7 @@ static void drop_client_session(void)
     memset(&aoff, 0, sizeof(aoff));
     aoff.state = AMP_STATE_OFFLINE;
     aoff.swr_x100 = 100U;
-    amp_client_apply_remote_state(&aoff);
+    amp_client_apply_remote_state(&aoff, s_rl.last_rx_ms);
     audio_bridge_reset();
 
     recompute_quality();
@@ -1637,7 +1662,7 @@ static void handle_client_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t pl
     } else if (type == RL_TCP_AMP_STATE && plen >= RL_AMP_WIRE_SZ) {
         amp_status_t ast;
         unpack_amp_state(pl, &ast);
-        amp_client_apply_remote_state(&ast);
+        amp_client_apply_remote_state(&ast, now_ms);
     } else if (type == RL_TCP_DISCONNECT) {
         drop_client_session();
     }
@@ -1893,13 +1918,17 @@ static void poll_udp_rx(uint32_t now_ms)
             handle_audio_udp_rx(type, pl, plen, missed, now_ms);
         } else if (type == RL_UDP_FAST_METER && plen >= 8U) {
             uint8_t flags = pl[7];
+            uint8_t mmask = (flags & 0x80U)
+                                ? (uint8_t)((flags >> 3) & 0x0FU)
+                                : (uint8_t)(CAT_METER_BIT_RM0 | CAT_METER_BIT_PO |
+                                            CAT_METER_BIT_SWR | CAT_METER_BIT_ALC);
             cat_engine_apply_remote_meters(pl[0], pl[1], pl[2], pl[3], pl[4], pl[5], pl[6],
                                            (flags & 1U) != 0, (flags & 2U) != 0, (flags & 4U) != 0,
-                                           now_ms);
+                                           mmask, now_ms);
         } else if (type == RL_UDP_AMP_RF && plen >= 10U) {
             amp_client_apply_remote_rf(wire_rd_u16(pl + 0), wire_rd_u16(pl + 2),
                                        wire_rd_u16(pl + 4), wire_rd_u16(pl + 6),
-                                       wire_rd_u16(pl + 8));
+                                       wire_rd_u16(pl + 8), now_ms);
         } else if (type == RL_UDP_SCOPE_ROW && plen >= 12U) {
             uint32_t srate  = wire_rd_u32(pl + 0);
             uint16_t vx0    = wire_rd_u16(pl + 4);
@@ -2245,6 +2274,44 @@ void remote_link_tick(uint32_t now_ms)
     pump_outgoing_audio();
     pump_server_scope(now_ms);
 
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER && s_rl.st.connected) {
+        for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+            rl_srv_client_t *c = &s_rl.srv[i];
+            if (c->tcp_fd < 0 || !c->welcomed || !c->peer_udp_valid) continue;
+            uint32_t min_m = (c->profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
+
+            if (c->meter_acc.pending &&
+                (c->last_meter_tx_ms == 0U || (now_ms - c->last_meter_tx_ms) >= min_m)) {
+                uint8_t m[8];
+                m[0] = c->meter_acc.rm0_raw;
+                m[1] = c->meter_acc.rm0_peak_raw;
+                m[2] = c->meter_acc.po_raw;
+                m[3] = c->meter_acc.swr_raw;
+                m[4] = c->meter_acc.alc_raw;
+                m[5] = c->meter_acc.po_peak_raw;
+                m[6] = c->meter_acc.alc_peak_raw;
+                m[7] = (uint8_t)((c->meter_acc.flags & 0x07U) | 0x80U |
+                                 ((c->meter_acc.rx_mask & 0x0FU) << 3));
+                c->last_meter_tx_ms = (now_ms == 0U) ? 1U : now_ms;
+                c->meter_acc.pending = false;
+                udp_send_slot(c, RL_UDP_FAST_METER, m, sizeof(m));
+            }
+
+            if (c->amp_rf_acc.pending &&
+                (c->last_amp_rf_tx_ms == 0U || (now_ms - c->last_amp_rf_tx_ms) >= min_m)) {
+                uint8_t rf[10];
+                wire_wr_u16(rf + 0, c->amp_rf_acc.in_fwd_x10);
+                wire_wr_u16(rf + 2, c->amp_rf_acc.out_fwd_x10);
+                wire_wr_u16(rf + 4, c->amp_rf_acc.out_rev_x10);
+                wire_wr_u16(rf + 6, c->amp_rf_acc.out_fwd_peak_x10);
+                wire_wr_u16(rf + 8, c->amp_rf_acc.swr_x100);
+                c->last_amp_rf_tx_ms = (now_ms == 0U) ? 1U : now_ms;
+                c->amp_rf_acc.pending = false;
+                udp_send_slot(c, RL_UDP_AMP_RF, rf, sizeof(rf));
+            }
+        }
+    }
+
     if ((now_ms - s_rl.last_stats_ms) >= 1000U) {
         s_rl.last_stats_ms = now_ms;
         if (s_rl.st.connected) {
@@ -2328,25 +2395,76 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
     }
 
     if (st->is_tx || st->analog_meter_mode || st->scope_mode) {
-        uint8_t m[8];
-        m[0] = st->rm0_raw;
-        m[1] = st->rm0_peak_raw;
-        m[2] = st->po_raw;
-        m[3] = st->swr_raw;
-        m[4] = st->alc_raw;
-        m[5] = st->po_peak_raw;
-        m[6] = st->alc_peak_raw;
-        m[7] = (uint8_t)((st->is_tx ? 1U : 0U) | (st->is_busy ? 2U : 0U) | (st->online ? 4U : 0U));
+        uint8_t flags = (uint8_t)((st->is_tx ? 1U : 0U) | (st->is_busy ? 2U : 0U) | (st->online ? 4U : 0U));
+        uint8_t rmask = st->meter_rx_mask & 0x0FU;
 
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
             rl_srv_client_t *c = &s_rl.srv[i];
             if (c->tcp_fd < 0 || !c->welcomed || !c->peer_udp_valid) continue;
-            if (!st->is_tx && !c->analog_meter_active && !c->scope_cfg.active) continue;
-            uint32_t min_m = (c->profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
-            if ((now_ms - c->last_meter_tx_ms) >= min_m) {
-                c->last_meter_tx_ms = now_ms;
+            if (!st->is_tx && !c->analog_meter_active && !c->scope_cfg.active) {
+                c->meter_acc.pending = false;
+                continue;
+            }
+
+            rl_meter_acc_t *acc = &c->meter_acc;
+            bool tx_flip = acc->pending && (((acc->flags ^ flags) & 1U) != 0U);
+            if (!acc->pending || tx_flip) {
+                acc->pending      = true;
+                acc->rm0_raw      = st->rm0_raw;
+                acc->rm0_peak_raw = st->rm0_peak_raw;
+                acc->po_raw       = st->po_raw;
+                acc->swr_raw      = st->swr_raw;
+                acc->alc_raw      = st->alc_raw;
+                acc->po_peak_raw  = st->po_peak_raw;
+                acc->alc_peak_raw = st->alc_peak_raw;
+                acc->flags        = flags;
+                acc->rx_mask      = rmask;
+            } else {
+                if (rmask & CAT_METER_BIT_RM0) {
+                    if (!(acc->rx_mask & CAT_METER_BIT_RM0) || st->rm0_raw > acc->rm0_raw) {
+                        acc->rm0_raw = st->rm0_raw;
+                    }
+                }
+                if (rmask & CAT_METER_BIT_PO) {
+                    if (!(acc->rx_mask & CAT_METER_BIT_PO) || st->po_raw > acc->po_raw) {
+                        acc->po_raw = st->po_raw;
+                    }
+                }
+                if (rmask & CAT_METER_BIT_SWR) {
+                    if (!(acc->rx_mask & CAT_METER_BIT_SWR) || st->swr_raw > acc->swr_raw) {
+                        acc->swr_raw = st->swr_raw;
+                    }
+                }
+                if (rmask & CAT_METER_BIT_ALC) {
+                    if (!(acc->rx_mask & CAT_METER_BIT_ALC) || st->alc_raw > acc->alc_raw) {
+                        acc->alc_raw = st->alc_raw;
+                    }
+                }
+                acc->rm0_peak_raw = st->rm0_peak_raw;
+                acc->po_peak_raw  = st->po_peak_raw;
+                acc->alc_peak_raw = st->alc_peak_raw;
+                acc->flags        = flags;
+                acc->rx_mask     |= rmask;
+            }
+
+            if (tx_flip) {
+                uint8_t m[8];
+                m[0] = acc->rm0_raw;
+                m[1] = acc->rm0_peak_raw;
+                m[2] = acc->po_raw;
+                m[3] = acc->swr_raw;
+                m[4] = acc->alc_raw;
+                m[5] = acc->po_peak_raw;
+                m[6] = acc->alc_peak_raw;
+                m[7] = (uint8_t)((acc->flags & 0x07U) | 0x80U | ((acc->rx_mask & 0x0FU) << 3));
+                c->last_meter_tx_ms = (now_ms == 0U) ? 1U : now_ms;
+                acc->pending = false;
                 udp_send_slot(c, RL_UDP_FAST_METER, m, sizeof(m));
             }
+        }
+    } else {
+        for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+            s_rl.srv[i].meter_acc.pending = false;
         }
     }
 
@@ -2416,22 +2534,32 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
         return;
     }
 
-    /* Fast RF watts/SWR stream over UDP during OPERATE */
-    if (st->state == AMP_STATE_OPERATE) {
-        uint8_t rf[10];
-        wire_wr_u16(rf + 0, st->in_fwd_x10);
-        wire_wr_u16(rf + 2, st->out_fwd_x10);
-        wire_wr_u16(rf + 4, st->out_rev_x10);
-        wire_wr_u16(rf + 6, st->out_fwd_peak_x10);
-        wire_wr_u16(rf + 8, st->swr_x100);
-
+    /* Peak-preserving RF watts/SWR accumulator flushed per client cadence in remote_link_tick() */
+    if (st->state != AMP_STATE_OPERATE) {
+        for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+            s_rl.srv[i].amp_rf_acc.pending = false;
+        }
+    } else if (st->rf_seq != s_rl.last_amp_rf_seq) {
+        s_rl.last_amp_rf_seq = st->rf_seq;
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
             rl_srv_client_t *c = &s_rl.srv[i];
             if (c->tcp_fd < 0 || !c->welcomed || !c->peer_udp_valid) continue;
-            uint32_t min_m = (c->profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
-            if ((now_ms - c->last_amp_rf_tx_ms) >= min_m) {
-                c->last_amp_rf_tx_ms = now_ms;
-                udp_send_slot(c, RL_UDP_AMP_RF, rf, sizeof(rf));
+            rl_amp_rf_acc_t *acc = &c->amp_rf_acc;
+            if (!acc->pending) {
+                acc->pending          = true;
+                acc->in_fwd_x10       = st->in_fwd_x10;
+                acc->out_fwd_x10      = st->out_fwd_x10;
+                acc->out_rev_x10      = st->out_rev_x10;
+                acc->out_fwd_peak_x10 = st->out_fwd_peak_x10;
+                acc->swr_x100         = st->swr_x100;
+            } else {
+                if (st->in_fwd_x10 > acc->in_fwd_x10)             acc->in_fwd_x10 = st->in_fwd_x10;
+                if (st->out_fwd_x10 > acc->out_fwd_x10)           acc->out_fwd_x10 = st->out_fwd_x10;
+                if (st->out_rev_x10 > acc->out_rev_x10)           acc->out_rev_x10 = st->out_rev_x10;
+                if (st->out_fwd_peak_x10 > acc->out_fwd_peak_x10) acc->out_fwd_peak_x10 = st->out_fwd_peak_x10;
+                if (st->out_fwd_x10 > 0U && st->swr_x100 > acc->swr_x100) {
+                    acc->swr_x100 = st->swr_x100;
+                }
             }
         }
     }

@@ -12,12 +12,13 @@
 #define CAT_RX_LINE_MAX      128
 #define CAT_OFFLINE_TIMEOUT  2500U
 #define DVS_ARM_TIMEOUT_MS   2500U
-#define TX_FAST_POLL_MS      30U
+#define TX_FAST_POLL_WD_MS   50U
 #define PEAK_HOLD_AGE_MS     2000U
 #define TX_HOLD_MS           2000U
 #define NTP_RESYNC_MS        600000U /* 10 minutes */
 #define NTP_VALID_EPOCH      1700000000L
-#define SWR_TRIP_STREAK_REQ  3U      /* 3 consecutive high-SWR polls (~360ms) */
+#define SWR_TRIP_STREAK_REQ  3U      /* Minimum 3 consecutive high-SWR polls */
+#define SWR_TRIP_MIN_MS      240U    /* Sustained high-SWR window (~240-360 ms) */
 
 typedef enum {
     DVS_PHASE_IDLE = 0,
@@ -39,6 +40,8 @@ static struct {
     uint32_t        last_swr_flash_ms;
     uint8_t         poll_step;
     uint8_t         tx_poll_step;
+    uint32_t        tx_poll_last_ms;
+    bool            tx_btn_poll_inflight;
     uint8_t         btn_poll_cursor;
     uint8_t         tx_btn_poll_cursor;
     uint8_t         scope_btn_poll_cursor;
@@ -57,6 +60,7 @@ static struct {
     uint32_t        tx_hold_until_ms;
 
     uint8_t         swr_high_streak;
+    uint32_t        swr_high_since_ms;
 
     /* NTP sync strictly at :00 seconds */
     bool            ntp_sync_due;
@@ -168,7 +172,8 @@ static int send_raw_internal(const char *cmd, bool pace_polls)
 
     if (pace_polls) {
         /* Pace next automated poll after a user/macro/amp CAT write */
-        s_cat.last_poll_ms = s_cat.last_now_ms;
+        s_cat.last_poll_ms    = s_cat.last_now_ms;
+        s_cat.tx_poll_last_ms = s_cat.last_now_ms;
     }
 
     if (s_cat.tx_fn) {
@@ -398,8 +403,11 @@ static void update_trx_state_machine(uint32_t now_ms)
             s_cat.alc_peak_ms = now_ms;
             s_cat.state.tx_screen_hold = false;
             s_cat.tx_poll_step = 0;
+            s_cat.tx_poll_last_ms = 0;
+            s_cat.tx_btn_poll_inflight = false;
             s_cat.tx_btn_poll_cursor = 0;
             s_cat.swr_high_streak = 0;
+            s_cat.swr_high_since_ms = 0;
 
             /* Polled TX multistate buttons retrieve state on first run on TX screen */
             int tx_cnt = 0;
@@ -417,7 +425,9 @@ static void update_trx_state_machine(uint32_t now_ms)
             /* Unkeyed: freeze last TX bars/peaks on screen for 2 seconds */
             s_cat.state.tx_screen_hold = true;
             s_cat.tx_hold_until_ms = now_ms + TX_HOLD_MS;
+            s_cat.tx_btn_poll_inflight = false;
             s_cat.swr_high_streak = 0;
+            s_cat.swr_high_since_ms = 0;
         }
         s_cat.state.trx_state = next;
         s_cat.state.state_since_ms = now_ms;
@@ -437,6 +447,7 @@ static void dvs_fire_channel(uint32_t now_ms)
     s_cat.state.dvs_in_tx = true;
     s_cat.state.dvs_rem_sec = s_cat.dvs_pause_sec;
     s_cat.state.dsp_rx_mask = 0;
+    s_cat.state.meter_rx_mask = 0;
     notify_state();
     send_raw_internal(cmd, true);
 }
@@ -503,6 +514,7 @@ void cat_engine_reset_swr_trip(void)
     s_cat.state.swr_trip_x10 = 0;
     s_cat.state.swr_flash_on = false;
     s_cat.swr_high_streak = 0;
+    s_cat.swr_high_since_ms = 0;
     notify_state();
 }
 
@@ -619,6 +631,7 @@ static void trigger_high_swr_disarm(uint16_t swr10, uint32_t now_ms)
     s_cat.state.swr_flash_on = true;
     s_cat.last_swr_flash_ms = now_ms;
     s_cat.swr_high_streak = 0;
+    s_cat.swr_high_since_ms = 0;
 
     if (s_cat.state.dvs_active) {
         s_cat.state.dvs_active = false;
@@ -681,12 +694,47 @@ static bool update_dvs_tick(uint32_t now_ms)
     return changed;
 }
 
+static const char *pick_next_due_tx_button_poll(uint32_t now_ms);
+
+static void tx_bargraph_send_next(uint32_t now_ms)
+{
+    if (!s_cat.poll_enabled || !s_cat.tx_fn) return;
+
+    static const char *const k_tx_polls[6] = {
+        "RM5;", "RM6;", "RM5;", "RM4;", "RM5;", "TX;"
+    };
+    const bool is_server = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_SERVER);
+    uint8_t slot = s_cat.tx_poll_step % 7U;
+
+    s_cat.tx_poll_last_ms = (now_ms == 0U) ? 1U : now_ms;
+    s_cat.last_poll_ms    = now_ms;
+
+    if (slot == 6U) {
+        const char *tx_btn_q = is_server ? NULL : pick_next_due_tx_button_poll(now_ms);
+        if (tx_btn_q) {
+            s_cat.tx_poll_step = 0U;
+            s_cat.tx_btn_poll_inflight = true;
+            send_raw_internal(tx_btn_q, false);
+            return;
+        }
+        slot = 0U;
+    }
+
+    s_cat.tx_btn_poll_inflight = false;
+    s_cat.tx_poll_step = (uint8_t)((slot + 1U) % 7U);
+    send_raw_internal(k_tx_polls[slot], false);
+}
+
 static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
 {
     if (len < 2) return;
 
+    bool tx_pingpong_kick = false;
+    bool swr_just_tripped = false;
+
     s_cat.state.last_rx_ms = now_ms;
     s_cat.state.dsp_rx_mask = 0;
+    s_cat.state.meter_rx_mask = 0;
 
     bool was_online = s_cat.state.online;
     s_cat.state.online = true;
@@ -703,40 +751,51 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         if (val > 255U) val = 255U;
         uint8_t raw = (uint8_t)val;
         char ch = frame[2];
-        bool swr_just_tripped = false;
 
         if (ch == '5') { /* PO */
             s_cat.state.po_raw = raw;
+            s_cat.state.meter_rx_mask |= CAT_METER_BIT_PO;
             if (raw >= s_cat.state.po_peak_raw) {
                 s_cat.state.po_peak_raw = raw;
                 s_cat.po_peak_ms = now_ms;
             }
+            tx_pingpong_kick = true;
         } else if (ch == '6') { /* SWR */
             s_cat.state.swr_raw = raw;
+            s_cat.state.meter_rx_mask |= CAT_METER_BIT_SWR;
             const panel_cfg_t *cfg = btn_store_get_cfg();
             if (cfg->swr_prot_enabled && s_cat.state.is_tx && !s_cat.state.swr_tripped) {
                 uint16_t swr10 = cat_meter_swr_x10(raw);
                 uint16_t thresh = (cfg->swr_prot_x10 >= 15U) ? cfg->swr_prot_x10 : DEFAULT_SWR_PROT_X10;
                 if (swr10 >= thresh) {
+                    if (s_cat.swr_high_streak == 0U) {
+                        s_cat.swr_high_since_ms = now_ms;
+                    }
                     s_cat.swr_high_streak++;
-                    if (s_cat.swr_high_streak >= SWR_TRIP_STREAK_REQ) {
+                    if (s_cat.swr_high_streak >= SWR_TRIP_STREAK_REQ &&
+                        (now_ms - s_cat.swr_high_since_ms) >= SWR_TRIP_MIN_MS) {
                         trigger_high_swr_disarm(swr10, now_ms);
                         swr_just_tripped = true;
                     }
                 } else {
                     s_cat.swr_high_streak = 0;
+                    s_cat.swr_high_since_ms = 0;
                 }
             }
+            tx_pingpong_kick = true;
         } else if (ch == '4') { /* ALC */
             s_cat.state.alc_raw = raw;
+            s_cat.state.meter_rx_mask |= CAT_METER_BIT_ALC;
             if (raw >= s_cat.state.alc_peak_raw) {
                 s_cat.state.alc_peak_raw = raw;
                 s_cat.alc_peak_ms = now_ms;
             }
+            tx_pingpong_kick = true;
         }
 
         if (s_cat.state.scope_mode && !s_cat.state.analog_meter_mode && ch == '0') {
             s_cat.state.rm0_raw = raw;
+            s_cat.state.meter_rx_mask |= CAT_METER_BIT_RM0;
             if (raw >= s_cat.state.rm0_peak_raw) {
                 s_cat.state.rm0_peak_raw = raw;
                 s_cat.rm0_peak_ms = now_ms;
@@ -748,6 +807,7 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             char active_ch = analog_meter_active_rm_ch();
             if (ch == active_ch) {
                 s_cat.state.rm0_raw = raw;
+                s_cat.state.meter_rx_mask |= CAT_METER_BIT_RM0;
                 if (raw >= s_cat.state.rm0_peak_raw) {
                     s_cat.state.rm0_peak_raw = raw;
                     s_cat.rm0_peak_ms = now_ms;
@@ -842,11 +902,14 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             s_cat.state.rm0_peak_raw = 0;
             s_cat.rm0_peak_ms = now_ms;
             s_cat.swr_high_streak = 0;
+            s_cat.swr_high_since_ms = 0;
         }
         s_cat.state.is_tx = next_tx;
         if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn) {
             s_cat.rm0_last_tx_ms = now_ms;
             send_raw_internal(analog_meter_active_rm_cmd(), false);
+        } else if (next_tx) {
+            tx_pingpong_kick = true;
         }
     } else if (strncmp(frame, "BY", 2) == 0 && len >= 4) {
         s_cat.state.is_busy = (frame[2] == '1');
@@ -927,12 +990,22 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             s_cat.state.clar_rx_on = (frame[2] == '1');
         }
         sync_active_bank_buttons(frame);
+        if (s_cat.tx_btn_poll_inflight) {
+            s_cat.tx_btn_poll_inflight = false;
+            tx_pingpong_kick = true;
+        }
         if (s_cat.rx_frame_cb) {
             s_cat.rx_frame_cb(frame, len, s_cat.rx_frame_ctx);
         }
     }
 
     update_trx_state_machine(now_ms);
+    if (tx_pingpong_kick && !swr_just_tripped &&
+        !s_cat.state.analog_meter_mode &&
+        s_cat.state.trx_state == CAT_TRX_TX &&
+        s_cat.poll_enabled && s_cat.tx_fn) {
+        tx_bargraph_send_next(now_ms);
+    }
     update_dvs_tick(now_ms);
     notify_state();
 }
@@ -1244,6 +1317,7 @@ void cat_engine_tick(uint32_t now_ms)
 
     if (need_ui_push) {
         s_cat.state.dsp_rx_mask = 0;
+        s_cat.state.meter_rx_mask = 0;
         notify_state();
     }
 
@@ -1286,23 +1360,12 @@ void cat_engine_tick(uint32_t now_ms)
         return;
     }
 
-    /* 4A. Dedicated high-rate TX meter polling + paced TX button poll slot */
+    /* 4A. Reply-driven high-rate TX meter ping-pong + 50 ms fallback watchdog */
     if (s_cat.state.trx_state == CAT_TRX_TX) {
-        if ((now_ms - s_cat.last_poll_ms) >= TX_FAST_POLL_MS) {
-            s_cat.last_poll_ms = now_ms;
-            static const char *const k_tx_polls[] = { "RM5;", "RM6;", "RM4;", "TX;" };
-            uint8_t slot = s_cat.tx_poll_step % 5U;
-            if (slot == 4U) {
-                const char *tx_btn_q = is_server ? NULL : pick_next_due_tx_button_poll(now_ms);
-                if (tx_btn_q) {
-                    s_cat.tx_poll_step = 0U;
-                    send_raw_internal(tx_btn_q, false);
-                    return;
-                }
-                slot = 0U;
-            }
-            s_cat.tx_poll_step = (uint8_t)((slot + 1U) % 5U);
-            send_raw_internal(k_tx_polls[slot], false);
+        if (s_cat.tx_poll_last_ms == 0U ||
+            (now_ms - s_cat.tx_poll_last_ms) >= TX_FAST_POLL_WD_MS) {
+            s_cat.tx_btn_poll_inflight = false;
+            tx_bargraph_send_next(now_ms);
         }
         return;
     }
@@ -1442,6 +1505,7 @@ void cat_engine_apply_remote_frame(const char *frame, size_t len, uint32_t now_m
     s_cat.state.last_rx_ms = now_ms;
     sync_active_bank_buttons(buf);
     s_cat.state.dsp_rx_mask = 0;
+    s_cat.state.meter_rx_mask = 0;
     notify_state();
 }
 
@@ -1511,8 +1575,12 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.clar_offset_hz = remote_st->clar_offset_hz;
 
     if (!fast_udp_fresh) {
-        s_cat.state.rm0_raw      = remote_st->rm0_raw;
-        s_cat.state.rm0_peak_raw = remote_st->rm0_peak_raw;
+        s_cat.state.rm0_raw       = remote_st->rm0_raw;
+        s_cat.state.rm0_peak_raw  = remote_st->rm0_peak_raw;
+        s_cat.state.meter_rx_mask = (CAT_METER_BIT_RM0 | CAT_METER_BIT_PO |
+                                     CAT_METER_BIT_SWR | CAT_METER_BIT_ALC);
+    } else {
+        s_cat.state.meter_rx_mask = 0;
     }
     s_cat.state.meter_sel      = remote_st->meter_sel;
 
@@ -1540,7 +1608,7 @@ void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
                                     uint8_t po, uint8_t swr, uint8_t alc,
                                     uint8_t po_pk, uint8_t alc_pk,
                                     bool is_tx, bool is_busy, bool online,
-                                    uint32_t now_ms)
+                                    uint8_t meter_mask, uint32_t now_ms)
 {
     if (!s_cat.remote_client_mode) return;
     s_cat.last_now_ms = now_ms;
@@ -1557,6 +1625,7 @@ void cat_engine_apply_remote_meters(uint8_t rm0, uint8_t rm0_pk,
     s_cat.state.is_busy      = is_busy;
     s_cat.state.online       = online;
     s_cat.state.dsp_rx_mask  = 0;
+    s_cat.state.meter_rx_mask = meter_mask;
 
     update_trx_state_machine(now_ms);
     notify_state();

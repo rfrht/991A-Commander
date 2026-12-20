@@ -31,6 +31,8 @@ typedef struct {
     uint16_t       out_rev_x10;      /* Reflected Watts * 10 */
     uint16_t       out_fwd_peak_x10; /* Peak forward Watts * 10 */
     uint16_t       swr_x100;         /* Output SWR * 100 (100=1.00, 999=INF) */
+    uint32_t       rf_seq;           /* Incremented only on fresh RF telemetry/clear */
+    uint32_t       state_seq;        /* Incremented on PSU/thermal/state updates */
 } amp_status_t;
 
 typedef int  (*amp_ws_send_fn_t)(const uint8_t *data, size_t len, void *ctx);
@@ -64,10 +66,10 @@ bool amp_client_power_off(void);
 
 void amp_client_set_remote_client_mode(bool enable);
 void amp_client_set_remote_ctrl_cb(amp_remote_ctrl_fn_t cb, void *ctx);
-void amp_client_apply_remote_state(const amp_status_t *remote_st);
+void amp_client_apply_remote_state(const amp_status_t *remote_st, uint32_t now_ms);
 void amp_client_apply_remote_rf(uint16_t in_fwd_x10, uint16_t out_fwd_x10,
                                 uint16_t out_rev_x10, uint16_t out_fwd_peak_x10,
-                                uint16_t swr_x100);
+                                uint16_t swr_x100, uint32_t now_ms);
 
 const amp_status_t *amp_client_get_status(void);
 bool amp_client_is_standby_allowed(void);

@@ -30,9 +30,10 @@
 #define AMP_SILENCE_TIMEOUT_MS 20000U
 #define AMP_GRACE_TIMEOUT_MS   20000U
 #define AMP_GRACE_AFTER_WD_MS  10000U
-#define AMP_RF_STALE_MS        2000U
+#define AMP_RF_STALE_MS        3000U
 #define AMP_BOOT_RETRY_MS      2500U
-#define SL_STREAM_INTERVAL_MS  150U
+#define SL_STREAM_INTERVAL_MS  100U
+#define AMP_REMOTE_RF_FRESH_MS 350U
 #define AMP_FLASH_PERIOD_MS    250U
 #define AMP_FLASH_HALF_CYCLES  4U  /* 2 full red/white flashes */
 
@@ -77,6 +78,7 @@ static struct {
     bool                 remote_client_mode;
     amp_remote_ctrl_fn_t remote_ctrl_cb;
     void                *remote_ctrl_ctx;
+    uint32_t             remote_fast_rf_ms;
 
     amp_status_t      st;
 } s_amp;
@@ -141,12 +143,14 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
     s_amp.st.state = next;
 
     const panel_cfg_t *cfg = btn_store_get_cfg();
+    s_amp.st.state_seq++;
     if (next == AMP_STATE_OFFLINE || next == AMP_STATE_STANDBY || next == AMP_STATE_QUIESCENT) {
         s_amp.st.in_fwd_x10 = 0;
         s_amp.st.out_fwd_x10 = 0;
         s_amp.st.out_rev_x10 = 0;
         s_amp.st.out_fwd_peak_x10 = 0;
         s_amp.st.swr_x100 = 100;
+        s_amp.st.rf_seq++;
     }
 
     if (next == AMP_STATE_QUIESCENT) {
@@ -285,6 +289,8 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.st.out_fwd_peak_x10 = 0;
     s_amp.st.swr_x100 = 100;
     if (changed) {
+        s_amp.st.rf_seq++;
+        s_amp.st.state_seq++;
         notify_amp_state();
     }
 }
@@ -381,6 +387,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             if (swr > 999U) swr = 999U;
             s_amp.st.swr_x100 = (uint16_t)swr;
         }
+        s_amp.st.rf_seq++;
         notify_amp_state();
     } else if (type == SL_MSG_BACKEND_STATE && plen == 26U) {
         uint16_t flags = wire_rd_u16(pl);
@@ -420,7 +427,10 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 return;
             }
         }
-        if (changed || recovered) notify_amp_state();
+        if (changed || recovered) {
+            s_amp.st.state_seq++;
+            notify_amp_state();
+        }
     } else if (recovered) {
         notify_amp_state();
     }
@@ -464,6 +474,7 @@ void amp_client_tick(uint32_t now_ms)
         s_amp.st.out_rev_x10 = 0;
         s_amp.st.out_fwd_peak_x10 = 0;
         s_amp.st.swr_x100 = 100U;
+        s_amp.st.rf_seq++;
         notify_amp_state();
     }
 
@@ -555,10 +566,13 @@ void amp_client_set_remote_client_mode(bool enable)
 {
     if (s_amp.remote_client_mode == enable) return;
     s_amp.remote_client_mode = enable;
+    s_amp.remote_fast_rf_ms  = 0;
     if (enable) {
         memset(&s_amp.st, 0, sizeof(s_amp.st));
         s_amp.st.state = AMP_STATE_OFFLINE;
         s_amp.st.swr_x100 = 100U;
+        s_amp.st.rf_seq++;
+        s_amp.st.state_seq++;
         notify_amp_state();
     }
 }
@@ -569,23 +583,61 @@ void amp_client_set_remote_ctrl_cb(amp_remote_ctrl_fn_t cb, void *ctx)
     s_amp.remote_ctrl_ctx = ctx;
 }
 
-void amp_client_apply_remote_state(const amp_status_t *remote_st)
+void amp_client_apply_remote_state(const amp_status_t *remote_st, uint32_t now_ms)
 {
     if (!remote_st || !s_amp.remote_client_mode) return;
-    s_amp.st = *remote_st;
+    s_amp.last_now_ms = now_ms;
+
+    uint32_t prev_rf_seq    = s_amp.st.rf_seq;
+    uint32_t prev_state_seq = s_amp.st.state_seq;
+    bool fast_rf_fresh = (remote_st->state == AMP_STATE_OPERATE) &&
+                         (s_amp.st.state == AMP_STATE_OPERATE) &&
+                         (s_amp.remote_fast_rf_ms != 0U) &&
+                         ((now_ms - s_amp.remote_fast_rf_ms) < AMP_REMOTE_RF_FRESH_MS);
+
+    if (fast_rf_fresh) {
+        uint16_t keep_in  = s_amp.st.in_fwd_x10;
+        uint16_t keep_fwd = s_amp.st.out_fwd_x10;
+        uint16_t keep_rev = s_amp.st.out_rev_x10;
+        uint16_t keep_pk  = s_amp.st.out_fwd_peak_x10;
+        uint16_t keep_swr = s_amp.st.swr_x100;
+        s_amp.st = *remote_st;
+        s_amp.st.in_fwd_x10       = keep_in;
+        s_amp.st.out_fwd_x10      = keep_fwd;
+        s_amp.st.out_rev_x10      = keep_rev;
+        s_amp.st.out_fwd_peak_x10 = keep_pk;
+        s_amp.st.swr_x100         = keep_swr;
+        s_amp.st.rf_seq           = prev_rf_seq;
+    } else {
+        bool rf_changed = (remote_st->state != s_amp.st.state) ||
+                          (remote_st->in_fwd_x10 != s_amp.st.in_fwd_x10) ||
+                          (remote_st->out_fwd_x10 != s_amp.st.out_fwd_x10) ||
+                          (remote_st->out_rev_x10 != s_amp.st.out_rev_x10) ||
+                          (remote_st->out_fwd_peak_x10 != s_amp.st.out_fwd_peak_x10) ||
+                          (remote_st->swr_x100 != s_amp.st.swr_x100);
+        if (remote_st->state != AMP_STATE_OPERATE) {
+            s_amp.remote_fast_rf_ms = 0;
+        }
+        s_amp.st = *remote_st;
+        s_amp.st.rf_seq = rf_changed ? (prev_rf_seq + 1U) : prev_rf_seq;
+    }
+    s_amp.st.state_seq = prev_state_seq + 1U;
     notify_amp_state();
 }
 
 void amp_client_apply_remote_rf(uint16_t in_fwd_x10, uint16_t out_fwd_x10,
                                 uint16_t out_rev_x10, uint16_t out_fwd_peak_x10,
-                                uint16_t swr_x100)
+                                uint16_t swr_x100, uint32_t now_ms)
 {
     if (!s_amp.remote_client_mode) return;
+    s_amp.last_now_ms         = now_ms;
+    s_amp.remote_fast_rf_ms   = (now_ms == 0U) ? 1U : now_ms;
     s_amp.st.in_fwd_x10       = in_fwd_x10;
     s_amp.st.out_fwd_x10      = out_fwd_x10;
     s_amp.st.out_rev_x10      = out_rev_x10;
     s_amp.st.out_fwd_peak_x10 = out_fwd_peak_x10;
     s_amp.st.swr_x100         = swr_x100;
+    s_amp.st.rf_seq++;
     notify_amp_state();
 }
 
