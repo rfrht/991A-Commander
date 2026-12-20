@@ -178,6 +178,7 @@ static lv_obj_t *s_vfo_slot_lbls[VFO_ODO_SLOTS];
 static lv_obj_t *s_vfo_suffix = NULL;
 static char      s_prev_vfo_num[VFO_ODO_SLOTS + 1] = "";
 static uint32_t  s_prev_vfo_hz = 0;
+static bool      s_vfo_offline_shown = false;
 
 /* TX Telemetry Dashboard + 5 TX Buttons */
 static lv_obj_t *s_tx_cont = NULL;
@@ -5518,9 +5519,15 @@ static void wifi_ap_item_click_cb(lv_event_t *e)
     const char *ssid = (const char *)lv_event_get_user_data(e);
     if (ssid && s_wifi_ta_ssid) {
         lv_textarea_set_text(s_wifi_ta_ssid, ssid);
-        if (s_wifi_ta_pass && s_wifi_kb) {
-            lv_keyboard_set_textarea(s_wifi_kb, s_wifi_ta_pass);
-            wifi_kb_set_visible(true);
+        s_wifi_pass_shown = false;
+        if (s_wifi_lbl_show) lv_label_set_text(s_wifi_lbl_show, "SHOW");
+        if (s_wifi_ta_pass) {
+            lv_textarea_set_text(s_wifi_ta_pass, "");
+            lv_textarea_set_password_mode(s_wifi_ta_pass, true);
+            if (s_wifi_kb) {
+                lv_keyboard_set_textarea(s_wifi_kb, s_wifi_ta_pass);
+                wifi_kb_set_visible(true);
+            }
         }
     }
 }
@@ -5628,15 +5635,16 @@ static void wifi_modal_refresh_ui(void)
 static void wifi_modal_open(void)
 {
     if (!s_wifi_modal) return;
-    if (s_net_ops_set && s_net_ops.get_saved_creds && s_wifi_ta_ssid && s_wifi_ta_pass) {
+    if (s_net_ops_set && s_net_ops.get_saved_creds && s_wifi_ta_ssid) {
         char ssid[33] = "";
-        char pass[65] = "";
-        s_net_ops.get_saved_creds(ssid, sizeof(ssid), pass, sizeof(pass), s_net_ops.ctx);
+        s_net_ops.get_saved_creds(ssid, sizeof(ssid), NULL, 0, s_net_ops.ctx);
         lv_textarea_set_text(s_wifi_ta_ssid, ssid);
-        lv_textarea_set_text(s_wifi_ta_pass, pass);
     }
     s_wifi_pass_shown = false;
-    if (s_wifi_ta_pass) lv_textarea_set_password_mode(s_wifi_ta_pass, true);
+    if (s_wifi_ta_pass) {
+        lv_textarea_set_text(s_wifi_ta_pass, "");
+        lv_textarea_set_password_mode(s_wifi_ta_pass, true);
+    }
     if (s_wifi_lbl_show) lv_label_set_text(s_wifi_lbl_show, "SHOW");
     wifi_kb_set_visible(false);
     wifi_modal_refresh_ui();
@@ -8067,6 +8075,23 @@ static void realign_vfo_and_clar(void)
     }
 }
 
+static void vfo_show_offline(bool force_align)
+{
+    if (!s_lbl_vfo || !s_vfo_odo_cont) return;
+    bool was_hidden = lv_obj_has_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
+    bool changed = force_align || was_hidden || !s_vfo_offline_shown || (s_prev_vfo_hz != 0U);
+    lv_obj_add_flag(s_vfo_odo_cont, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
+    if (changed) {
+        lv_label_set_text(s_lbl_vfo, "CAT OFFLINE");
+        lv_obj_set_style_text_color(s_lbl_vfo, lv_color_hex(0xFF5555), 0);
+        s_vfo_offline_shown = true;
+        s_prev_vfo_hz = 0;
+        s_prev_vfo_num[0] = '\0';
+        realign_vfo_and_clar();
+    }
+}
+
 void ui_panel_init(cat_tx_cb_t tx_cb)
 {
     s_tx_cb = tx_cb;
@@ -8102,10 +8127,7 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_center(s_lbl_pwr);
 
     s_lbl_vfo = lv_label_create(hdr);
-    lv_label_set_text(s_lbl_vfo, "--.--- MHz");
-    lv_obj_set_style_text_color(s_lbl_vfo, lv_color_hex(0x00E676), 0);
     lv_obj_set_style_text_font(s_lbl_vfo, UI_FONT_28, 0);
-    lv_obj_align(s_lbl_vfo, LV_ALIGN_LEFT_MID, 60, 0);
     lv_obj_add_flag(s_lbl_vfo, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_lbl_vfo, vfo_touch_event_cb, LV_EVENT_SHORT_CLICKED, NULL);
     lv_obj_add_event_cb(s_lbl_vfo, vfo_clar_long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
@@ -8328,6 +8350,7 @@ void ui_panel_init(cat_tx_cb_t tx_cb)
     lv_obj_center(s_lbl_ip);
     ui_panel_set_http_running(btn_store_get_cfg()->http_enabled);
     realign_header_pills();
+    vfo_show_offline(true);
 
     /* --- 2. Switchable Bank Tab Bar (horizontally scrollable for on-demand banks) --- */
     s_tab_cont = lv_obj_create(scr);
@@ -8576,18 +8599,10 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
 
     if (s_lbl_vfo && s_vfo_odo_cont) {
         if (!st->online) {
-            bool was_hidden = lv_obj_has_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(s_vfo_odo_cont, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(s_lbl_vfo, "CAT OFFLINE");
-            lv_obj_set_style_text_color(s_lbl_vfo, lv_color_hex(0xFF5555), 0);
-            if (was_hidden || s_prev_vfo_hz != 0U) {
-                realign_vfo_and_clar();
-            }
-            s_prev_vfo_hz = 0;
-            s_prev_vfo_num[0] = '\0';
+            vfo_show_offline(false);
         } else {
             char fbuf[32];
+            s_vfo_offline_shown = false;
             cat_format_freq_mhz(st->vfo_a_hz, fbuf, sizeof(fbuf));
             lv_obj_add_flag(s_lbl_vfo, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(s_vfo_odo_cont, LV_OBJ_FLAG_HIDDEN);
