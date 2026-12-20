@@ -17,6 +17,48 @@ static void safe_copy_str(char *dst, size_t dst_sz, const cJSON *item)
     }
 }
 
+static void json_read_str(const cJSON *obj, const char *key, char *dst, size_t dst_sz)
+{
+    safe_copy_str(dst, dst_sz, cJSON_GetObjectItemCaseSensitive(obj, key));
+}
+
+static void json_read_bool(const cJSON *obj, const char *key, bool *dst)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (cJSON_IsBool(it)) *dst = cJSON_IsTrue(it);
+}
+
+static bool json_read_int_clamp(const cJSON *obj, const char *key, int min_v, int max_v, int *out)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(it)) return false;
+    int v = it->valueint;
+    if (v < min_v) v = min_v;
+    if (v > max_v) v = max_v;
+    *out = v;
+    return true;
+}
+
+static bool json_read_int_range(const cJSON *obj, const char *key, int min_v, int max_v, int *out)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(it) || it->valueint < min_v || it->valueint > max_v) return false;
+    *out = it->valueint;
+    return true;
+}
+
+static bool json_read_scaled_clamp(const cJSON *obj, const char *key, double scale,
+                                   int min_v, int max_v, int *out)
+{
+    const cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(it)) return false;
+    int v = (int)llround(it->valuedouble * scale);
+    if (v < min_v) v = min_v;
+    if (v > max_v) v = max_v;
+    *out = v;
+    return true;
+}
+
 static const char *btn_type_to_str(cat_btn_type_t t, bool is_tx)
 {
     if (!is_tx && t == BTN_TYPE_DVS) return "dvs";
@@ -60,10 +102,18 @@ static cJSON *serialize_btn_json(const cat_btn_t *btn, bool is_tx)
     return obj;
 }
 
+static void serialize_btn_deck(cJSON *parent, const char *key,
+                               const cat_btn_t *btns, int count, bool is_tx)
+{
+    cJSON *arr = cJSON_AddArrayToObject(parent, key);
+    for (int i = 0; i < count; i++) {
+        cJSON_AddItemToArray(arr, serialize_btn_json(&btns[i], is_tx));
+    }
+}
+
 static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
 {
-    safe_copy_str(btn->label, sizeof(btn->label),
-                  cJSON_GetObjectItemCaseSensitive(obj, "label"));
+    json_read_str(obj, "label", btn->label, sizeof(btn->label));
 
     const cJSON *j_col = cJSON_GetObjectItemCaseSensitive(obj, "color");
     if (cJSON_IsString(j_col) && j_col->valuestring) {
@@ -74,8 +124,7 @@ static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
         btn->color_hex = (uint32_t)j_col->valuedouble & 0xFFFFFFU;
     }
 
-    const cJSON *j_en = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
-    if (cJSON_IsBool(j_en)) btn->enabled = cJSON_IsTrue(j_en);
+    json_read_bool(obj, "enabled", &btn->enabled);
 
     const cJSON *j_as = cJSON_GetObjectItemCaseSensitive(obj, "amp_stby_only");
     btn->amp_stby_only = cJSON_IsBool(j_as) ? cJSON_IsTrue(j_as) : false;
@@ -95,9 +144,9 @@ static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
     }
 
     if (!is_tx) {
-        const cJSON *j_dch = cJSON_GetObjectItemCaseSensitive(obj, "dvs_ch");
-        if (cJSON_IsNumber(j_dch) && j_dch->valueint >= 1 && j_dch->valueint <= 5) {
-            btn->dvs_channel = (uint8_t)j_dch->valueint;
+        int dch = 0;
+        if (json_read_int_range(obj, "dvs_ch", 1, 5, &dch)) {
+            btn->dvs_channel = (uint8_t)dch;
         } else if (btn->dvs_channel < 1 || btn->dvs_channel > 5) {
             btn->dvs_channel = 1;
         }
@@ -118,20 +167,16 @@ static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
         const cJSON *so = NULL;
         cJSON_ArrayForEach(so, st_arr) {
             if (sc >= MAX_BTN_STATES) break;
-            safe_copy_str(btn->states[sc].label, BTN_STATE_LBL_MAX,
-                          cJSON_GetObjectItemCaseSensitive(so, "label"));
-            safe_copy_str(btn->states[sc].cmd, BTN_CMD_MAX,
-                          cJSON_GetObjectItemCaseSensitive(so, "cmd"));
-            safe_copy_str(btn->states[sc].match, BTN_MATCH_MAX,
-                          cJSON_GetObjectItemCaseSensitive(so, "match"));
+            json_read_str(so, "label", btn->states[sc].label, BTN_STATE_LBL_MAX);
+            json_read_str(so, "cmd",   btn->states[sc].cmd,   BTN_CMD_MAX);
+            json_read_str(so, "match", btn->states[sc].match, BTN_MATCH_MAX);
             sc++;
         }
         btn->state_count = (sc >= 1) ? sc : 1;
     } else if (is_tx) {
         memset(btn->states, 0, sizeof(btn->states));
         btn->state_count = 1;
-        safe_copy_str(btn->states[0].cmd, BTN_CMD_MAX,
-                      cJSON_GetObjectItemCaseSensitive(obj, "cmd"));
+        json_read_str(obj, "cmd", btn->states[0].cmd, BTN_CMD_MAX);
     }
 
     const cJSON *j_type = cJSON_GetObjectItemCaseSensitive(obj, "type");
@@ -153,6 +198,19 @@ static void parse_btn_json(cat_btn_t *btn, const cJSON *obj, bool is_tx)
                          ? -1 : 0;
     }
     btn->last_poll_ms = 0;
+}
+
+static void parse_btn_deck(const cJSON *parent, const char *key,
+                           cat_btn_t *dst, int max_count, bool is_tx)
+{
+    const cJSON *arr = cJSON_GetObjectItemCaseSensitive(parent, key);
+    if (!cJSON_IsArray(arr)) return;
+    int i = 0;
+    const cJSON *o = NULL;
+    cJSON_ArrayForEach(o, arr) {
+        if (i >= max_count) break;
+        parse_btn_json(&dst[i++], o, is_tx);
+    }
 }
 
 char *panel_json_serialize_state(bool include_rig_telemetry)
@@ -236,23 +294,12 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
         cJSON *bk_obj = cJSON_CreateObject();
         cJSON_AddStringToObject(bk_obj, "name", bk->name);
         cJSON_AddBoolToObject(bk_obj, "enabled", bk->enabled);
-
-        cJSON *btns_arr = cJSON_AddArrayToObject(bk_obj, "buttons");
-        for (int i = 0; i < MAX_PANEL_BUTTONS; i++) {
-            cJSON_AddItemToArray(btns_arr, serialize_btn_json(&bk->buttons[i], false));
-        }
+        serialize_btn_deck(bk_obj, "buttons", bk->buttons, MAX_PANEL_BUTTONS, false);
         cJSON_AddItemToArray(banks_arr, bk_obj);
     }
 
-    cJSON *tx_arr = cJSON_AddArrayToObject(root, "tx_buttons");
-    for (int i = 0; i < MAX_TX_BUTTONS; i++) {
-        cJSON_AddItemToArray(tx_arr, serialize_btn_json(&cfg->tx_buttons[i], true));
-    }
-
-    cJSON *sc_btn_arr = cJSON_AddArrayToObject(root, "scope_buttons");
-    for (int i = 0; i < MAX_SCOPE_BUTTONS; i++) {
-        cJSON_AddItemToArray(sc_btn_arr, serialize_btn_json(&cfg->scope_buttons[i], true));
-    }
+    serialize_btn_deck(root, "tx_buttons", cfg->tx_buttons, MAX_TX_BUTTONS, true);
+    serialize_btn_deck(root, "scope_buttons", cfg->scope_buttons, MAX_SCOPE_BUTTONS, true);
 
     if (include_rig_telemetry) {
         const cat_rig_state_t *st = cat_engine_get_state();
@@ -301,26 +348,19 @@ bool panel_json_apply_config(const char *json_str)
     if (!root) return false;
 
     panel_cfg_t *cfg = btn_store_get_cfg();
+    int tmp = 0;
 
     const cJSON *j_warn = cJSON_GetObjectItemCaseSensitive(root, "tx_warn_sec");
     if (cJSON_IsNumber(j_warn) && j_warn->valuedouble >= 0) {
         cfg->tx_warn_sec = (uint32_t)j_warn->valuedouble;
     }
 
-    const cJSON *j_http = cJSON_GetObjectItemCaseSensitive(root, "http_enabled");
-    if (cJSON_IsBool(j_http)) {
-        cfg->http_enabled = cJSON_IsTrue(j_http);
-    }
+    json_read_bool(root, "http_enabled", &cfg->http_enabled);
 
-    const cJSON *j_gmt = cJSON_GetObjectItemCaseSensitive(root, "gmt_offset_min");
-    if (cJSON_IsNumber(j_gmt)) {
-        int off = j_gmt->valueint;
-        if (off < -720) off = -720;
-        if (off > 840)  off = 840;
-        if (cfg->gmt_offset_min != (int16_t)off) {
-            cfg->gmt_offset_min = (int16_t)off;
-            cat_engine_request_ntp_sync();
-        }
+    if (json_read_int_clamp(root, "gmt_offset_min", -720, 840, &tmp) &&
+        cfg->gmt_offset_min != (int16_t)tmp) {
+        cfg->gmt_offset_min = (int16_t)tmp;
+        cat_engine_request_ntp_sync();
     }
 
     const cJSON *j_sleep = cJSON_GetObjectItemCaseSensitive(root, "sleep_hours");
@@ -330,57 +370,39 @@ bool panel_json_apply_config(const char *json_str)
         cfg->sleep_timeout_min = (uint16_t)llround(mins);
     }
 
-    const cJSON *j_bl = cJSON_GetObjectItemCaseSensitive(root, "backlight_pct");
-    if (cJSON_IsNumber(j_bl)) {
-        int bl = (int)llround(j_bl->valuedouble);
-        if (bl < (int)BACKLIGHT_MIN_PCT) bl = (int)BACKLIGHT_MIN_PCT;
-        if (bl > (int)BACKLIGHT_MAX_PCT) bl = (int)BACKLIGHT_MAX_PCT;
-        cfg->backlight_pct = (uint8_t)bl;
+    if (json_read_scaled_clamp(root, "backlight_pct", 1.0,
+                               (int)BACKLIGHT_MIN_PCT, (int)BACKLIGHT_MAX_PCT, &tmp)) {
+        cfg->backlight_pct = (uint8_t)tmp;
     }
 
     const cJSON *j_swr = cJSON_GetObjectItemCaseSensitive(root, "swr_prot");
     if (cJSON_IsObject(j_swr)) {
-        const cJSON *se = cJSON_GetObjectItemCaseSensitive(j_swr, "enabled");
-        if (cJSON_IsBool(se)) cfg->swr_prot_enabled = cJSON_IsTrue(se);
-        const cJSON *st = cJSON_GetObjectItemCaseSensitive(j_swr, "threshold");
-        if (cJSON_IsNumber(st)) {
-            int x10 = (int)llround(st->valuedouble * 10.0);
-            if (x10 < 15) x10 = 15;
-            if (x10 > 50) x10 = 50;
-            cfg->swr_prot_x10 = (uint16_t)x10;
+        json_read_bool(j_swr, "enabled", &cfg->swr_prot_enabled);
+        if (json_read_scaled_clamp(j_swr, "threshold", 10.0, 15, 50, &tmp)) {
+            cfg->swr_prot_x10 = (uint16_t)tmp;
         }
     }
 
     const cJSON *j_pwr = cJSON_GetObjectItemCaseSensitive(root, "power");
     if (cJSON_IsObject(j_pwr)) {
-        const cJSON *pe = cJSON_GetObjectItemCaseSensitive(j_pwr, "enabled");
-        if (cJSON_IsBool(pe)) cfg->pwr.enabled = cJSON_IsTrue(pe);
-        safe_copy_str(cfg->pwr.cmd_on,  sizeof(cfg->pwr.cmd_on),
-                      cJSON_GetObjectItemCaseSensitive(j_pwr, "cmd_on"));
-        safe_copy_str(cfg->pwr.cmd_off, sizeof(cfg->pwr.cmd_off),
-                      cJSON_GetObjectItemCaseSensitive(j_pwr, "cmd_off"));
+        json_read_bool(j_pwr, "enabled", &cfg->pwr.enabled);
+        json_read_str(j_pwr, "cmd_on",  cfg->pwr.cmd_on,  sizeof(cfg->pwr.cmd_on));
+        json_read_str(j_pwr, "cmd_off", cfg->pwr.cmd_off, sizeof(cfg->pwr.cmd_off));
     }
 
     const cJSON *j_amp = cJSON_GetObjectItemCaseSensitive(root, "amp");
     if (cJSON_IsObject(j_amp)) {
-        const cJSON *ae = cJSON_GetObjectItemCaseSensitive(j_amp, "enabled");
-        if (cJSON_IsBool(ae)) cfg->amp.enabled = cJSON_IsTrue(ae);
-        safe_copy_str(cfg->amp.ip, sizeof(cfg->amp.ip),
-                      cJSON_GetObjectItemCaseSensitive(j_amp, "ip"));
-        safe_copy_str(cfg->amp.cmd_on_operate, sizeof(cfg->amp.cmd_on_operate),
-                      cJSON_GetObjectItemCaseSensitive(j_amp, "cmd_on_operate"));
-        safe_copy_str(cfg->amp.cmd_on_standby, sizeof(cfg->amp.cmd_on_standby),
-                      cJSON_GetObjectItemCaseSensitive(j_amp, "cmd_on_standby"));
+        json_read_bool(j_amp, "enabled", &cfg->amp.enabled);
+        json_read_str(j_amp, "ip",             cfg->amp.ip,             sizeof(cfg->amp.ip));
+        json_read_str(j_amp, "cmd_on_operate", cfg->amp.cmd_on_operate, sizeof(cfg->amp.cmd_on_operate));
+        json_read_str(j_amp, "cmd_on_standby", cfg->amp.cmd_on_standby, sizeof(cfg->amp.cmd_on_standby));
     }
 
     const cJSON *j_hs = cJSON_GetObjectItemCaseSensitive(root, "headset");
     if (cJSON_IsObject(j_hs)) {
-        const cJSON *he = cJSON_GetObjectItemCaseSensitive(j_hs, "enabled");
-        if (cJSON_IsBool(he)) cfg->headset.enabled = cJSON_IsTrue(he);
-        safe_copy_str(cfg->headset.cmd_mox_on, sizeof(cfg->headset.cmd_mox_on),
-                      cJSON_GetObjectItemCaseSensitive(j_hs, "cmd_mox_on"));
-        safe_copy_str(cfg->headset.cmd_mox_off, sizeof(cfg->headset.cmd_mox_off),
-                      cJSON_GetObjectItemCaseSensitive(j_hs, "cmd_mox_off"));
+        json_read_bool(j_hs, "enabled", &cfg->headset.enabled);
+        json_read_str(j_hs, "cmd_mox_on",  cfg->headset.cmd_mox_on,  sizeof(cfg->headset.cmd_mox_on));
+        json_read_str(j_hs, "cmd_mox_off", cfg->headset.cmd_mox_off, sizeof(cfg->headset.cmd_mox_off));
     }
 
     const cJSON *j_qrm = cJSON_GetObjectItemCaseSensitive(root, "qrm_presets");
@@ -389,10 +411,8 @@ bool panel_json_apply_config(const char *json_str)
         const cJSON *po = NULL;
         cJSON_ArrayForEach(po, j_qrm) {
             if (qi >= MAX_QRM_PRESETS) break;
-            safe_copy_str(cfg->qrm_presets[qi].label, sizeof(cfg->qrm_presets[qi].label),
-                          cJSON_GetObjectItemCaseSensitive(po, "label"));
-            safe_copy_str(cfg->qrm_presets[qi].cmd, sizeof(cfg->qrm_presets[qi].cmd),
-                          cJSON_GetObjectItemCaseSensitive(po, "cmd"));
+            json_read_str(po, "label", cfg->qrm_presets[qi].label, sizeof(cfg->qrm_presets[qi].label));
+            json_read_str(po, "cmd",   cfg->qrm_presets[qi].cmd,   sizeof(cfg->qrm_presets[qi].cmd));
             qi++;
         }
     }
@@ -409,78 +429,25 @@ bool panel_json_apply_config(const char *json_str)
         if (cJSON_IsString(rv) && rv->valuestring) {
             cfg->remote.profile = (strcmp(rv->valuestring, "wan") == 0) ? REMOTE_PROF_WAN : REMOTE_PROF_LAN;
         }
-        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "no_audio");
-        if (cJSON_IsBool(rv)) {
-            cfg->remote.no_audio = cJSON_IsTrue(rv);
-        }
-        safe_copy_str(cfg->remote.server_ip, sizeof(cfg->remote.server_ip),
-                      cJSON_GetObjectItemCaseSensitive(j_rem, "server_ip"));
-        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "port");
-        if (cJSON_IsNumber(rv) && rv->valueint >= 1024 && rv->valueint <= 65535) {
-            cfg->remote.port = (uint16_t)rv->valueint;
-        }
-        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "lan_timeout_sec");
-        if (cJSON_IsNumber(rv) && rv->valueint >= 1 && rv->valueint <= 30) {
-            cfg->remote.lan_timeout_sec = (uint16_t)rv->valueint;
-        }
-        rv = cJSON_GetObjectItemCaseSensitive(j_rem, "wan_timeout_sec");
-        if (cJSON_IsNumber(rv) && rv->valueint >= 1 && rv->valueint <= 60) {
-            cfg->remote.wan_timeout_sec = (uint16_t)rv->valueint;
-        }
+        json_read_bool(j_rem, "no_audio", &cfg->remote.no_audio);
+        json_read_str(j_rem, "server_ip", cfg->remote.server_ip, sizeof(cfg->remote.server_ip));
+        if (json_read_int_range(j_rem, "port", 1024, 65535, &tmp))        cfg->remote.port = (uint16_t)tmp;
+        if (json_read_int_range(j_rem, "lan_timeout_sec", 1, 30, &tmp))   cfg->remote.lan_timeout_sec = (uint16_t)tmp;
+        if (json_read_int_range(j_rem, "wan_timeout_sec", 1, 60, &tmp))   cfg->remote.wan_timeout_sec = (uint16_t)tmp;
     }
 
     const cJSON *j_sc = cJSON_GetObjectItemCaseSensitive(root, "scope");
     if (cJSON_IsObject(j_sc)) {
         const cJSON *v = cJSON_GetObjectItemCaseSensitive(j_sc, "if_hz");
         if (cJSON_IsNumber(v) && v->valuedouble >= 1000000.0) cfg->scope.if_hz = (uint32_t)llround(v->valuedouble);
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "invert");
-        if (cJSON_IsBool(v)) cfg->scope.invert_spectrum = cJSON_IsTrue(v);
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "ppm");
-        if (cJSON_IsNumber(v)) {
-            int p = v->valueint;
-            if (p < -200) p = -200;
-            if (p > 200) p = 200;
-            cfg->scope.ppm = (int16_t)p;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "gain_db");
-        if (cJSON_IsNumber(v)) {
-            int g10 = (int)llround(v->valuedouble * 10.0);
-            if (g10 < 0) g10 = 0;
-            if (g10 > 496) g10 = 496;
-            cfg->scope.gain_db10 = (int16_t)g10;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "floor_db");
-        if (cJSON_IsNumber(v)) {
-            int fl = v->valueint;
-            if (fl < -125) fl = -125;
-            if (fl > -40) fl = -40;
-            cfg->scope.floor_db = (int8_t)fl;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "span_db");
-        if (cJSON_IsNumber(v)) {
-            int sp = v->valueint;
-            if (sp < 30) sp = 30;
-            if (sp > 90) sp = 90;
-            cfg->scope.span_db = (uint8_t)sp;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "lsb_off_hz");
-        if (cJSON_IsNumber(v)) {
-            int o = v->valueint;
-            if (o < -10000) o = -10000;
-            if (o > 10000) o = 10000;
-            cfg->scope.lsb_off_hz = (int16_t)o;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "usb_off_hz");
-        if (cJSON_IsNumber(v)) {
-            int o = v->valueint;
-            if (o < -10000) o = -10000;
-            if (o > 10000) o = 10000;
-            cfg->scope.usb_off_hz = (int16_t)o;
-        }
-        v = cJSON_GetObjectItemCaseSensitive(j_sc, "wf_speed");
-        if (cJSON_IsNumber(v) && v->valueint >= 0 && v->valueint <= 3) {
-            cfg->scope.wf_speed = (uint8_t)v->valueint;
-        }
+        json_read_bool(j_sc, "invert", &cfg->scope.invert_spectrum);
+        if (json_read_int_clamp(j_sc, "ppm", -200, 200, &tmp))               cfg->scope.ppm = (int16_t)tmp;
+        if (json_read_scaled_clamp(j_sc, "gain_db", 10.0, 0, 496, &tmp))     cfg->scope.gain_db10 = (int16_t)tmp;
+        if (json_read_int_clamp(j_sc, "floor_db", -125, -40, &tmp))          cfg->scope.floor_db = (int8_t)tmp;
+        if (json_read_int_clamp(j_sc, "span_db", 30, 90, &tmp))              cfg->scope.span_db = (uint8_t)tmp;
+        if (json_read_int_clamp(j_sc, "lsb_off_hz", -10000, 10000, &tmp))    cfg->scope.lsb_off_hz = (int16_t)tmp;
+        if (json_read_int_clamp(j_sc, "usb_off_hz", -10000, 10000, &tmp))    cfg->scope.usb_off_hz = (int16_t)tmp;
+        if (json_read_int_range(j_sc, "wf_speed", 0, 3, &tmp))               cfg->scope.wf_speed = (uint8_t)tmp;
 
         const cJSON *sb_arr = cJSON_GetObjectItemCaseSensitive(j_sc, "bands");
         if (cJSON_IsArray(sb_arr)) {
@@ -488,8 +455,7 @@ bool panel_json_apply_config(const char *json_str)
             const cJSON *bo = NULL;
             cJSON_ArrayForEach(bo, sb_arr) {
                 if (bi >= MAX_SCOPE_BANDS) break;
-                safe_copy_str(cfg->scope.bands[bi].name, SCOPE_BAND_NAME_MAX,
-                              cJSON_GetObjectItemCaseSensitive(bo, "name"));
+                json_read_str(bo, "name", cfg->scope.bands[bi].name, SCOPE_BAND_NAME_MAX);
                 const cJSON *mn = cJSON_GetObjectItemCaseSensitive(bo, "min_khz");
                 const cJSON *mx = cJSON_GetObjectItemCaseSensitive(bo, "max_khz");
                 if (cJSON_IsNumber(mn) && cJSON_IsNumber(mx) &&
@@ -520,11 +486,8 @@ bool panel_json_apply_config(const char *json_str)
                 cat_bank_t *bk = btn_store_get_bank(b_idx++);
                 if (!bk) break;
 
-                safe_copy_str(bk->name, sizeof(bk->name),
-                              cJSON_GetObjectItemCaseSensitive(bk_obj, "name"));
-
-                const cJSON *j_ben = cJSON_GetObjectItemCaseSensitive(bk_obj, "enabled");
-                if (cJSON_IsBool(j_ben)) bk->enabled = cJSON_IsTrue(j_ben);
+                json_read_str(bk_obj, "name", bk->name, sizeof(bk->name));
+                json_read_bool(bk_obj, "enabled", &bk->enabled);
 
                 const cJSON *btns_arr = cJSON_GetObjectItemCaseSensitive(bk_obj, "buttons");
                 if (cJSON_IsArray(btns_arr)) {
@@ -535,15 +498,7 @@ bool panel_json_apply_config(const char *json_str)
                         parse_btn_json(&bk->buttons[i++], btn_obj, false);
                     }
                     while (i < MAX_PANEL_BUTTONS) {
-                        cat_btn_t *btn = &bk->buttons[i];
-                        memset(btn, 0, sizeof(*btn));
-                        snprintf(btn->label, sizeof(btn->label), "BTN %d", i + 1);
-                        btn->color_hex = 0x263238;
-                        btn->enabled = false;
-                        btn->type = BTN_TYPE_MOMENTARY;
-                        btn->state_count = 1;
-                        btn->dvs_channel = 1;
-                        btn->dvs_pause_sec = 5;
+                        btn_store_init_blank_btn(&bk->buttons[i], i);
                         i++;
                     }
                 }
@@ -559,25 +514,8 @@ bool panel_json_apply_config(const char *json_str)
         else if (bc > 0) cfg->active_bank = 0;
     }
 
-    const cJSON *tx_arr = cJSON_GetObjectItemCaseSensitive(root, "tx_buttons");
-    if (cJSON_IsArray(tx_arr)) {
-        int i = 0;
-        const cJSON *to = NULL;
-        cJSON_ArrayForEach(to, tx_arr) {
-            if (i >= MAX_TX_BUTTONS) break;
-            parse_btn_json(&cfg->tx_buttons[i++], to, true);
-        }
-    }
-
-    const cJSON *sc_btn_arr = cJSON_GetObjectItemCaseSensitive(root, "scope_buttons");
-    if (cJSON_IsArray(sc_btn_arr)) {
-        int i = 0;
-        const cJSON *so = NULL;
-        cJSON_ArrayForEach(so, sc_btn_arr) {
-            if (i >= MAX_SCOPE_BUTTONS) break;
-            parse_btn_json(&cfg->scope_buttons[i++], so, true);
-        }
-    }
+    parse_btn_deck(root, "tx_buttons", cfg->tx_buttons, MAX_TX_BUTTONS, true);
+    parse_btn_deck(root, "scope_buttons", cfg->scope_buttons, MAX_SCOPE_BUTTONS, true);
 
     int bc = btn_store_get_bank_count();
     bool any_bank = false;

@@ -5,40 +5,107 @@
 
 static panel_cfg_t s_cfg;
 
-static void set_momentary(cat_btn_t *b, const char *label, const char *cmd, uint32_t color)
+typedef struct {
+    uint8_t     slot;
+    uint8_t     stby_only;
+    uint32_t    color;
+    const char *label;
+    const char *cmd;
+} def_mom_t;
+
+typedef struct {
+    uint8_t     slot;
+    uint16_t    poll_sec;
+    uint32_t    color;
+    const char *label;
+    const char *poll_cmd;
+    const char *lbl0;
+    const char *cmd0;
+    const char *lbl1;
+    const char *cmd1;
+} def_tog_t;
+
+typedef struct {
+    const char *label;
+    const char *cmd;
+    const char *match;
+} def_st_t;
+
+void btn_store_init_blank_btn(cat_btn_t *b, int idx)
 {
+    if (!b) return;
     memset(b, 0, sizeof(*b));
-    snprintf(b->label, sizeof(b->label), "%s", label);
-    b->color_hex = color;
-    b->enabled = true;
+    snprintf(b->label, sizeof(b->label), "BTN %d", idx + 1);
+    b->color_hex = 0x263238;
+    b->enabled = false;
     b->type = BTN_TYPE_MOMENTARY;
     b->state_count = 1;
-    snprintf(b->states[0].cmd, sizeof(b->states[0].cmd), "%s", cmd);
     b->dvs_channel = 1;
     b->dvs_pause_sec = 5;
-    b->cur_state = 0;
 }
 
-static void set_toggle_sync(cat_btn_t *b, const char *label, uint32_t color,
-                            const char *poll_cmd, uint16_t poll_sec,
-                            const char *lbl0, const char *cmd0,
-                            const char *lbl1, const char *cmd1)
+static void apply_mom_table(cat_btn_t *dst, const def_mom_t *tbl, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        cat_btn_t *b = &dst[tbl[i].slot];
+        memset(b, 0, sizeof(*b));
+        snprintf(b->label, sizeof(b->label), "%s", tbl[i].label);
+        b->color_hex = tbl[i].color;
+        b->enabled = true;
+        b->amp_stby_only = (tbl[i].stby_only != 0U);
+        b->type = BTN_TYPE_MOMENTARY;
+        b->state_count = 1;
+        snprintf(b->states[0].cmd, sizeof(b->states[0].cmd), "%s", tbl[i].cmd);
+        b->dvs_channel = 1;
+        b->dvs_pause_sec = 5;
+        b->cur_state = 0;
+    }
+}
+
+static void apply_tog_table(cat_btn_t *dst, const def_tog_t *tbl, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        cat_btn_t *b = &dst[tbl[i].slot];
+        memset(b, 0, sizeof(*b));
+        snprintf(b->label, sizeof(b->label), "%s", tbl[i].label);
+        b->color_hex = tbl[i].color;
+        b->enabled = true;
+        b->type = BTN_TYPE_MULTISTATE;
+        b->state_count = 2;
+        snprintf(b->poll_cmd, sizeof(b->poll_cmd), "%s", tbl[i].poll_cmd);
+        b->poll_sec = tbl[i].poll_sec;
+        snprintf(b->states[0].label, sizeof(b->states[0].label), "%s", tbl[i].lbl0);
+        snprintf(b->states[0].cmd,   sizeof(b->states[0].cmd),   "%s", tbl[i].cmd0);
+        snprintf(b->states[1].label, sizeof(b->states[1].label), "%s", tbl[i].lbl1);
+        snprintf(b->states[1].cmd,   sizeof(b->states[1].cmd),   "%s", tbl[i].cmd1);
+        b->dvs_channel = 1;
+        b->dvs_pause_sec = 5;
+        b->cur_state = (tbl[i].poll_sec > 0 && tbl[i].poll_cmd[0]) ? -1 : 0;
+    }
+}
+
+static void set_multistate_btn(cat_btn_t *b, const char *label, uint32_t color,
+                               const char *poll_cmd, uint16_t poll_sec,
+                               const def_st_t *sts, uint8_t sc)
 {
     memset(b, 0, sizeof(*b));
     snprintf(b->label, sizeof(b->label), "%s", label);
     b->color_hex = color;
     b->enabled = true;
     b->type = BTN_TYPE_MULTISTATE;
-    b->state_count = 2;
+    b->state_count = (sc <= MAX_BTN_STATES) ? sc : MAX_BTN_STATES;
     snprintf(b->poll_cmd, sizeof(b->poll_cmd), "%s", poll_cmd);
     b->poll_sec = poll_sec;
-    snprintf(b->states[0].label, sizeof(b->states[0].label), "%s", lbl0);
-    snprintf(b->states[0].cmd, sizeof(b->states[0].cmd), "%s", cmd0);
-    snprintf(b->states[1].label, sizeof(b->states[1].label), "%s", lbl1);
-    snprintf(b->states[1].cmd, sizeof(b->states[1].cmd), "%s", cmd1);
+    for (uint8_t s = 0; s < b->state_count; s++) {
+        snprintf(b->states[s].label, BTN_STATE_LBL_MAX, "%s", sts[s].label);
+        snprintf(b->states[s].cmd,   BTN_CMD_MAX,       "%s", sts[s].cmd);
+        if (sts[s].match) {
+            snprintf(b->states[s].match, BTN_MATCH_MAX, "%s", sts[s].match);
+        }
+    }
     b->dvs_channel = 1;
     b->dvs_pause_sec = 5;
-    b->cur_state = (poll_sec > 0 && poll_cmd[0]) ? -1 : 0;
+    b->cur_state = -1;
 }
 
 static void init_blank_bank(cat_bank_t *bk, const char *name)
@@ -47,14 +114,7 @@ static void init_blank_bank(cat_bank_t *bk, const char *name)
     snprintf(bk->name, BANK_NAME_MAX, "%s", (name && name[0]) ? name : "NEW BANK");
     bk->enabled = true;
     for (int i = 0; i < MAX_PANEL_BUTTONS; i++) {
-        cat_btn_t *b = &bk->buttons[i];
-        snprintf(b->label, sizeof(b->label), "BTN %d", i + 1);
-        b->color_hex = 0x263238;
-        b->enabled = false;
-        b->type = BTN_TYPE_MOMENTARY;
-        b->state_count = 1;
-        b->dvs_channel = 1;
-        b->dvs_pause_sec = 5;
+        btn_store_init_blank_btn(&bk->buttons[i], i);
     }
 }
 
@@ -146,174 +206,141 @@ void btn_store_init_defaults(void)
     s_cfg.scope.lsb_off_hz = 0;
     s_cfg.scope.usb_off_hz = 0;
     s_cfg.scope.wf_speed = 1;
-    static const struct { const char *name; uint32_t min_k; uint32_t max_k; } k_def_bands[MAX_SCOPE_BANDS] = {
-        { "160m",   1800,   2000 },
-        { "80m",    3500,   4000 },
-        { "40m",    7000,   7300 },
-        { "30m",   10100,  10150 },
-        { "20m",   14000,  14350 },
-        { "17m",   18068,  18168 },
-        { "15m",   21000,  21450 },
-        { "12m",   24890,  24990 },
-        { "10m",   28300,  28700 },
-        { "6m",    50000,  50500 },
-        { "2m",   144000, 144500 },
-        { "70cm", 432000, 432500 },
+
+    static const panel_scope_band_t k_def_bands[MAX_SCOPE_BANDS] = {
+        { "160m",   1800,   2000 }, { "80m",    3500,   4000 },
+        { "40m",    7000,   7300 }, { "30m",   10100,  10150 },
+        { "20m",   14000,  14350 }, { "17m",   18068,  18168 },
+        { "15m",   21000,  21450 }, { "12m",   24890,  24990 },
+        { "10m",   28300,  28700 }, { "6m",    50000,  50500 },
+        { "2m",   144000, 144500 }, { "70cm", 432000, 432500 },
     };
-    for (int i = 0; i < MAX_SCOPE_BANDS; i++) {
-        snprintf(s_cfg.scope.bands[i].name, SCOPE_BAND_NAME_MAX, "%s", k_def_bands[i].name);
-        s_cfg.scope.bands[i].min_khz = k_def_bands[i].min_k;
-        s_cfg.scope.bands[i].max_khz = k_def_bands[i].max_k;
-    }
+    memcpy(s_cfg.scope.bands, k_def_bands, sizeof(k_def_bands));
 
     if (!btn_store_resize_banks(4)) return;
 
     /* --- Bank 1: Main Deck --- */
+    static const def_mom_t k_b0_mom[] = {
+        {  0, 0, 0x1E88E5, "20m FT8",  "FA014074000;MD0C;" },
+        {  1, 0, 0x1E88E5, "40m FT8",  "FA007074000;MD0C;" },
+        {  2, 0, 0x00897B, "10m SSB",  "FA028400000;MD02;" },
+        {  3, 0, 0x00897B, "2m CALL",  "FA146520000;MD04;" },
+        {  4, 0, 0x43A047, "PWR 5W",   "PC005;"            },
+        {  5, 0, 0xFB8C00, "PWR 50W",  "PC050;"            },
+        {  6, 1, 0xE53935, "PWR 100W", "PC100;"            },
+        {  7, 0, 0x8E24AA, "ATU TUNE", "AC002;"            },
+        { 11, 0, 0x6D4C41, "VFO A=B",  "AB;"               },
+    };
+    static const def_tog_t k_b0_tog[] = {
+        { 8, 2, 0x3949AB, "NB",  "NB0;", "OFF", "NB00;", "ON", "NB01;" },
+        { 9, 2, 0x3949AB, "DNR", "NR0;", "OFF", "NR00;", "ON", "NR01;" },
+    };
+    static const def_st_t k_preamp_st[] = {
+        { "IPO",   "PA00;", NULL },
+        { "AMP 1", "PA01;", NULL },
+        { "AMP 2", "PA02;", NULL },
+    };
     snprintf(s_cfg.banks[0].name, BANK_NAME_MAX, "MAIN / BANDS");
     s_cfg.banks[0].enabled = true;
-    cat_btn_t *b0 = s_cfg.banks[0].buttons;
-    set_momentary(&b0[0], "20m FT8",  "FA014074000;MD0C;", 0x1E88E5);
-    set_momentary(&b0[1], "40m FT8",  "FA007074000;MD0C;", 0x1E88E5);
-    set_momentary(&b0[2], "10m SSB",  "FA028400000;MD02;", 0x00897B);
-    set_momentary(&b0[3], "2m CALL",  "FA146520000;MD04;", 0x00897B);
-    set_momentary(&b0[4], "PWR 5W",   "PC005;",            0x43A047);
-    set_momentary(&b0[5], "PWR 50W",  "PC050;",            0xFB8C00);
-    set_momentary(&b0[6], "PWR 100W", "PC100;",            0xE53935);
-    b0[6].amp_stby_only = true;
-    set_momentary(&b0[7], "ATU TUNE", "AC002;",            0x8E24AA);
-    set_toggle_sync(&b0[8],  "NB",  0x3949AB, "NB0;", 2, "OFF", "NB00;", "ON", "NB01;");
-    set_toggle_sync(&b0[9],  "DNR", 0x3949AB, "NR0;", 2, "OFF", "NR00;", "ON", "NR01;");
-
-    memset(&b0[10], 0, sizeof(b0[10]));
-    snprintf(b0[10].label, sizeof(b0[10].label), "PREAMP");
-    b0[10].color_hex = 0x546E7A;
-    b0[10].enabled = true;
-    b0[10].type = BTN_TYPE_MULTISTATE;
-    b0[10].state_count = 3;
-    snprintf(b0[10].poll_cmd, sizeof(b0[10].poll_cmd), "PA0;");
-    b0[10].poll_sec = 3;
-    snprintf(b0[10].states[0].label, BTN_STATE_LBL_MAX, "IPO");
-    snprintf(b0[10].states[0].cmd,   BTN_CMD_MAX,       "PA00;");
-    snprintf(b0[10].states[1].label, BTN_STATE_LBL_MAX, "AMP 1");
-    snprintf(b0[10].states[1].cmd,   BTN_CMD_MAX,       "PA01;");
-    snprintf(b0[10].states[2].label, BTN_STATE_LBL_MAX, "AMP 2");
-    snprintf(b0[10].states[2].cmd,   BTN_CMD_MAX,       "PA02;");
-    b0[10].dvs_channel = 1;
-    b0[10].dvs_pause_sec = 5;
-    b0[10].cur_state = -1;
-
-    set_momentary(&b0[11], "VFO A=B", "AB;", 0x6D4C41);
+    apply_mom_table(s_cfg.banks[0].buttons, k_b0_mom, sizeof(k_b0_mom) / sizeof(k_b0_mom[0]));
+    apply_tog_table(s_cfg.banks[0].buttons, k_b0_tog, sizeof(k_b0_tog) / sizeof(k_b0_tog[0]));
+    set_multistate_btn(&s_cfg.banks[0].buttons[10], "PREAMP", 0x546E7A, "PA0;", 3, k_preamp_st, 3);
 
     /* --- Bank 2: Modes & VFO Operations --- */
+    static const def_mom_t k_b1_mom[] = {
+        { 0, 0, 0x1565C0, "LSB",      "MD01;" },
+        { 1, 0, 0x1565C0, "USB",      "MD02;" },
+        { 2, 0, 0x283593, "CW-U",     "MD03;" },
+        { 3, 0, 0x00695C, "FM",       "MD04;" },
+        { 4, 0, 0x4E342E, "AM",       "MD05;" },
+        { 5, 0, 0x0277BD, "DATA-U",   "MD0C;" },
+        { 6, 0, 0x6A1B9A, "C4FM",     "MD0E;" },
+        { 7, 0, 0x546E7A, "SWAP A/B", "SV;"   },
+    };
+    static const def_tog_t k_b1_tog[] = {
+        {  8, 2, 0xD84315, "SPLIT",     "FT;", "OFF", "FT0;", "ON", "FT1;" },
+        {  9, 3, 0x455A64, "FAST STEP", "FS;", "OFF", "FS0;", "ON", "FS1;" },
+        { 10, 3, 0xC62828, "LOCK DIAL", "LK;", "OFF", "LK0;", "ON", "LK1;" },
+        { 11, 2, 0x37474F, "VOX",       "VX;", "OFF", "VX0;", "ON", "VX1;" },
+    };
     snprintf(s_cfg.banks[1].name, BANK_NAME_MAX, "MODES & VFO");
     s_cfg.banks[1].enabled = true;
-    cat_btn_t *b1 = s_cfg.banks[1].buttons;
-    set_momentary(&b1[0], "LSB",      "MD01;", 0x1565C0);
-    set_momentary(&b1[1], "USB",      "MD02;", 0x1565C0);
-    set_momentary(&b1[2], "CW-U",     "MD03;", 0x283593);
-    set_momentary(&b1[3], "FM",       "MD04;", 0x00695C);
-    set_momentary(&b1[4], "AM",       "MD05;", 0x4E342E);
-    set_momentary(&b1[5], "DATA-U",   "MD0C;", 0x0277BD);
-    set_momentary(&b1[6], "C4FM",     "MD0E;", 0x6A1B9A);
-    set_momentary(&b1[7], "SWAP A/B", "SV;",   0x546E7A);
-    set_toggle_sync(&b1[8],  "SPLIT",     0xD84315, "FT;", 2, "OFF", "FT0;", "ON", "FT1;");
-    set_toggle_sync(&b1[9],  "FAST STEP", 0x455A64, "FS;", 3, "OFF", "FS0;", "ON", "FS1;");
-    set_toggle_sync(&b1[10], "LOCK DIAL", 0xC62828, "LK;", 3, "OFF", "LK0;", "ON", "LK1;");
-    set_toggle_sync(&b1[11], "VOX",       0x37474F, "VX;", 2, "OFF", "VX0;", "ON", "VX1;");
+    apply_mom_table(s_cfg.banks[1].buttons, k_b1_mom, sizeof(k_b1_mom) / sizeof(k_b1_mom[0]));
+    apply_tog_table(s_cfg.banks[1].buttons, k_b1_tog, sizeof(k_b1_tog) / sizeof(k_b1_tog[0]));
 
     /* --- Bank 3: DSP, Filters & Front End --- */
+    static const def_st_t k_agc_st[] = {
+        { "OFF",  "GT00;", NULL             },
+        { "FAST", "GT01;", NULL             },
+        { "MID",  "GT02;", NULL             },
+        { "SLOW", "GT03;", NULL             },
+        { "AUTO", "GT04;", "GT04,GT05,GT06" },
+    };
+    static const def_tog_t k_b2_tog[] = {
+        { 1, 3, 0xAD1457, "ATT 12dB",   "RA0;",  "OFF",  "RA00;",     "12dB", "RA01;"     },
+        { 2, 2, 0x3949AB, "AUTO NOTCH", "BC0;",  "OFF",  "BC00;",     "ON",   "BC01;"     },
+        { 3, 3, 0x00838F, "CONTOUR",    "CO00;", "OFF",  "CO000000;", "ON",   "CO000001;" },
+        { 4, 3, 0x00695C, "APF (CW)",   "CO02;", "OFF",  "CO020000;", "ON",   "CO020001;" },
+        { 5, 2, 0x5D4037, "NAR FILTER", "NA0;",  "WIDE", "NA00;",     "NAR",  "NA01;"     },
+        { 6, 3, 0x7B1FA2, "ATU ENABLE", "AC;",   "OFF",  "AC000;",    "ON",   "AC001;"    },
+        { 7, 1, 0xC62828, "MOX",        "MX;",   "RX",   "MX0;",      "TX",   "MX1;"      },
+        { 8, 3, 0x546E7A, "MONI",       "ML0;",  "OFF",  "ML000;",    "ON",   "ML001;"    },
+    };
+    static const def_mom_t k_b2_mom[] = {
+        {  9, 0, 0x2E7D32, "IPO",   "PA00;" },
+        { 10, 0, 0xF9A825, "AMP 1", "PA01;" },
+        { 11, 0, 0xEF6C00, "AMP 2", "PA02;" },
+    };
     snprintf(s_cfg.banks[2].name, BANK_NAME_MAX, "DSP & FRONTEND");
     s_cfg.banks[2].enabled = true;
-    cat_btn_t *b2 = s_cfg.banks[2].buttons;
-
-    memset(&b2[0], 0, sizeof(b2[0]));
-    snprintf(b2[0].label, sizeof(b2[0].label), "AGC");
-    b2[0].color_hex = 0x455A64;
-    b2[0].enabled = true;
-    b2[0].type = BTN_TYPE_MULTISTATE;
-    b2[0].state_count = 5;
-    snprintf(b2[0].poll_cmd, sizeof(b2[0].poll_cmd), "GT0;");
-    b2[0].poll_sec = 3;
-    snprintf(b2[0].states[0].label, BTN_STATE_LBL_MAX, "OFF");
-    snprintf(b2[0].states[0].cmd,   BTN_CMD_MAX,       "GT00;");
-    snprintf(b2[0].states[1].label, BTN_STATE_LBL_MAX, "FAST");
-    snprintf(b2[0].states[1].cmd,   BTN_CMD_MAX,       "GT01;");
-    snprintf(b2[0].states[2].label, BTN_STATE_LBL_MAX, "MID");
-    snprintf(b2[0].states[2].cmd,   BTN_CMD_MAX,       "GT02;");
-    snprintf(b2[0].states[3].label, BTN_STATE_LBL_MAX, "SLOW");
-    snprintf(b2[0].states[3].cmd,   BTN_CMD_MAX,       "GT03;");
-    snprintf(b2[0].states[4].label, BTN_STATE_LBL_MAX, "AUTO");
-    snprintf(b2[0].states[4].cmd,   BTN_CMD_MAX,       "GT04;");
-    snprintf(b2[0].states[4].match, BTN_MATCH_MAX,     "GT04,GT05,GT06");
-    b2[0].dvs_channel = 1;
-    b2[0].dvs_pause_sec = 5;
-    b2[0].cur_state = -1;
-
-    set_toggle_sync(&b2[1], "ATT 12dB",   0xAD1457, "RA0;", 3, "OFF", "RA00;", "12dB", "RA01;");
-    set_toggle_sync(&b2[2], "AUTO NOTCH", 0x3949AB, "BC0;", 2, "OFF", "BC00;", "ON",   "BC01;");
-    set_toggle_sync(&b2[3], "CONTOUR",    0x00838F, "CO00;",3, "OFF", "CO000000;", "ON", "CO000001;");
-    set_toggle_sync(&b2[4], "APF (CW)",   0x00695C, "CO02;",3, "OFF", "CO020000;", "ON", "CO020001;");
-    set_toggle_sync(&b2[5], "NAR FILTER", 0x5D4037, "NA0;", 2, "WIDE","NA00;", "NAR",  "NA01;");
-    set_toggle_sync(&b2[6], "ATU ENABLE", 0x7B1FA2, "AC;",  3, "OFF", "AC000;", "ON",  "AC001;");
-    set_toggle_sync(&b2[7], "MOX",        0xC62828, "MX;",  1, "RX",  "MX0;",   "TX",  "MX1;");
-    set_toggle_sync(&b2[8], "MONI",       0x546E7A, "ML0;", 3, "OFF", "ML000;", "ON",  "ML001;");
-    set_momentary(&b2[9],  "IPO",   "PA00;", 0x2E7D32);
-    set_momentary(&b2[10], "AMP 1", "PA01;", 0xF9A825);
-    set_momentary(&b2[11], "AMP 2", "PA02;", 0xEF6C00);
+    set_multistate_btn(&s_cfg.banks[2].buttons[0], "AGC", 0x455A64, "GT0;", 3, k_agc_st, 5);
+    apply_tog_table(s_cfg.banks[2].buttons, k_b2_tog, sizeof(k_b2_tog) / sizeof(k_b2_tog[0]));
+    apply_mom_table(s_cfg.banks[2].buttons, k_b2_mom, sizeof(k_b2_mom) / sizeof(k_b2_mom[0]));
 
     /* --- Bank 4: Band Hopping & Shack Quick Presets --- */
+    static const def_mom_t k_b3_mom[] = {
+        {  0, 0, 0x37474F, "80m LSB",   "FA003750000;MD01;" },
+        {  1, 0, 0x37474F, "40m LSB",   "FA007100000;MD01;" },
+        {  2, 0, 0x1565C0, "20m USB",   "FA014200000;MD02;" },
+        {  3, 0, 0x1565C0, "17m USB",   "FA018130000;MD02;" },
+        {  4, 0, 0x1565C0, "15m USB",   "FA021250000;MD02;" },
+        {  5, 0, 0x00838F, "12m USB",   "FA024950000;MD02;" },
+        {  6, 0, 0x1E88E5, "10m FT8",   "FA028074000;MD0C;" },
+        {  7, 0, 0x1E88E5, "6m FT8",    "FA050313000;MD0C;" },
+        {  8, 0, 0x00897B, "6m CALL",   "FA050110000;MD02;" },
+        {  9, 0, 0x6A1B9A, "70cm CALL", "FA433500000;MD04;" },
+        { 10, 0, 0x43A047, "PWR 25W",   "PC025;"            },
+        { 11, 0, 0x2E7D32, "PWR 10W",   "PC010;"            },
+    };
     snprintf(s_cfg.banks[3].name, BANK_NAME_MAX, "HF / VHF BANDS");
     s_cfg.banks[3].enabled = true;
-    cat_btn_t *b3 = s_cfg.banks[3].buttons;
-    set_momentary(&b3[0],  "80m LSB",   "FA003750000;MD01;", 0x37474F);
-    set_momentary(&b3[1],  "40m LSB",   "FA007100000;MD01;", 0x37474F);
-    set_momentary(&b3[2],  "20m USB",   "FA014200000;MD02;", 0x1565C0);
-    set_momentary(&b3[3],  "17m USB",   "FA018130000;MD02;", 0x1565C0);
-    set_momentary(&b3[4],  "15m USB",   "FA021250000;MD02;", 0x1565C0);
-    set_momentary(&b3[5],  "12m USB",   "FA024950000;MD02;", 0x00838F);
-    set_momentary(&b3[6],  "10m FT8",   "FA028074000;MD0C;", 0x1E88E5);
-    set_momentary(&b3[7],  "6m FT8",    "FA050313000;MD0C;", 0x1E88E5);
-    set_momentary(&b3[8],  "6m CALL",   "FA050110000;MD02;", 0x00897B);
-    set_momentary(&b3[9],  "70cm CALL", "FA433500000;MD04;", 0x6A1B9A);
-    set_momentary(&b3[10], "PWR 25W",   "PC025;",            0x43A047);
-    set_momentary(&b3[11], "PWR 10W",   "PC010;",            0x2E7D32);
+    apply_mom_table(s_cfg.banks[3].buttons, k_b3_mom, sizeof(k_b3_mom) / sizeof(k_b3_mom[0]));
 
     /* --- Dedicated TX Bottom Row (5 configurable buttons, zero polling) --- */
-    set_momentary(&s_cfg.tx_buttons[0], "STOP DVS / RX", "PB00;TX0;", 0xC62828);
-    set_momentary(&s_cfg.tx_buttons[1], "PWR 5W",        "PC005;",    0x1565C0);
-    set_momentary(&s_cfg.tx_buttons[2], "PWR 10W",       "PC010;",    0x2E7D32);
-    set_momentary(&s_cfg.tx_buttons[3], "PWR 50W",       "PC050;",    0xFB8C00);
-    set_momentary(&s_cfg.tx_buttons[4], "PWR 100W",      "PC100;",    0xD84315);
-    s_cfg.tx_buttons[4].amp_stby_only = true;
+    static const def_mom_t k_tx_mom[] = {
+        { 0, 0, 0xC62828, "STOP DVS / RX", "PB00;TX0;" },
+        { 1, 0, 0x1565C0, "PWR 5W",        "PC005;"    },
+        { 2, 0, 0x2E7D32, "PWR 10W",       "PC010;"    },
+        { 3, 0, 0xFB8C00, "PWR 50W",       "PC050;"    },
+        { 4, 1, 0xD84315, "PWR 100W",      "PC100;"    },
+    };
+    apply_mom_table(s_cfg.tx_buttons, k_tx_mom, sizeof(k_tx_mom) / sizeof(k_tx_mom[0]));
 
     /* --- Dedicated Scope Bottom Row (4 configurable buttons) --- */
-    set_momentary(&s_cfg.scope_buttons[0], "A/B", "SV;", 0x546E7A);
-    set_momentary(&s_cfg.scope_buttons[1], "A=B", "AB;", 0x6D4C41);
-    {
-        cat_btn_t *pb = &s_cfg.scope_buttons[2];
-        memset(pb, 0, sizeof(*pb));
-        snprintf(pb->label, sizeof(pb->label), "POWER");
-        pb->color_hex = 0x1E88E5;
-        pb->enabled = true;
-        pb->type = BTN_TYPE_MULTISTATE;
-        pb->state_count = 5;
-        snprintf(pb->poll_cmd, sizeof(pb->poll_cmd), "PC;");
-        pb->poll_sec = 3;
-        snprintf(pb->states[0].label, BTN_STATE_LBL_MAX, "5W");
-        snprintf(pb->states[0].cmd,   BTN_CMD_MAX,       "PC005;");
-        snprintf(pb->states[1].label, BTN_STATE_LBL_MAX, "10W");
-        snprintf(pb->states[1].cmd,   BTN_CMD_MAX,       "PC010;");
-        snprintf(pb->states[2].label, BTN_STATE_LBL_MAX, "15W");
-        snprintf(pb->states[2].cmd,   BTN_CMD_MAX,       "PC015;");
-        snprintf(pb->states[3].label, BTN_STATE_LBL_MAX, "20W");
-        snprintf(pb->states[3].cmd,   BTN_CMD_MAX,       "PC020;");
-        snprintf(pb->states[4].label, BTN_STATE_LBL_MAX, "25W");
-        snprintf(pb->states[4].cmd,   BTN_CMD_MAX,       "PC025;");
-        pb->dvs_channel = 1;
-        pb->dvs_pause_sec = 5;
-        pb->cur_state = -1;
-    }
-    set_momentary(&s_cfg.scope_buttons[3], "V/M", "VM;", 0x00897B);
+    static const def_mom_t k_sc_mom[] = {
+        { 0, 0, 0x546E7A, "A/B", "SV;" },
+        { 1, 0, 0x6D4C41, "A=B", "AB;" },
+        { 3, 0, 0x00897B, "V/M", "VM;" },
+    };
+    static const def_st_t k_sc_pwr_st[] = {
+        { "5W",  "PC005;", NULL },
+        { "10W", "PC010;", NULL },
+        { "15W", "PC015;", NULL },
+        { "20W", "PC020;", NULL },
+        { "25W", "PC025;", NULL },
+    };
+    apply_mom_table(s_cfg.scope_buttons, k_sc_mom, sizeof(k_sc_mom) / sizeof(k_sc_mom[0]));
+    set_multistate_btn(&s_cfg.scope_buttons[2], "POWER", 0x1E88E5, "PC;", 3, k_sc_pwr_st, 5);
 }
 
 panel_cfg_t *btn_store_get_cfg(void)

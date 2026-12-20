@@ -157,6 +157,7 @@ typedef struct {
     cat_btn_t       scope_buttons[MAX_SCOPE_BUTTONS];
 } panel_cfg_t;
 
+void         btn_store_init_blank_btn(cat_btn_t *b, int idx);
 void         btn_store_init_defaults(void);
 panel_cfg_t *btn_store_get_cfg(void);
 
