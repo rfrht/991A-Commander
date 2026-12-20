@@ -148,6 +148,7 @@ void     cat_format_smeter(uint8_t raw, char *out, size_t out_sz);
 uint16_t cat_dsp_width_hz(const char *mode_str, uint8_t idx);
 uint8_t  cat_dsp_width_max_idx(const char *mode_str);
 bool     cat_dsp_is_cw_mode(const char *mode_str);
+bool     cat_dsp_is_fm_mode(const char *mode_str);
 bool     cat_dsp_is_if_supported(const char *mode_str);
 
 #ifdef __cplusplus

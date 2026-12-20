@@ -176,15 +176,6 @@ static int send_raw_internal(const char *cmd, bool pace_polls)
     return 0;
 }
 
-static bool is_fm_mode_str(const char *mode_str)
-{
-    if (!mode_str) return false;
-    return (strcmp(mode_str, "FM") == 0 ||
-            strcmp(mode_str, "FM-N") == 0 ||
-            strcmp(mode_str, "DATA-FM") == 0 ||
-            strcmp(mode_str, "C4FM") == 0);
-}
-
 static uint8_t rev_menu_for_freq(uint32_t hz)
 {
     if (hz >= 28000000U && hz < 30000000U)  return 80U; /* 10m: EX080 */
@@ -227,7 +218,7 @@ void cat_engine_rev_toggle(void)
     if (!s_cat.state.online || s_cat.state.is_tx || s_cat.state.swr_tripped) {
         return;
     }
-    if (!is_fm_mode_str(s_cat.state.mode_str)) {
+    if (!cat_dsp_is_fm_mode(s_cat.state.mode_str)) {
         return;
     }
     if (s_cat.state.rpt_shift != 1U && s_cat.state.rpt_shift != 2U) {
@@ -1754,13 +1745,19 @@ bool cat_dsp_is_cw_mode(const char *mode_str)
     return (strncmp(mode_str, "CW", 2) == 0 || strncmp(mode_str, "RTTY", 4) == 0);
 }
 
+bool cat_dsp_is_fm_mode(const char *mode_str)
+{
+    if (!mode_str) return false;
+    return (strcmp(mode_str, "FM") == 0 ||
+            strcmp(mode_str, "FM-N") == 0 ||
+            strcmp(mode_str, "DATA-FM") == 0 ||
+            strcmp(mode_str, "C4FM") == 0);
+}
+
 bool cat_dsp_is_if_supported(const char *mode_str)
 {
     if (!mode_str || mode_str[0] == '\0' || strcmp(mode_str, "---") == 0) return true;
-    if (strncmp(mode_str, "FM", 2) == 0 ||
-        strcmp(mode_str, "C4FM") == 0 ||
-        strcmp(mode_str, "DATA-FM") == 0 ||
-        strncmp(mode_str, "AM", 2) == 0) {
+    if (cat_dsp_is_fm_mode(mode_str) || strncmp(mode_str, "AM", 2) == 0) {
         return false;
     }
     return true;
