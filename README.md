@@ -3,17 +3,15 @@
 
 ![Guition ESP32-P4 running Panadapter](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/display-02.jpg)
 
-![Programmable buttons](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png)
-
 ![Real-Time DSP configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/real-time-dsp.png)
 
-A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/1005010023056143.html)** and **Linux desktop/headless**) HMI controller, panadapter, Venture 500/H linear amplifier monitor, and low-latency multi-client LAN/WAN remote station system for the **Yaesu FT-991A**.
+A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/1005010023056143.html)** and **Linux desktop/headless**) radio controller, panadapter, Venture 500/H linear amplifier monitor, and low-latency multi-client LAN/WAN remote station system for the **Yaesu FT-991A**.
 
 ## Main Features
 | | |
 | :--- | :--- |
 | [High-contrast touch UI & rolling VFO odometer](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/programmable-buttons-1.png) | [Direct kHz entry & 12-band selector](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/b-sel.png) |
-| [Touch CLAR / RIT modal & header readout](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/clar.png) | **ESP32-P4 1024x600 panel** ([Guition JC1060P470C_I_W_Y](https://pt.aliexpress.com/item/1005010023056143.html)) with RJ45 Ethernet & optional Wi-Fi |
+| [Touch CLAR / RIT modal & header readout](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/clar.png) | [Guition JC1060P470C_I_W_Y 7" panel](https://pt.aliexpress.com/item/1005010023056143.html) with RJ45 Ethernet & optional Wi-Fi |
 | [Graphical IF DSP / QRM console & SSB Scissor recall](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/real-time-dsp.png) | [Pre-rendered multi-scale Analog Meter (S / PO / SWR / ALC / AMP)](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/calibrated-s-meter.png) |
 | [60 FPS segmented LED TX dashboard (Radio & Dual-Stack)](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/multi-variable-tx-monitor.png) | [Dedicated Venture 500/H Amplifier Monitor & control](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/amp-monitoring.png) |
 | [On-demand RTL-SDR IF panadapter & waterfall](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/band-scope.png) | [Multi-client LAN / WAN remote operation (`:9911`)](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/remote-operation-client-performance.png) |
@@ -24,7 +22,7 @@ A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/100501
 * **Station Protection & Contest Tools:** Sustained High-SWR auto-disarm (`TX0;PC005;`), amp power-limiting interlocks, TX-owner dead-man's switch, DVS repeating voice keyer with optional RX mute, Sennheiser SC-60 USB headset MOX/LED integration, and touch-and-hold display/network Soft Quiesce.
 
 
-## Station Diagram
+## Remote operation diagram
 ![Station diagram](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/diagram.jpg)
 
 ## Documentation
