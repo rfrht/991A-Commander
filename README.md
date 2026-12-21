@@ -30,9 +30,9 @@ A dual-target (**ESP32-P4 7" touchscreen** and **Linux desktop/headless**) HMI c
 ## Documentation
 | Guide | Contents |
 | :--- | :--- |
-| **[INSTALL.md](INSTALL.md)** | Dependencies (Fedora, RHEL 8, Debian/Raspberry Pi OS, ESP-IDF), building, flashing, launch modes, and network/OS setup |
-| **[MANUAL.md](MANUAL.md)** | Complete operator guide: touch controls, button banks, TX dashboard, Amplifier Monitor, DSP/QRM, Scope, Analog Meter, and Web UI |
-| **[ARCHITECTURE.md](ARCHITECTURE.md)** | Hardware pinout (Guition JC1060P470C_I_W_Y), memory discipline, `:9911` TCP/UDP protocol, CAT/Amp/SDR engines, and Soft Quiesce |
+| **[INSTALL.md](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/docs/INSTALL.md)** | Dependencies (Fedora, RHEL 8, Debian/Raspberry Pi OS, ESP-IDF), building, flashing, launch modes, and network/OS setup |
+| **[MANUAL.md](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/docs/MANUAL.md)** | Complete operator guide: touch controls, button banks, TX dashboard, Amplifier Monitor, DSP/QRM, Scope, Analog Meter, and Web UI |
+| **[ARCHITECTURE.md](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/docs/ARCHITECTURE.md)** | Hardware pinout (Guition JC1060P470C_I_W_Y), memory discipline, `:9911` TCP/UDP protocol, CAT/Amp/SDR engines, and Soft Quiesce |
 
 
 ## Quick Start
@@ -46,7 +46,7 @@ cmake -B sim_linux/build -S sim_linux && cmake --build sim_linux/build -j
 idf.py set-target esp32p4 && idf.py build && idf.py flash monitor
 ```
 
-See **[INSTALL.md](INSTALL.md)** for full platform dependencies and setup steps.
+See **[INSTALL.md](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/docs/INSTALL.md)** for full platform dependencies and setup steps.
 
 ## Credits
 Coded with the help of Google Gemini "Neon" model.
