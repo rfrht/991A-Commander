@@ -7926,6 +7926,10 @@ static void set_amp_mon_overlay(bool open)
         if (s_tx_cont) lv_obj_add_flag(s_tx_cont, LV_OBJ_FLAG_HIDDEN);
         s_in_tx_view = false;
 
+        ui_state_lock();
+        cat_engine_set_amp_mon_mode(true);
+        ui_state_unlock();
+
         lv_obj_add_flag(s_tab_cont, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_grid_cont, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_amp_mon_cont, LV_OBJ_FLAG_HIDDEN);
@@ -7980,6 +7984,9 @@ static void set_amp_mon_overlay(bool open)
             amp_mon_update_rf(ast, now_ms);
         }
     } else {
+        ui_state_lock();
+        cat_engine_set_amp_mon_mode(false);
+        ui_state_unlock();
         lv_obj_add_flag(s_amp_mon_cont, LV_OBJ_FLAG_HIDDEN);
         ui_restore_main_deck_if_idle();
     }

@@ -581,6 +581,15 @@ void cat_engine_set_scope_mode(bool enable)
     notify_state();
 }
 
+void cat_engine_set_amp_mon_mode(bool enable)
+{
+    if (s_cat.state.amp_mon_mode == enable) return;
+    s_cat.state.amp_mon_mode = enable;
+    if (!enable) {
+        btn_store_invalidate_active_polls();
+    }
+}
+
 void cat_engine_set_tx_meter_sel(uint8_t ms_code)
 {
     if (ms_code > 5U) return;
@@ -710,7 +719,8 @@ static void tx_bargraph_send_next(uint32_t now_ms)
     s_cat.last_poll_ms    = now_ms;
 
     if (slot == 6U) {
-        const char *tx_btn_q = is_server ? NULL : pick_next_due_tx_button_poll(now_ms);
+        const char *tx_btn_q = (is_server || s_cat.state.amp_mon_mode)
+                                   ? NULL : pick_next_due_tx_button_poll(now_ms);
         if (tx_btn_q) {
             s_cat.tx_poll_step = 0U;
             s_cat.tx_btn_poll_inflight = true;
@@ -1322,7 +1332,8 @@ void cat_engine_tick(uint32_t now_ms)
     }
 
     if (s_cat.remote_client_mode) {
-        if (s_cat.state.online && s_cat.remote_cat_tx_cb && !s_cat.state.analog_meter_mode) {
+        if (s_cat.state.online && s_cat.remote_cat_tx_cb &&
+            !s_cat.state.analog_meter_mode && !s_cat.state.amp_mon_mode) {
             if (s_cat.state.trx_state == CAT_TRX_TX) {
                 if ((now_ms - s_cat.remote_last_poll_ms) >= 250U) {
                     const char *tx_q = pick_next_due_tx_button_poll(now_ms);
@@ -1426,8 +1437,8 @@ void cat_engine_tick(uint32_t now_ms)
     }
 
     /* 4B. Priority initial scan for unpolled buttons on the active bank (60ms pacing) */
-    if (!is_server && !s_cat.state.qrm_console_mode && s_cat.state.online &&
-        (now_ms - s_cat.last_poll_ms) >= 60U) {
+    if (!is_server && !s_cat.state.qrm_console_mode && !s_cat.state.amp_mon_mode &&
+        s_cat.state.online && (now_ms - s_cat.last_poll_ms) >= 60U) {
         const char *prio_q = pick_priority_unpolled_button(now_ms);
         if (prio_q) {
             s_cat.last_poll_ms = now_ms;
@@ -1445,7 +1456,7 @@ void cat_engine_tick(uint32_t now_ms)
             send_raw_internal("IF;", false);
             return;
         }
-        uint8_t mod = is_server ? 3U : 4U;
+        uint8_t mod = (is_server || s_cat.state.amp_mon_mode) ? 3U : 4U;
         uint8_t slot = s_cat.poll_step % mod;
         s_cat.poll_step++;
 
@@ -1455,7 +1466,7 @@ void cat_engine_tick(uint32_t now_ms)
             send_raw_internal("TX;", false);
         } else if (slot == 2) {
             send_raw_internal("BY;", false);
-        } else if (!s_cat.state.qrm_console_mode) {
+        } else if (!s_cat.state.qrm_console_mode && !s_cat.state.amp_mon_mode) {
             const char *btn_q = pick_next_due_button_poll(now_ms);
             if (btn_q) {
                 send_raw_internal(btn_q, false);
@@ -1526,9 +1537,10 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
         invalidate_tx_button_polls();
         invalidate_scope_button_polls();
     }
-    bool local_am = s_cat.state.analog_meter_mode;
-    bool local_sc = s_cat.state.scope_mode;
-    bool local_qrm = s_cat.state.qrm_console_mode;
+    bool local_am      = s_cat.state.analog_meter_mode;
+    bool local_sc      = s_cat.state.scope_mode;
+    bool local_amp_mon = s_cat.state.amp_mon_mode;
+    bool local_qrm     = s_cat.state.qrm_console_mode;
     bool fast_udp_fresh = remote_st->online &&
                           (remote_st->is_tx == s_cat.state.is_tx) &&
                           (s_cat.remote_fast_meter_ms != 0U) &&
@@ -1598,6 +1610,7 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
 
     s_cat.state.analog_meter_mode = local_am;
     s_cat.state.scope_mode        = local_sc;
+    s_cat.state.amp_mon_mode      = local_amp_mon;
     s_cat.state.qrm_console_mode  = local_qrm;
 
     update_trx_state_machine(now_ms);

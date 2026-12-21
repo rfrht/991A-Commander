@@ -65,9 +65,10 @@ typedef struct {
     bool            clar_rx_on;
     int16_t         clar_offset_hz;    /* -9999 .. +9999 Hz */
 
-    /* Dedicated Analog Meter & Scope S-Meter modes */
+    /* Dedicated Analog Meter, Scope S-Meter & Amp Monitor modes */
     bool            analog_meter_mode;
     bool            scope_mode;
+    bool            amp_mon_mode;
     uint8_t         rm0_raw;
     uint8_t         rm0_peak_raw;
     uint8_t         meter_sel;         /* FT-991A MS: 0=COMP 1=ALC 2=PO 3=SWR 4=ID 5=VDD */
@@ -121,6 +122,7 @@ void cat_engine_reset_swr_trip(void);
 void cat_engine_request_ntp_sync(void);
 void cat_engine_set_analog_meter_mode(bool enable);
 void cat_engine_set_scope_mode(bool enable);
+void cat_engine_set_amp_mon_mode(bool enable);
 void cat_engine_set_tx_meter_sel(uint8_t ms_code);
 void cat_engine_set_qrm_console_mode(bool enable);
 void cat_engine_request_qrm_sync(void);
