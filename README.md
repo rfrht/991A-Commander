@@ -7,7 +7,7 @@
 
 ![Real-Time DSP configuration](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/real-time-dsp.png)
 
-A dual-target (**ESP32-P4 7" touchscreen** and **Linux desktop/headless**) HMI controller, panadapter, Venture 500/H linear amplifier monitor, and low-latency multi-client LAN/WAN remote station system for the **Yaesu FT-991A**.
+A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/1005010023056143.html)** and **Linux desktop/headless**) HMI controller, panadapter, Venture 500/H linear amplifier monitor, and low-latency multi-client LAN/WAN remote station system for the **Yaesu FT-991A**.
 
 ## Main Features
 | | |
