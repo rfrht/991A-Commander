@@ -32,10 +32,16 @@
 #define AMP_GRACE_AFTER_WD_MS  10000U
 #define AMP_RF_STALE_MS        3000U
 #define AMP_BOOT_RETRY_MS      2500U
-#define AMP_WAIT_SYNC_INIT_MS  600U
-#define AMP_WAIT_SYNC_FAST_MS  1500U
-#define AMP_WAIT_SYNC_SLOW_MS  3000U
-#define AMP_WAIT_SYNC_FAST_MAX 4U
+#define AMP_WAIT_SYNC_INIT_MS   600U
+#define AMP_WAIT_SYNC_FAST_MS   1500U
+#define AMP_WAIT_SYNC_SLOW_MS   3000U
+#define AMP_WAIT_SYNC_FAST_MAX  4U
+#define AMP_WAKE_SYNC_INIT_MS   800U
+#define AMP_WAKE_SYNC_PSU_MS    300U
+#define AMP_WAKE_SYNC_PERIOD_MS 1500U
+#define AMP_WAKE_SYNC_WINDOW_MS 15000U
+#define AMP_WAKE_PSU_LOW_X10    150U /* < 15.0 V confirms 48V bus discharged */
+#define AMP_WAKE_PSU_VOLTS_X10  250U /* >= 25.0 V confirms 48V PSU energized */
 #define SL_STREAM_INTERVAL_MS  100U
 #define AMP_REMOTE_RF_FRESH_MS 350U
 #define AMP_FLASH_PERIOD_MS    250U
@@ -78,6 +84,11 @@ static struct {
     bool              wait_sync_active;
     uint32_t          wait_sync_next_ms;
     uint8_t           wait_sync_retries;
+    bool              wake_sync_active;
+    uint32_t          wake_sync_next_ms;
+    uint32_t          wake_sync_until_ms;
+    bool              quiescent_psu_low;
+    bool              wake_psu_sync_armed;
 
     uint8_t           flash_steps_rem;
     uint32_t          flash_last_ms;
@@ -170,10 +181,15 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
     }
 
     if (next == AMP_STATE_QUIESCENT) {
-        s_amp.wake_guard_active = true;
+        s_amp.wake_guard_active   = true;
         s_amp.wake_guard_until_ms = now_ms + 1200U;
+        s_amp.quiescent_psu_low   = (s_amp.st.psu_volts_x10 < AMP_WAKE_PSU_LOW_X10);
+        s_amp.wake_psu_sync_armed = false;
     } else {
-        s_amp.wake_guard_active = false;
+        s_amp.wake_guard_active   = false;
+        s_amp.wake_sync_active    = false;
+        s_amp.quiescent_psu_low   = false;
+        s_amp.wake_psu_sync_armed = false;
     }
 
     if (next == AMP_STATE_OFFLINE) {
@@ -253,6 +269,8 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.last_quiescent = false;
     s_amp.wait_sync_active = false;
     s_amp.wait_sync_retries = 0;
+    s_amp.wake_sync_active = false;
+    s_amp.wake_psu_sync_armed = false;
 
     if (!s_amp.grace_active) {
         /* Fresh session from OFFLINE: reset operate CAT latch */
@@ -294,6 +312,9 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.wake_guard_active = false;
     s_amp.wait_sync_active = false;
     s_amp.wait_sync_retries = 0;
+    s_amp.wake_sync_active = false;
+    s_amp.quiescent_psu_low = false;
+    s_amp.wake_psu_sync_armed = false;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
                    s_amp.st.disconnect_flash_active;
@@ -431,9 +452,27 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         uint16_t flags = wire_rd_u16(pl);
         bool changed = false;
         if (flags & 0x0001U) {
+            uint16_t prev_v        = s_amp.st.psu_volts_x10;
+            uint16_t new_v         = wire_rd_u16(pl + 5);
             s_amp.st.psu_amps_x10  = wire_rd_u16(pl + 3);
-            s_amp.st.psu_volts_x10 = wire_rd_u16(pl + 5);
+            s_amp.st.psu_volts_x10 = new_v;
             changed = true;
+            if (s_amp.st.state == AMP_STATE_QUIESCENT) {
+                if (new_v < AMP_WAKE_PSU_LOW_X10) {
+                    s_amp.quiescent_psu_low   = true;
+                    s_amp.wake_psu_sync_armed = false;
+                } else if (new_v >= AMP_WAKE_PSU_VOLTS_X10 &&
+                           !(flags & 0x0002U) &&
+                           !s_amp.wake_sync_active &&
+                           !s_amp.wake_guard_active &&
+                           !s_amp.wake_psu_sync_armed &&
+                           (s_amp.quiescent_psu_low || new_v >= (uint16_t)(prev_v + 20U))) {
+                    s_amp.wake_psu_sync_armed = true;
+                    s_amp.wake_sync_active    = true;
+                    s_amp.wake_sync_next_ms   = now_ms + AMP_WAKE_SYNC_PSU_MS;
+                    s_amp.wake_sync_until_ms  = now_ms + AMP_WAKE_SYNC_WINDOW_MS;
+                }
+            }
         }
         if (flags & 0x0004U) {
             s_amp.st.temp_c_x10 = wire_rd_i16(pl + 13);
@@ -517,6 +556,18 @@ void amp_client_tick(uint32_t now_ms)
         s_amp.wait_sync_next_ms = now_ms + next_delay;
     }
 
+    /* Bounded snapshot re-sync after waking from QUIESCENT (screen wake or PSU energized) */
+    if (s_amp.wake_sync_active) {
+        if (!s_amp.ws_open || s_amp.st.state != AMP_STATE_QUIESCENT ||
+            (int32_t)(now_ms - s_amp.wake_sync_until_ms) >= 0) {
+            s_amp.wake_sync_active = false;
+        } else if (s_amp.stream_configured &&
+                   (int32_t)(now_ms - s_amp.wake_sync_next_ms) >= 0) {
+            (void)send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
+            s_amp.wake_sync_next_ms = now_ms + AMP_WAKE_SYNC_PERIOD_MS;
+        }
+    }
+
     if (s_amp.ws_open && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
         s_amp.closing_from_watchdog = true;
         if (s_amp.ws_close) {
@@ -576,7 +627,13 @@ bool amp_client_toggle_bypass(void)
             (int32_t)(s_amp.last_now_ms - s_amp.wake_guard_until_ms) < 0) {
             return false;
         }
-        return s_amp.wake_cb ? s_amp.wake_cb(s_amp.wake_ctx) : false;
+        if (s_amp.wake_cb && s_amp.wake_cb(s_amp.wake_ctx)) {
+            s_amp.wake_sync_active   = true;
+            s_amp.wake_sync_next_ms  = s_amp.last_now_ms + AMP_WAKE_SYNC_INIT_MS;
+            s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
+            return true;
+        }
+        return false;
     }
     if (s_amp.st.state == AMP_STATE_STANDBY) {
         /* Immediately limit rig power (5W / 25W max) upon touching the pill */
@@ -629,8 +686,11 @@ void amp_client_set_remote_client_mode(bool enable)
     if (s_amp.remote_client_mode == enable) return;
     s_amp.remote_client_mode = enable;
     s_amp.remote_fast_rf_ms  = 0;
-    s_amp.wait_sync_active   = false;
-    s_amp.wait_sync_retries  = 0;
+    s_amp.wait_sync_active    = false;
+    s_amp.wait_sync_retries   = 0;
+    s_amp.wake_sync_active    = false;
+    s_amp.quiescent_psu_low   = false;
+    s_amp.wake_psu_sync_armed = false;
     if (enable) {
         memset(&s_amp.st, 0, sizeof(s_amp.st));
         s_amp.st.state = AMP_STATE_OFFLINE;
@@ -714,6 +774,6 @@ bool amp_client_is_standby_allowed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
     if (!cfg->amp.enabled) return true;
-    if (!s_amp.st.ws_connected) return false;
+    if (!s_amp.st.ws_connected || s_amp.wake_sync_active) return false;
     return (s_amp.st.state == AMP_STATE_STANDBY || s_amp.st.state == AMP_STATE_QUIESCENT);
 }
