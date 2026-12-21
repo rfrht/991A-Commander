@@ -282,6 +282,9 @@ static struct {
     uint8_t            last_amp_sent_pwr;
     bool               last_amp_sent_flash;
     bool               last_amp_sent_ws_conn;
+    uint8_t            last_amp_sent_fault;
+    uint8_t            last_amp_sent_block;
+    uint16_t           last_amp_sent_fval;
     uint8_t            last_rig_wire[RL_RIG_WIRE_SZ];
     bool               last_rig_wire_valid;
 
@@ -771,6 +774,9 @@ static void srv_refresh_status(void)
         s_rl.last_amp_sent_pwr     = 255U;
         s_rl.last_amp_sent_flash   = false;
         s_rl.last_amp_sent_ws_conn = false;
+        s_rl.last_amp_sent_fault   = 0U;
+        s_rl.last_amp_sent_block   = 0U;
+        s_rl.last_amp_sent_fval    = 0U;
     } else {
         int pri = (s_rl.audio_slot >= 0 && s_rl.srv[s_rl.audio_slot].tcp_fd >= 0 &&
                    s_rl.srv[s_rl.audio_slot].welcomed)
@@ -1141,6 +1147,9 @@ static void pack_amp_state(const amp_status_t *st, uint8_t out[RL_AMP_WIRE_SZ])
     wire_wr_u16(out + 14, st->out_rev_x10);
     wire_wr_u16(out + 16, st->out_fwd_peak_x10);
     wire_wr_u16(out + 18, st->swr_x100);
+    out[20] = st->fault_type;
+    out[21] = st->block_reason;
+    wire_wr_u16(out + 22, st->fault_val_x10);
 }
 
 static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
@@ -1160,6 +1169,9 @@ static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
     st->out_rev_x10             = wire_rd_u16(in + 14);
     st->out_fwd_peak_x10        = wire_rd_u16(in + 16);
     st->swr_x100                = wire_rd_u16(in + 18);
+    st->fault_type              = in[20];
+    st->block_reason            = in[21];
+    st->fault_val_x10           = wire_rd_u16(in + 22);
 }
 
 static void pack_scope_cfg(const remote_scope_cfg_t *c, uint8_t out[RL_SCOPE_CFG_WIRE_SZ])
@@ -1520,6 +1532,9 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
             s_rl.last_amp_sent_pwr     = ast->power_level;
             s_rl.last_amp_sent_flash   = ast->disconnect_flash_on;
             s_rl.last_amp_sent_ws_conn = ast->ws_connected;
+            s_rl.last_amp_sent_fault   = ast->fault_type;
+            s_rl.last_amp_sent_block   = ast->block_reason;
+            s_rl.last_amp_sent_fval    = ast->fault_val_x10;
             s_rl.last_amp_state_tx_ms  = now_ms;
         }
 
@@ -2564,11 +2579,14 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
         }
     }
 
-    /* Full amp status over reliable TCP (rate-limited, immediate on state/flash/ws change) */
+    /* Full amp status over reliable TCP (rate-limited, immediate on state/fault/flash/ws change) */
     bool urgent = ((int)st->state != s_rl.last_amp_sent_state) ||
                   (st->power_level != s_rl.last_amp_sent_pwr) ||
                   (st->disconnect_flash_on != s_rl.last_amp_sent_flash) ||
-                  (st->ws_connected != s_rl.last_amp_sent_ws_conn);
+                  (st->ws_connected != s_rl.last_amp_sent_ws_conn) ||
+                  (st->fault_type != s_rl.last_amp_sent_fault) ||
+                  (st->block_reason != s_rl.last_amp_sent_block) ||
+                  (st->fault_val_x10 != s_rl.last_amp_sent_fval);
     if (urgent || (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
         s_rl.last_amp_state_tx_ms = now_ms;
         uint8_t abuf[RL_AMP_WIRE_SZ];
@@ -2578,6 +2596,9 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
             s_rl.last_amp_sent_pwr     = st->power_level;
             s_rl.last_amp_sent_flash   = st->disconnect_flash_on;
             s_rl.last_amp_sent_ws_conn = st->ws_connected;
+            s_rl.last_amp_sent_fault   = st->fault_type;
+            s_rl.last_amp_sent_block   = st->block_reason;
+            s_rl.last_amp_sent_fval    = st->fault_val_x10;
         }
     }
 }

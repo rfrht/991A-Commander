@@ -286,11 +286,17 @@ static uint16_t  s_tx_amp_lbl_rev_drawn = 0xFFFFU;
 static int       s_tx_amp_lbl_scale_drawn = -1;
 static txt_peak_hold_t s_ph_ameter_val = {0};
 static int       s_ph_ameter_last_scale = -1;
+#define AMP_FAULT_FLASH_MS 300U
 static int       s_prev_amp_ui_state = -1;
 static int       s_prev_amp_pwr_lvl = -1;
 static bool      s_prev_amp_ws_conn = false;
 static bool      s_prev_amp_flash_act = false;
 static bool      s_prev_amp_flash_on = false;
+static uint8_t   s_prev_amp_fault_type = 0;
+static uint8_t   s_prev_amp_block_reason = 0;
+static uint16_t  s_prev_amp_fault_val = 0;
+static bool      s_amp_fault_flash_on = false;
+static uint32_t  s_amp_fault_flash_ms = 0;
 
 static bool    s_in_tx_view = false;
 
@@ -1095,11 +1101,25 @@ static bool meter_phys_step(meter_needle_phys_t *p, float raw_target, uint32_t n
 
 static void scope_render_tick(void);
 static void tx_bars_tick(uint32_t now_ms);
+static void amp_render_fault_pill(uint8_t ftype, bool flash_on);
 
 void ui_panel_tick(void)
 {
     if (lv_display_get_default() == NULL || s_sleep_quiesced) {
         return;
+    }
+    if (s_prev_amp_fault_type != AMP_FAULT_NONE && !s_prev_amp_flash_act) {
+        uint32_t now_ms = lv_tick_get();
+        if ((now_ms - s_amp_fault_flash_ms) >= AMP_FAULT_FLASH_MS) {
+            s_amp_fault_flash_ms = now_ms;
+            s_amp_fault_flash_on = !s_amp_fault_flash_on;
+            amp_render_fault_pill(s_prev_amp_fault_type, s_amp_fault_flash_on);
+            if (s_in_amp_mon_view && s_amp_mon_lbl_st && s_amp_mon_col_l) {
+                uint32_t fcol = s_amp_fault_flash_on ? 0xFF3B30U : 0xFFFFFFU;
+                lv_obj_set_style_text_color(s_amp_mon_lbl_st, lv_color_hex(fcol), 0);
+                lv_obj_set_style_border_color(s_amp_mon_col_l, lv_color_hex(fcol), 0);
+            }
+        }
     }
     if (s_scissor_save_slot > 0U || s_scissor_flash_until_ms != 0U) {
         uint32_t now_ms = lv_tick_get();
@@ -7131,6 +7151,59 @@ static void amp_btn_press_cb(lv_event_t *e)
     s_amp_long_press_consumed = false;
 }
 
+static void amp_format_fault_pill(uint8_t ftype, char *out, size_t out_sz)
+{
+    switch (ftype) {
+        case AMP_FAULT_HIGH_INPUT:  snprintf(out, out_sz, "FLT: INP");  break;
+        case AMP_FAULT_HIGH_OUTPUT: snprintf(out, out_sz, "FLT: PWR");  break;
+        case AMP_FAULT_HIGH_SWR:    snprintf(out, out_sz, "FLT: SWR");  break;
+        case AMP_FAULT_LOW_GAIN:    snprintf(out, out_sz, "FLT: GAIN"); break;
+        case AMP_FAULT_HIGH_TEMP:   snprintf(out, out_sz, "FLT: TEMP"); break;
+        case AMP_FAULT_PSU_VOLT:    snprintf(out, out_sz, "FLT: VOLT"); break;
+        case AMP_FAULT_OVER_CURR:   snprintf(out, out_sz, "FLT: IDD");  break;
+        case AMP_FAULT_TEMP_SENS:   snprintf(out, out_sz, "FLT: SENS"); break;
+        case AMP_FAULT_FAN_STALL:   snprintf(out, out_sz, "FLT: FAN");  break;
+        case AMP_FAULT_PSU_UNAVAIL: snprintf(out, out_sz, "FLT: PSU");  break;
+        case AMP_FAULT_PSU_LINK:    snprintf(out, out_sz, "FLT: LINK"); break;
+        default:                    snprintf(out, out_sz, "FLT: #%02u", (unsigned)ftype); break;
+    }
+}
+
+static void amp_format_fault_detail(uint8_t ftype, uint16_t val_x10, char *out, size_t out_sz)
+{
+    unsigned whole = (unsigned)(val_x10 / 10U);
+    unsigned frac  = (unsigned)(val_x10 % 10U);
+    unsigned rnd   = (unsigned)((val_x10 + 5U) / 10U);
+    switch (ftype) {
+        case AMP_FAULT_HIGH_INPUT:  snprintf(out, out_sz, "FLT: INP %u.%uW", whole, frac); break;
+        case AMP_FAULT_HIGH_OUTPUT: snprintf(out, out_sz, "FLT: PWR %u.%uW", whole, frac); break;
+        case AMP_FAULT_HIGH_SWR:    snprintf(out, out_sz, "FLT: SWR 1:%u.%u", whole, frac); break;
+        case AMP_FAULT_LOW_GAIN:    snprintf(out, out_sz, "FLT: GAIN %udB", rnd); break;
+        case AMP_FAULT_HIGH_TEMP:   snprintf(out, out_sz, "FLT: TEMP %uC", rnd); break;
+        case AMP_FAULT_PSU_VOLT:    snprintf(out, out_sz, "FLT: VOLT %u.%uV", whole, frac); break;
+        case AMP_FAULT_OVER_CURR:   snprintf(out, out_sz, "FLT: IDD %uA", rnd); break;
+        case AMP_FAULT_TEMP_SENS:   snprintf(out, out_sz, "FLT: TEMP SENS"); break;
+        case AMP_FAULT_FAN_STALL:   snprintf(out, out_sz, "FLT: FAN %u%%", rnd); break;
+        case AMP_FAULT_PSU_UNAVAIL: snprintf(out, out_sz, "FLT: NO PSU"); break;
+        case AMP_FAULT_PSU_LINK:    snprintf(out, out_sz, "FLT: PSU LINK"); break;
+        default:                    snprintf(out, out_sz, "FLT: #%u", (unsigned)ftype); break;
+    }
+}
+
+static void amp_render_fault_pill(uint8_t ftype, bool flash_on)
+{
+    if (!s_btn_amp || !s_lbl_amp_btn) return;
+    char ftxt[16];
+    amp_format_fault_pill(ftype, ftxt, sizeof(ftxt));
+    uint32_t bg = flash_on ? 0xD50000U : 0xFFFFFFU;
+    uint32_t fg = flash_on ? 0xFFFFFFU : 0xB71C1CU;
+    lv_obj_set_style_bg_color(s_btn_amp, lv_color_hex(bg), 0);
+    lv_obj_set_style_border_color(s_btn_amp, lv_color_hex(fg), 0);
+    lv_obj_set_style_border_width(s_btn_amp, 2, 0);
+    lv_obj_set_style_text_color(s_lbl_amp_btn, lv_color_hex(fg), 0);
+    lv_label_set_text(s_lbl_amp_btn, ftxt);
+}
+
 static void amp_btn_event_cb(lv_event_t *e)
 {
     (void)e;
@@ -7142,8 +7215,15 @@ static void amp_btn_event_cb(lv_event_t *e)
         s_amp_wake_block_active = false;
     }
     ui_state_lock();
-    amp_client_toggle_bypass();
+    const amp_status_t *st = amp_client_get_status();
+    bool faulted = (st && st->fault_type != AMP_FAULT_NONE);
+    if (!faulted) {
+        amp_client_toggle_bypass();
+    }
     ui_state_unlock();
+    if (faulted && btn_store_get_cfg()->amp.enabled && !s_in_amp_mon_view) {
+        set_amp_mon_overlay(true);
+    }
 }
 
 static void amp_btn_long_press_cb(lv_event_t *e)
@@ -7596,17 +7676,27 @@ static void amp_mon_render_vitals(const amp_status_t *st, uint32_t now_ms)
 
     /* Header badge & left-column accent */
     if (s_amp_mon_lbl_st && s_amp_mon_lbl_hdr && s_amp_mon_col_l) {
+        char fbuf[32];
         const char *sname = "OFFLINE";
         uint32_t scol = 0x90A4AEU;
         uint32_t brd  = 0x283548U;
-        if (st->state == AMP_STATE_OPERATE) {
+        if (st->fault_type != AMP_FAULT_NONE) {
+            amp_format_fault_detail(st->fault_type, st->fault_val_x10, fbuf, sizeof(fbuf));
+            sname = fbuf;
+            scol = s_amp_fault_flash_on ? 0xFF3B30U : 0xFFFFFFU;
+            brd  = scol;
+        } else if (st->state == AMP_STATE_OPERATE) {
             sname = high_mode ? "OPERATE  HIGH" : "OPERATE  LOW";
             scol = 0x00E676U; brd = 0x00E676U;
         } else if (st->state == AMP_STATE_STANDBY) {
             sname = high_mode ? "BYPASS  HIGH" : "BYPASS  LOW";
             scol = 0x26C6DAU; brd = 0x26C6DAU;
         } else if (st->state == AMP_STATE_WAIT) {
-            sname = "WAIT";
+            if (st->block_reason == AMP_BLOCK_PSU_WAIT)       sname = "WAIT (PSU)";
+            else if (st->block_reason == AMP_BLOCK_UNK_BAND ||
+                     st->block_reason == AMP_BLOCK_NO_BAND)   sname = "WAIT (BAND)";
+            else if (st->block_reason == AMP_BLOCK_SETTINGS)  sname = "WAIT (CFG)";
+            else                                              sname = "WAIT";
             scol = 0xFFD54FU; brd = 0xFFD54FU;
         } else if (st->state == AMP_STATE_QUIESCENT) {
             sname = "QUIESCENT";
@@ -7615,7 +7705,8 @@ static void amp_mon_render_vitals(const amp_status_t *st, uint32_t now_ms)
         lv_label_set_text_fmt(s_amp_mon_lbl_st, "%s%s", sname,
                               (!st->ws_connected && st->state != AMP_STATE_OFFLINE) ? "~" : "");
         lv_obj_set_style_text_color(s_amp_mon_lbl_st, lv_color_hex(scol), 0);
-        lv_obj_set_style_text_color(s_amp_mon_lbl_hdr, lv_color_hex(scol), 0);
+        lv_obj_set_style_text_color(s_amp_mon_lbl_hdr,
+            lv_color_hex((st->fault_type != AMP_FAULT_NONE) ? 0xFF3B30U : scol), 0);
         lv_obj_set_style_border_color(s_amp_mon_col_l, lv_color_hex(brd), 0);
     }
 
@@ -8054,15 +8145,28 @@ void ui_panel_update_amp_state(const amp_status_t *st)
                          ((int)st->power_level != s_prev_amp_pwr_lvl) ||
                          (st->ws_connected != s_prev_amp_ws_conn) ||
                          (st->disconnect_flash_active != s_prev_amp_flash_act) ||
-                         (st->disconnect_flash_on != s_prev_amp_flash_on);
+                         (st->disconnect_flash_on != s_prev_amp_flash_on) ||
+                         (st->fault_type != s_prev_amp_fault_type) ||
+                         (st->block_reason != s_prev_amp_block_reason) ||
+                         (st->fault_val_x10 != s_prev_amp_fault_val);
 
     if (state_changed) {
         int prev_state = s_prev_amp_ui_state;
+        uint8_t prev_fault = s_prev_amp_fault_type;
         s_prev_amp_ui_state = (int)st->state;
         s_prev_amp_pwr_lvl = (int)st->power_level;
         s_prev_amp_ws_conn = st->ws_connected;
         s_prev_amp_flash_act = st->disconnect_flash_active;
         s_prev_amp_flash_on = st->disconnect_flash_on;
+        s_prev_amp_fault_type = st->fault_type;
+        s_prev_amp_block_reason = st->block_reason;
+        s_prev_amp_fault_val = st->fault_val_x10;
+        if (st->fault_type != AMP_FAULT_NONE && prev_fault == AMP_FAULT_NONE) {
+            s_amp_fault_flash_on = true;
+            s_amp_fault_flash_ms = lv_tick_get();
+        } else if (st->fault_type == AMP_FAULT_NONE) {
+            s_amp_fault_flash_on = false;
+        }
         bool reconnecting = (!st->ws_connected && st->state != AMP_STATE_OFFLINE);
 
         if (s_btn_amp && s_lbl_amp_btn) {
@@ -8074,6 +8178,8 @@ void ui_panel_update_amp_state(const amp_status_t *st)
             lv_obj_set_style_border_width(s_btn_amp, 2, 0);
             lv_obj_set_style_text_color(s_lbl_amp_btn, lv_color_hex(fg), 0);
             lv_label_set_text(s_lbl_amp_btn, "AMP: LOST");
+        } else if (st->fault_type != AMP_FAULT_NONE) {
+            amp_render_fault_pill(st->fault_type, s_amp_fault_flash_on);
         } else if (st->state == AMP_STATE_QUIESCENT) {
             /* Blue -> Soft-Off / Quiescent (48V off, Wi-Fi alive; tap to wake) */
             if (prev_state != (int)AMP_STATE_QUIESCENT) {

@@ -16,6 +16,29 @@ typedef enum {
     AMP_STATE_QUIESCENT = 4  /* Quiescent (48V PSU off, Wi-Fi alive) */
 } amp_op_state_t;
 
+/* ControlLink v2 protection fault types (SL_MSG_BACKEND_EVENT flags & 0x0002) */
+#define AMP_FAULT_NONE        0U
+#define AMP_FAULT_HIGH_INPUT  1U
+#define AMP_FAULT_HIGH_OUTPUT 2U
+#define AMP_FAULT_HIGH_SWR    3U
+#define AMP_FAULT_LOW_GAIN    4U
+#define AMP_FAULT_HIGH_TEMP   5U
+#define AMP_FAULT_PSU_VOLT    6U
+#define AMP_FAULT_OVER_CURR   7U
+#define AMP_FAULT_TEMP_SENS   8U
+#define AMP_FAULT_FAN_STALL   9U
+#define AMP_FAULT_PSU_UNAVAIL 10U
+#define AMP_FAULT_PSU_LINK    11U
+
+/* ControlLink v2 TX block reasons (SL_MSG_BACKEND_STATE flags & 0x0002, pl[12]) */
+#define AMP_BLOCK_NONE        0U
+#define AMP_BLOCK_UNK_BAND    1U
+#define AMP_BLOCK_NO_BAND     2U
+#define AMP_BLOCK_SETTINGS    3U
+#define AMP_BLOCK_STANDBY     4U
+#define AMP_BLOCK_POWER_OFF   5U
+#define AMP_BLOCK_PSU_WAIT    6U
+
 typedef struct {
     amp_op_state_t state;
     bool           ws_connected;
@@ -31,6 +54,9 @@ typedef struct {
     uint16_t       out_rev_x10;      /* Reflected Watts * 10 */
     uint16_t       out_fwd_peak_x10; /* Peak forward Watts * 10 */
     uint16_t       swr_x100;         /* Output SWR * 100 (100=1.00, 999=INF) */
+    uint8_t        fault_type;       /* 0 = none, 1..11 = latched protection fault */
+    uint8_t        block_reason;     /* 0 = none, 1..10 = TX block reason */
+    uint16_t       fault_val_x10;    /* Protection trip value * 10 */
     uint32_t       rf_seq;           /* Incremented only on fresh RF telemetry/clear */
     uint32_t       state_seq;        /* Incremented on PSU/thermal/state updates */
 } amp_status_t;

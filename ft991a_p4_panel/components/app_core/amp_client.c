@@ -192,6 +192,14 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.wake_psu_sync_armed = false;
     }
 
+    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_QUIESCENT || next == AMP_STATE_OPERATE) {
+        s_amp.st.fault_type    = AMP_FAULT_NONE;
+        s_amp.st.fault_val_x10 = 0U;
+        if (next == AMP_STATE_OFFLINE || next == AMP_STATE_OPERATE) {
+            s_amp.st.block_reason = AMP_BLOCK_NONE;
+        }
+    }
+
     if (next == AMP_STATE_OFFLINE) {
         /* On disconnect/loss: NEVER modify CAT commands; flash pill twice */
         s_amp.op_cat_sent = false;
@@ -317,13 +325,17 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.wake_psu_sync_armed = false;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
-                   s_amp.st.disconnect_flash_active;
+                   s_amp.st.disconnect_flash_active ||
+                   (s_amp.st.fault_type != AMP_FAULT_NONE);
     s_amp.st.ws_connected = false;
     s_amp.op_cat_sent = false;
     s_amp.flash_steps_rem = 0;
     s_amp.st.disconnect_flash_active = false;
     s_amp.st.disconnect_flash_on = false;
     s_amp.st.state = AMP_STATE_OFFLINE;
+    s_amp.st.fault_type = AMP_FAULT_NONE;
+    s_amp.st.block_reason = AMP_BLOCK_NONE;
+    s_amp.st.fault_val_x10 = 0U;
     s_amp.st.in_fwd_x10 = 0;
     s_amp.st.out_fwd_x10 = 0;
     s_amp.st.out_rev_x10 = 0;
@@ -491,17 +503,26 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             uint8_t block_reason = pl[12];
             bool bypass    = ((tx_flags & 0x08U) != 0U);
             bool tx_en     = ((tx_flags & 0x02U) != 0U);
-            bool quiescent = ((tx_flags & 0x10U) != 0U) || (block_reason == 5U);
+            bool quiescent = ((tx_flags & 0x10U) != 0U) || (block_reason == AMP_BLOCK_POWER_OFF);
             s_amp.tx_enabled_known = true;
             s_amp.last_tx_enabled  = tx_en;
             s_amp.quiescent_known  = true;
             s_amp.last_quiescent   = quiescent;
+            if (s_amp.st.block_reason != block_reason) {
+                s_amp.st.block_reason = block_reason;
+                changed = true;
+            }
             amp_op_state_t next = quiescent ? AMP_STATE_QUIESCENT
                                             : (bypass ? AMP_STATE_STANDBY
                                                       : (tx_en ? AMP_STATE_OPERATE : AMP_STATE_WAIT));
             if (next != s_amp.st.state) {
                 apply_op_state(next, now_ms);
                 return;
+            }
+            if (next == AMP_STATE_OPERATE && s_amp.st.fault_type != AMP_FAULT_NONE) {
+                s_amp.st.fault_type    = AMP_FAULT_NONE;
+                s_amp.st.fault_val_x10 = 0U;
+                changed = true;
             }
             if (next != AMP_STATE_WAIT) {
                 s_amp.wait_sync_active  = false;
@@ -510,6 +531,29 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 s_amp.wait_sync_active  = true;
                 s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
                 s_amp.wait_sync_retries = 0;
+            }
+        }
+        if (changed || recovered) {
+            s_amp.st.state_seq++;
+            notify_amp_state();
+        }
+    } else if (type == SL_MSG_BACKEND_EVENT && plen == 18U) {
+        uint16_t flags = wire_rd_u16(pl);
+        bool changed = false;
+        if (flags & 0x0002U) { /* ControlLink v2 Event.PROTECTION */
+            uint8_t  ftype = pl[15];
+            uint16_t fval  = (ftype != AMP_FAULT_NONE) ? wire_rd_u16(pl + 16) : 0U;
+            if (s_amp.st.fault_type != ftype || s_amp.st.fault_val_x10 != fval) {
+                s_amp.st.fault_type    = ftype;
+                s_amp.st.fault_val_x10 = fval;
+                changed = true;
+                if (ftype != AMP_FAULT_NONE) {
+                    printf("[AMP] Protection fault=%u val=%u.%u\n",
+                           (unsigned)ftype, (unsigned)(fval / 10U), (unsigned)(fval % 10U));
+                } else {
+                    printf("[AMP] Protection cleared\n");
+                }
+                fflush(stdout);
             }
         }
         if (changed || recovered) {
@@ -616,6 +660,7 @@ void amp_client_tick(uint32_t now_ms)
 
 bool amp_client_toggle_bypass(void)
 {
+    if (s_amp.st.fault_type != AMP_FAULT_NONE) return false;
     if (s_amp.remote_client_mode) {
         if (!s_amp.st.ws_connected || s_amp.st.state == AMP_STATE_OFFLINE || !s_amp.remote_ctrl_cb) return false;
         s_amp.remote_ctrl_cb(REMOTE_CTRL_AMP_BYPASS, s_amp.remote_ctrl_ctx);
@@ -774,6 +819,8 @@ bool amp_client_is_standby_allowed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
     if (!cfg->amp.enabled) return true;
-    if (!s_amp.st.ws_connected || s_amp.wake_sync_active) return false;
+    if (!s_amp.st.ws_connected || s_amp.wake_sync_active || s_amp.st.fault_type != AMP_FAULT_NONE) {
+        return false;
+    }
     return (s_amp.st.state == AMP_STATE_STANDBY || s_amp.st.state == AMP_STATE_QUIESCENT);
 }
