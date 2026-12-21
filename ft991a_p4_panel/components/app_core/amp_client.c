@@ -42,6 +42,7 @@
 #define AMP_WAKE_SYNC_WINDOW_MS 15000U
 #define AMP_WAKE_PSU_LOW_X10    150U /* < 15.0 V confirms 48V bus discharged */
 #define AMP_WAKE_PSU_VOLTS_X10  250U /* >= 25.0 V confirms 48V PSU energized */
+#define AMP_FAULT_SYNC_MS       3000U
 #define SL_STREAM_INTERVAL_MS  100U
 #define AMP_REMOTE_RF_FRESH_MS 350U
 #define AMP_FLASH_PERIOD_MS    250U
@@ -89,6 +90,7 @@ static struct {
     uint32_t          wake_sync_until_ms;
     bool              quiescent_psu_low;
     bool              wake_psu_sync_armed;
+    uint32_t          fault_sync_next_ms;
 
     uint8_t           flash_steps_rem;
     uint32_t          flash_last_ms;
@@ -192,12 +194,13 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.wake_psu_sync_armed = false;
     }
 
-    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_QUIESCENT || next == AMP_STATE_OPERATE) {
-        s_amp.st.fault_type    = AMP_FAULT_NONE;
-        s_amp.st.fault_val_x10 = 0U;
-        if (next == AMP_STATE_OFFLINE || next == AMP_STATE_OPERATE) {
-            s_amp.st.block_reason = AMP_BLOCK_NONE;
-        }
+    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_QUIESCENT) {
+        s_amp.st.fault_type      = AMP_FAULT_NONE;
+        s_amp.st.fault_val_x10   = 0U;
+        s_amp.fault_sync_next_ms = 0U;
+    }
+    if (next == AMP_STATE_OFFLINE || next == AMP_STATE_OPERATE) {
+        s_amp.st.block_reason = AMP_BLOCK_NONE;
     }
 
     if (next == AMP_STATE_OFFLINE) {
@@ -279,6 +282,7 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.wait_sync_retries = 0;
     s_amp.wake_sync_active = false;
     s_amp.wake_psu_sync_armed = false;
+    s_amp.fault_sync_next_ms = 0U;
 
     if (!s_amp.grace_active) {
         /* Fresh session from OFFLINE: reset operate CAT latch */
@@ -323,6 +327,7 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.wake_sync_active = false;
     s_amp.quiescent_psu_low = false;
     s_amp.wake_psu_sync_armed = false;
+    s_amp.fault_sync_next_ms = 0U;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
                    s_amp.st.disconnect_flash_active ||
@@ -519,11 +524,6 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 apply_op_state(next, now_ms);
                 return;
             }
-            if (next == AMP_STATE_OPERATE && s_amp.st.fault_type != AMP_FAULT_NONE) {
-                s_amp.st.fault_type    = AMP_FAULT_NONE;
-                s_amp.st.fault_val_x10 = 0U;
-                changed = true;
-            }
             if (next != AMP_STATE_WAIT) {
                 s_amp.wait_sync_active  = false;
                 s_amp.wait_sync_retries = 0;
@@ -537,24 +537,32 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             s_amp.st.state_seq++;
             notify_amp_state();
         }
-    } else if (type == SL_MSG_BACKEND_EVENT && plen == 18U) {
-        uint16_t flags = wire_rd_u16(pl);
+    } else if (type == SL_MSG_BACKEND_EVENT) {
         bool changed = false;
-        if (flags & 0x0002U) { /* ControlLink v2 Event.PROTECTION */
-            uint8_t  ftype = pl[15];
-            uint16_t fval  = (ftype != AMP_FAULT_NONE) ? wire_rd_u16(pl + 16) : 0U;
-            if (s_amp.st.fault_type != ftype || s_amp.st.fault_val_x10 != fval) {
-                s_amp.st.fault_type    = ftype;
-                s_amp.st.fault_val_x10 = fval;
-                changed = true;
-                if (ftype != AMP_FAULT_NONE) {
-                    printf("[AMP] Protection fault=%u val=%u.%u\n",
-                           (unsigned)ftype, (unsigned)(fval / 10U), (unsigned)(fval % 10U));
-                } else {
-                    printf("[AMP] Protection cleared\n");
+        if (plen == 18U) {
+            uint16_t flags = wire_rd_u16(pl);
+            if (flags & 0x0002U) { /* ControlLink v2 Event.PROTECTION */
+                uint8_t  ftype = pl[15];
+                uint16_t fval  = (ftype != AMP_FAULT_NONE) ? wire_rd_u16(pl + 16) : 0U;
+                if (s_amp.st.fault_type != ftype || s_amp.st.fault_val_x10 != fval) {
+                    s_amp.st.fault_type    = ftype;
+                    s_amp.st.fault_val_x10 = fval;
+                    changed = true;
+                    if (ftype != AMP_FAULT_NONE) {
+                        uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+                        s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
+                        printf("[AMP] Protection fault=%u val=%u.%u\n",
+                               (unsigned)ftype, (unsigned)(fval / 10U), (unsigned)(fval % 10U));
+                    } else {
+                        s_amp.fault_sync_next_ms = 0U;
+                        printf("[AMP] Protection cleared\n");
+                    }
+                    fflush(stdout);
                 }
-                fflush(stdout);
             }
+        } else {
+            printf("[AMP] Unexpected BACKEND_EVENT plen=%u\n", (unsigned)plen);
+            fflush(stdout);
         }
         if (changed || recovered) {
             s_amp.st.state_seq++;
@@ -609,6 +617,19 @@ void amp_client_tick(uint32_t now_ms)
                    (int32_t)(now_ms - s_amp.wake_sync_next_ms) >= 0) {
             (void)send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
             s_amp.wake_sync_next_ms = now_ms + AMP_WAKE_SYNC_PERIOD_MS;
+        }
+    }
+
+    /* Periodic snapshot re-sync while a protection fault is latched (recovers missed clear frames) */
+    if (s_amp.ws_open && s_amp.stream_configured &&
+        s_amp.st.fault_type != AMP_FAULT_NONE) {
+        if (s_amp.fault_sync_next_ms == 0U) {
+            uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+            s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
+        } else if ((int32_t)(now_ms - s_amp.fault_sync_next_ms) >= 0) {
+            (void)send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
+            uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+            s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
         }
     }
 
@@ -736,6 +757,7 @@ void amp_client_set_remote_client_mode(bool enable)
     s_amp.wake_sync_active    = false;
     s_amp.quiescent_psu_low   = false;
     s_amp.wake_psu_sync_armed = false;
+    s_amp.fault_sync_next_ms  = 0U;
     if (enable) {
         memset(&s_amp.st, 0, sizeof(s_amp.st));
         s_amp.st.state = AMP_STATE_OFFLINE;
