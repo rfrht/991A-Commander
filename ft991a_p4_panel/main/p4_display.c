@@ -42,7 +42,10 @@ static const char *TAG = "p4_display";
 #define P4_TP_INT_GPIO           GPIO_NUM_21
 #define P4_TP_RST_GPIO           GPIO_NUM_22
 
-#define P4_LVGL_DRAW_BUF_LINES   50
+#define P4_LVGL_DRAW_BUF_LINES_SRAM  24  /* 2 x 48 KB = 96 KB in internal DMA SRAM */
+#define P4_LVGL_DRAW_BUF_LINES_PSRAM 50  /* Fallback if internal SRAM headroom is low */
+#define P4_LVGL_SRAM_MIN_FREE_BYTES  196608U
+#define P4_LVGL_SRAM_MIN_LARGEST     65536U
 
 static esp_ldo_channel_handle_t s_dsi_ldo = NULL;
 static esp_lcd_dsi_bus_handle_t s_dsi_bus = NULL;
@@ -378,16 +381,22 @@ esp_err_t p4_display_init(void)
     };
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl_port_init failed");
 
+    size_t free_int    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t largest_int = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
     ESP_LOGI(TAG, "Heap before LVGL disp: internal=%u KB (largest=%u KB), psram=%u KB",
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024U),
-             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024U),
+             (unsigned)(free_int / 1024U),
+             (unsigned)(largest_int / 1024U),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U));
 
-    const lvgl_port_display_cfg_t disp_cfg = {
+    bool use_sram = (free_int >= P4_LVGL_SRAM_MIN_FREE_BYTES) &&
+                    (largest_int >= P4_LVGL_SRAM_MIN_LARGEST);
+
+    lvgl_port_display_cfg_t disp_cfg = {
         .io_handle      = s_dbi_io,
         .panel_handle   = s_panel,
         .control_handle = NULL,
-        .buffer_size    = P4_LCD_H_RES * P4_LVGL_DRAW_BUF_LINES,
+        .buffer_size    = P4_LCD_H_RES * (use_sram ? P4_LVGL_DRAW_BUF_LINES_SRAM
+                                                   : P4_LVGL_DRAW_BUF_LINES_PSRAM),
         .double_buffer  = true,
         .hres           = P4_LCD_H_RES,
         .vres           = P4_LCD_V_RES,
@@ -399,8 +408,8 @@ esp_err_t p4_display_init(void)
         },
         .color_format = LV_COLOR_FORMAT_RGB565,
         .flags = {
-            .buff_dma    = false,
-            .buff_spiram = true,
+            .buff_dma    = use_sram,
+            .buff_spiram = !use_sram,
             .swap_bytes  = false,
             .sw_rotate   = false,
         },
@@ -411,7 +420,18 @@ esp_err_t p4_display_init(void)
         },
     };
     s_disp = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
+    if (!s_disp && use_sram) {
+        ESP_LOGW(TAG, "Internal SRAM LVGL draw buffer alloc failed; falling back to PSRAM");
+        use_sram = false;
+        disp_cfg.buffer_size       = P4_LCD_H_RES * P4_LVGL_DRAW_BUF_LINES_PSRAM;
+        disp_cfg.flags.buff_dma    = false;
+        disp_cfg.flags.buff_spiram = true;
+        s_disp = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
+    }
     ESP_RETURN_ON_FALSE(s_disp != NULL, ESP_FAIL, TAG, "lvgl_port_add_disp_dsi failed");
+    ESP_LOGI(TAG, "LVGL draw buffers: 2 x %u lines in %s",
+             (unsigned)(use_sram ? P4_LVGL_DRAW_BUF_LINES_SRAM : P4_LVGL_DRAW_BUF_LINES_PSRAM),
+             use_sram ? "internal DMA SRAM" : "PSRAM");
 
     init_touch_nonfatal(s_disp);
     ESP_LOGI(TAG, "JD9165 1024x600 display & LVGL port ready");

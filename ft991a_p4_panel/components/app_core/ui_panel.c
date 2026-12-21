@@ -150,13 +150,35 @@ static uint16_t txt_peak_hold_update(txt_peak_hold_t *ph, uint16_t raw, uint32_t
     return txt_peak_hold_update_ex(ph, raw, now_ms, TXT_PEAK_HOLD_MS, (float)TXT_PEAK_DECAY_MS);
 }
 
-static cat_tx_cb_t s_tx_cb = NULL;
+static cat_tx_cb_t  s_tx_cb = NULL;
+static ui_lock_fn_t s_state_lock_cb = NULL;
+static ui_lock_fn_t s_state_unlock_cb = NULL;
+
+static inline void ui_state_lock(void)
+{
+    if (s_state_lock_cb) s_state_lock_cb();
+}
+
+static inline void ui_state_unlock(void)
+{
+    if (s_state_unlock_cb) s_state_unlock_cb();
+}
+
+void ui_panel_set_state_lock_cb(ui_lock_fn_t lock_cb, ui_lock_fn_t unlock_cb)
+{
+    s_state_lock_cb   = lock_cb;
+    s_state_unlock_cb = unlock_cb;
+}
 
 static void ui_send_cat(const char *cmd)
 {
     if (!cmd || !cmd[0]) return;
     if (s_tx_cb) s_tx_cb(cmd);
-    else cat_engine_send_cmd(cmd);
+    else {
+        ui_state_lock();
+        cat_engine_send_cmd(cmd);
+        ui_state_unlock();
+    }
 }
 static lv_obj_t *s_btn_pwr = NULL;
 static lv_obj_t *s_lbl_pwr = NULL;
@@ -777,6 +799,7 @@ static lv_obj_t *s_scope_lbl_hdr = NULL;
 static lv_obj_t *s_scope_lbl_src = NULL;
 static lv_obj_t *s_scope_spec_img = NULL;
 static lv_obj_t *s_scope_wf_img = NULL;
+static lv_obj_t *s_scope_wf_img_bot = NULL;
 static lv_obj_t *s_scope_axis_lbls[SCOPE_AXIS_MAX_LBLS];
 static lv_obj_t *s_scope_lbl_gain = NULL;
 static lv_obj_t *s_scope_lbl_floor = NULL;
@@ -820,9 +843,18 @@ static void scope_smeter_update_geom(bool force_needle, bool force_peak);
 static void scope_smeter_ensure_bg(void);
 
 static uint16_t *s_scope_spec_buf = NULL;
+static uint16_t *s_scope_spec_bg_buf = NULL;
+static bool      s_scope_spec_bg_valid = false;
+static uint32_t  s_scope_spec_bg_min_hz = 0;
+static uint32_t  s_scope_spec_bg_max_hz = 0;
+static uint16_t  s_scope_spec_bg_vx0 = 0xFFFFU;
+static uint16_t  s_scope_spec_bg_vx1 = 0xFFFFU;
 static uint16_t *s_scope_wf_buf = NULL;
 static lv_image_dsc_t s_scope_spec_dsc;
-static lv_image_dsc_t s_scope_wf_dsc;
+static lv_image_dsc_t s_scope_wf_dsc[2];
+static lv_image_dsc_t s_scope_wf_dsc_bot[2];
+static uint8_t   s_scope_wf_dsc_flip = 0;
+static uint16_t  s_scope_wf_head = 0;
 static UI_EXT_BSS scope_spectrum_t s_scope_snap;
 static uint32_t  s_scope_last_seq = 0;
 static uint32_t  s_scope_wf_last_ms = 0;
@@ -1177,7 +1209,9 @@ static void sleep_shield_event_cb(lv_event_t *e)
 static void swr_alarm_reset_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     cat_engine_reset_swr_trip();
+    ui_state_unlock();
 }
 
 /* Unified Configurable Button Deck Engine (Main 15 / TX 5 / Scope 4) */
@@ -1345,26 +1379,40 @@ static void deck_btn_event_cb(lv_event_t *e)
 
     const deck_spec_t *d = &k_ui_decks[deck_id];
     if (d->lock_offline && s_rig_locked_offline) return;
+
+    ui_state_lock();
     const cat_rig_state_t *st = cat_engine_get_state();
-    if (st && st->swr_tripped) return;
+    if (st && st->swr_tripped) {
+        ui_state_unlock();
+        return;
+    }
 
     int count = 0;
     cat_btn_t *btns = d->get_btns(&count);
-    if (!btns || idx < 0 || idx >= count) return;
+    if (!btns || idx < 0 || idx >= count) {
+        ui_state_unlock();
+        return;
+    }
 
     cat_btn_t *btn = &btns[idx];
-    if (!btn->enabled) return;
-    if (btn->amp_stby_only && !amp_client_is_standby_allowed()) return;
+    if (!btn->enabled || (btn->amp_stby_only && !amp_client_is_standby_allowed())) {
+        ui_state_unlock();
+        return;
+    }
 
     if (d->allow_dvs && btn->type == BTN_TYPE_DVS) {
         cat_engine_dvs_toggle(btn_store_get_active_bank(), idx,
                               btn->dvs_channel, btn->dvs_pause_sec,
                               btn->dvs_mute_tx);
         deck_refresh_visuals(deck_id);
+        ui_state_unlock();
         return;
     }
 
-    if (btn->state_count == 0) return;
+    if (btn->state_count == 0) {
+        ui_state_unlock();
+        return;
+    }
     const char *cmd = NULL;
 
     if (btn->type == BTN_TYPE_MULTISTATE && btn->state_count >= 2) {
@@ -1378,11 +1426,13 @@ static void deck_btn_event_cb(lv_event_t *e)
         cmd = btn->states[0].cmd;
     }
 
-    if (!cmd || !cmd[0]) return;
-    if (d->check_pb00 && strstr(cmd, "PB00") != NULL) {
-        cat_engine_dvs_stop();
+    if (cmd && cmd[0]) {
+        if (d->check_pb00 && strstr(cmd, "PB00") != NULL) {
+            cat_engine_dvs_stop();
+        }
+        ui_send_cat(cmd);
     }
-    ui_send_cat(cmd);
+    ui_state_unlock();
 }
 
 static void deck_reload(int deck_id)
@@ -1708,7 +1758,9 @@ static void ip_btn_short_click_cb(lv_event_t *e)
 {
     (void)e;
     bool next = !s_http_running;
+    ui_state_lock();
     btn_store_get_cfg()->http_enabled = next;
+    ui_state_unlock();
     ui_panel_set_http_running(next);
     if (s_http_toggle_cb) {
         s_http_toggle_cb(next);
@@ -1729,14 +1781,20 @@ static void bank_tab_event_cb(lv_event_t *e)
 {
     if (s_rig_locked_offline) return;
     int bank_idx = (int)(intptr_t)lv_event_get_user_data(e);
+    ui_state_lock();
     btn_store_set_active_bank(bank_idx);
     ui_panel_reload_all();
+    ui_state_unlock();
 }
 
 static void switch_bank_by_delta(int delta)
 {
+    ui_state_lock();
     int total = btn_store_get_bank_count();
-    if (total <= 1) return;
+    if (total <= 1) {
+        ui_state_unlock();
+        return;
+    }
 
     int cur = btn_store_get_active_bank();
     for (int step = 1; step <= total; step++) {
@@ -1747,9 +1805,11 @@ static void switch_bank_by_delta(int delta)
                 btn_store_set_active_bank(cand);
                 ui_panel_reload_all();
             }
+            ui_state_unlock();
             return;
         }
     }
+    ui_state_unlock();
 }
 
 static void grid_gesture_event_cb(lv_event_t *e)
@@ -3033,14 +3093,18 @@ static void set_ameter_overlay(bool open)
         s_ameter_active_scale = -1;
         s_ameter_last_mode_txt[0] = '\0';
         s_ameter_last_val_txt[0] = '\0';
+        ui_state_lock();
         cat_engine_set_analog_meter_mode(true);
         ameter_update_ui(cat_engine_get_state());
+        ui_state_unlock();
         ameter_update_needle_geom(true, true);
     } else {
         s_ameter_amp_sel = false;
         ameter_set_po_ring_mode(0);
         lv_obj_add_flag(s_ameter_cont, LV_OBJ_FLAG_HIDDEN);
+        ui_state_lock();
         cat_engine_set_analog_meter_mode(false);
+        ui_state_unlock();
         ui_restore_main_deck_if_idle();
     }
 
@@ -3065,17 +3129,22 @@ static void ameter_sel_cb(lv_event_t *e)
 {
     uint8_t code = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     s_ameter_amp_sel = false;
+    ui_state_lock();
     cat_engine_set_tx_meter_sel(code);
     ameter_update_ui(cat_engine_get_state());
+    ui_state_unlock();
 }
 
 static void ameter_amp_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     const amp_status_t *amp_st = amp_client_get_status();
-    if (!amp_st || amp_st->state != AMP_STATE_OPERATE) return;
-    s_ameter_amp_sel = true;
-    ameter_update_ui(cat_engine_get_state());
+    if (amp_st && amp_st->state == AMP_STATE_OPERATE) {
+        s_ameter_amp_sel = true;
+        ameter_update_ui(cat_engine_get_state());
+    }
+    ui_state_unlock();
 }
 
 static void ameter_back_cb(lv_event_t *e)
@@ -3699,12 +3768,16 @@ static void qrm_preset_event_cb(lv_event_t *e)
         ui_send_cat(cmd);
         qrm_refresh_controls();
         qrm_redraw_scope();
+        ui_state_lock();
         cat_engine_request_qrm_sync();
+        ui_state_unlock();
     } else if (preset == 1 || preset == 2) {
         const char *cmd = cfg->qrm_presets[preset - 1].cmd;
         if (cmd && cmd[0] != '\0') {
             ui_send_cat(cmd);
+            ui_state_lock();
             cat_engine_request_qrm_sync();
+            ui_state_unlock();
         }
     }
 }
@@ -3879,7 +3952,9 @@ static void scissor_apply_slot(uint8_t slot)
     if (s_in_qrm_view) {
         qrm_refresh_controls();
         qrm_redraw_scope();
+        ui_state_lock();
         cat_engine_request_qrm_sync();
+        ui_state_unlock();
     }
 }
 
@@ -3887,8 +3962,11 @@ static void scissor_btn_short_click_cb(lv_event_t *e)
 {
     (void)e;
     if (s_rig_locked_offline) return;
+    ui_state_lock();
     const cat_rig_state_t *st = cat_engine_get_state();
-    if (!scissor_mode_allowed(st ? st->mode_str : NULL)) return;
+    bool ok = scissor_mode_allowed(st ? st->mode_str : NULL);
+    ui_state_unlock();
+    if (!ok) return;
 
     s_scissor_save_slot = 0;
     s_scissor_save_mask = 0;
@@ -3903,14 +3981,19 @@ static void scissor_btn_long_press_cb(lv_event_t *e)
     (void)e;
     if (s_rig_locked_offline) return;
     if (s_scissor_slot == 0U) return; /* Hold on FLAT does nothing */
+    ui_state_lock();
     const cat_rig_state_t *st = cat_engine_get_state();
-    if (!scissor_mode_allowed(st ? st->mode_str : NULL)) return;
+    if (!scissor_mode_allowed(st ? st->mode_str : NULL)) {
+        ui_state_unlock();
+        return;
+    }
 
     s_scissor_save_slot = s_scissor_slot;
     s_scissor_save_mask = 0;
     s_scissor_flash_until_ms = 0;
     s_scissor_save_deadline_ms = lv_tick_get() + SCISSOR_SAVE_TMO_MS;
     cat_engine_request_qrm_sync();
+    ui_state_unlock();
     scissor_refresh_ui();
 }
 
@@ -3972,9 +4055,13 @@ static void set_qrm_overlay(bool open)
         qrm_refresh_controls();
         qrm_redraw_scope();
         scissor_refresh_ui();
+        ui_state_lock();
         cat_engine_set_qrm_console_mode(true);
+        ui_state_unlock();
     } else {
+        ui_state_lock();
         cat_engine_set_qrm_console_mode(false);
+        ui_state_unlock();
         lv_obj_add_flag(s_qrm_cont, LV_OBJ_FLAG_HIDDEN);
         ui_restore_main_deck_if_idle();
     }
@@ -4252,6 +4339,129 @@ static int scope_find_band_for_hz(uint32_t hz)
 
 static void scope_notify_cfg(void);
 
+static void scope_wf_sync_slices(bool invalidate_now)
+{
+    if (!s_scope_wf_buf || !s_scope_wf_img) return;
+
+    uint16_t head  = s_scope_wf_head % SCOPE_WF_H;
+    uint16_t top_h = (uint16_t)(SCOPE_WF_H - head);
+    uint16_t bot_h = head;
+    s_scope_wf_dsc_flip ^= 1U;
+    uint8_t slot = s_scope_wf_dsc_flip;
+
+    lv_image_dsc_t *d_top = &s_scope_wf_dsc[slot];
+    memset(d_top, 0, sizeof(*d_top));
+    d_top->header.magic  = LV_IMAGE_HEADER_MAGIC;
+    d_top->header.cf     = LV_COLOR_FORMAT_RGB565;
+    d_top->header.w      = SCOPE_WF_W;
+    d_top->header.h      = top_h;
+    d_top->header.stride = SCOPE_WF_W * 2U;
+    d_top->data_size     = (uint32_t)((size_t)SCOPE_WF_W * top_h * 2U);
+    d_top->data          = (const uint8_t *)(s_scope_wf_buf + (size_t)head * SCOPE_WF_W);
+    lv_obj_set_pos(s_scope_wf_img, 12, 126);
+    lv_obj_set_size(s_scope_wf_img, SCOPE_WF_W, (int32_t)top_h);
+    lv_image_set_src(s_scope_wf_img, d_top);
+    if (invalidate_now) {
+        lv_obj_invalidate(s_scope_wf_img);
+    }
+
+    if (s_scope_wf_img_bot) {
+        if (bot_h > 0U) {
+            lv_image_dsc_t *d_bot = &s_scope_wf_dsc_bot[slot];
+            memset(d_bot, 0, sizeof(*d_bot));
+            d_bot->header.magic  = LV_IMAGE_HEADER_MAGIC;
+            d_bot->header.cf     = LV_COLOR_FORMAT_RGB565;
+            d_bot->header.w      = SCOPE_WF_W;
+            d_bot->header.h      = bot_h;
+            d_bot->header.stride = SCOPE_WF_W * 2U;
+            d_bot->data_size     = (uint32_t)((size_t)SCOPE_WF_W * bot_h * 2U);
+            d_bot->data          = (const uint8_t *)s_scope_wf_buf;
+            lv_obj_set_pos(s_scope_wf_img_bot, 12, 126 + (int32_t)top_h);
+            lv_obj_set_size(s_scope_wf_img_bot, SCOPE_WF_W, (int32_t)bot_h);
+            lv_obj_remove_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_HIDDEN);
+            lv_image_set_src(s_scope_wf_img_bot, d_bot);
+            if (invalidate_now) {
+                lv_obj_invalidate(s_scope_wf_img_bot);
+            }
+        } else {
+            lv_obj_add_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void scope_wf_reset(void)
+{
+    s_scope_wf_head = 0;
+    s_scope_wf_acc_has_data = false;
+    if (s_scope_wf_buf) {
+        memset(s_scope_wf_buf, 0, (size_t)SCOPE_WF_W * SCOPE_WF_H * sizeof(uint16_t));
+        scope_wf_sync_slices(true);
+    }
+}
+
+static void scope_spec_ensure_bg(const uint8_t *valid)
+{
+    if (!s_scope_spec_bg_buf || !valid) return;
+
+    uint16_t vx0 = SCOPE_SPEC_W;
+    uint16_t vx1 = 0U;
+    for (uint16_t x = 0; x < SCOPE_SPEC_W; x++) {
+        if (valid[x]) {
+            if (vx0 == SCOPE_SPEC_W) vx0 = x;
+            vx1 = x;
+        }
+    }
+
+    if (s_scope_spec_bg_valid &&
+        s_scope_spec_bg_min_hz == s_scope_disp_min_hz &&
+        s_scope_spec_bg_max_hz == s_scope_disp_max_hz &&
+        s_scope_spec_bg_vx0 == vx0 &&
+        s_scope_spec_bg_vx1 == vx1) {
+        return;
+    }
+
+    const uint16_t col_bg       = scope_rgb565(7, 11, 18);
+    const uint16_t col_bg_dim   = scope_rgb565(14, 16, 22);
+    const uint16_t col_grid     = scope_rgb565(26, 36, 52);
+    const uint16_t col_grid_10k = scope_rgb565(22, 32, 48);
+    const uint16_t col_grid_20k = scope_rgb565(46, 68, 98);
+
+    /* Build row 0 (normal background) and row 20 (horizontal grid), then replicate */
+    uint16_t *row0 = s_scope_spec_bg_buf;
+    for (int x = 0; x < SCOPE_SPEC_W; x++) {
+        row0[x] = valid[x] ? col_bg : col_bg_dim;
+    }
+    for (int y = 1; y < SCOPE_SPEC_H; y++) {
+        uint16_t *row = s_scope_spec_bg_buf + (size_t)y * SCOPE_SPEC_W;
+        if (y == 20 || y == 40 || y == 60) {
+            for (int x = 0; x < SCOPE_SPEC_W; x++) {
+                row[x] = col_grid;
+            }
+        } else {
+            memcpy(row, row0, (size_t)SCOPE_SPEC_W * sizeof(uint16_t));
+        }
+    }
+
+    if (s_scope_disp_max_hz > s_scope_disp_min_hz) {
+        uint32_t span_hz = s_scope_disp_max_hz - s_scope_disp_min_hz;
+        uint32_t f_hz = ((s_scope_disp_min_hz + 9999U) / 10000U) * 10000U;
+        for (; f_hz <= s_scope_disp_max_hz; f_hz += 10000U) {
+            int gx = (int)(((uint64_t)(f_hz - s_scope_disp_min_hz) * (uint64_t)(SCOPE_SPEC_W - 1)) / (uint64_t)span_hz);
+            if (gx < 0 || gx >= SCOPE_SPEC_W) continue;
+            uint16_t gcol = ((f_hz % 20000U) == 0U) ? col_grid_20k : col_grid_10k;
+            for (int y = 0; y < SCOPE_SPEC_H; y++) {
+                s_scope_spec_bg_buf[(size_t)y * SCOPE_SPEC_W + (size_t)gx] = gcol;
+            }
+        }
+    }
+
+    s_scope_spec_bg_min_hz = s_scope_disp_min_hz;
+    s_scope_spec_bg_max_hz = s_scope_disp_max_hz;
+    s_scope_spec_bg_vx0    = vx0;
+    s_scope_spec_bg_vx1    = vx1;
+    s_scope_spec_bg_valid  = true;
+}
+
 static void scope_update_window_and_rate(bool force_notify)
 {
     const panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
@@ -4279,9 +4489,9 @@ static void scope_update_window_and_rate(bool force_notify)
     s_scope_disp_max_hz = new_max;
     s_scope_active_rate = new_rate;
 
-    if (win_changed && s_scope_wf_buf) {
-        memset(s_scope_wf_buf, 0, (size_t)SCOPE_WF_W * SCOPE_WF_H * sizeof(uint16_t));
-        s_scope_wf_acc_has_data = false;
+    if (win_changed) {
+        s_scope_spec_bg_valid = false;
+        scope_wf_reset();
     }
 
     if (win_changed || force_notify) {
@@ -4367,6 +4577,7 @@ static void scope_refresh_hires_btn(void)
 
 static void scope_notify_cfg(void)
 {
+    ui_state_lock();
     const panel_cfg_t *cfg = btn_store_get_cfg();
     const panel_scope_cfg_t *sc = &cfg->scope;
     if (cfg->remote.role == REMOTE_ROLE_CLIENT) {
@@ -4389,6 +4600,7 @@ static void scope_notify_cfg(void)
     } else if (s_scope_cfg_cb) {
         s_scope_cfg_cb(s_in_scope_view, sc->if_hz, s_scope_active_rate, sc->gain_db10, sc->ppm);
     }
+    ui_state_unlock();
 }
 
 static void scope_hires_btn_cb(lv_event_t *e)
@@ -4456,7 +4668,7 @@ static void scope_render_tick(void)
         src_rate_hz = s_scope_snap.sample_rate_hz;
     }
 
-    /* 1. Draw Spectrum RGB565 Frame */
+    /* 1. Draw Spectrum RGB565 Frame (blit pre-cached background + 10/20 kHz grid) */
     const uint16_t col_bg      = scope_rgb565(7, 11, 18);
     const uint16_t col_bg_dim  = scope_rgb565(14, 16, 22);
     const uint16_t col_grid    = scope_rgb565(26, 36, 52);
@@ -4464,26 +4676,16 @@ static void scope_render_tick(void)
     const uint16_t col_trace   = scope_rgb565(0, 230, 255);
     const uint16_t col_vfo     = scope_rgb565(255, 68, 68);
 
-    for (int y = 0; y < SCOPE_SPEC_H; y++) {
-        uint16_t *row = s_scope_spec_buf + (size_t)y * SCOPE_SPEC_W;
-        bool hgrid = (y == 20 || y == 40 || y == 60);
-        for (int x = 0; x < SCOPE_SPEC_W; x++) {
-            row[x] = hgrid ? col_grid : (valid[x] ? col_bg : col_bg_dim);
-        }
-    }
-
-    /* Vertical frequency bars every 10 kHz (20 kHz labeled bars brighter) */
-    if (s_scope_disp_max_hz > s_scope_disp_min_hz) {
-        const uint16_t col_grid_10k = scope_rgb565(22, 32, 48);
-        const uint16_t col_grid_20k = scope_rgb565(46, 68, 98);
-        uint32_t span_hz = s_scope_disp_max_hz - s_scope_disp_min_hz;
-        uint32_t f_hz = ((s_scope_disp_min_hz + 9999U) / 10000U) * 10000U;
-        for (; f_hz <= s_scope_disp_max_hz; f_hz += 10000U) {
-            int gx = (int)(((uint64_t)(f_hz - s_scope_disp_min_hz) * (uint64_t)(SCOPE_SPEC_W - 1)) / (uint64_t)span_hz);
-            if (gx < 0 || gx >= SCOPE_SPEC_W) continue;
-            uint16_t gcol = ((f_hz % 20000U) == 0U) ? col_grid_20k : col_grid_10k;
-            for (int y = 0; y < SCOPE_SPEC_H; y++) {
-                s_scope_spec_buf[(size_t)y * SCOPE_SPEC_W + (size_t)gx] = gcol;
+    if (s_scope_spec_bg_buf) {
+        scope_spec_ensure_bg(valid);
+        memcpy(s_scope_spec_buf, s_scope_spec_bg_buf,
+               (size_t)SCOPE_SPEC_W * SCOPE_SPEC_H * sizeof(uint16_t));
+    } else {
+        for (int y = 0; y < SCOPE_SPEC_H; y++) {
+            uint16_t *row = s_scope_spec_buf + (size_t)y * SCOPE_SPEC_W;
+            bool hgrid = (y == 20 || y == 40 || y == 60);
+            for (int x = 0; x < SCOPE_SPEC_W; x++) {
+                row[x] = hgrid ? col_grid : (valid[x] ? col_bg : col_bg_dim);
             }
         }
     }
@@ -4538,16 +4740,18 @@ static void scope_render_tick(void)
     bool wf_scrolled = false;
     if ((now_ms - s_scope_wf_last_ms) >= wf_period) {
         s_scope_wf_last_ms = now_ms;
-        memmove(s_scope_wf_buf + SCOPE_WF_W,
-                s_scope_wf_buf,
-                (size_t)(SCOPE_WF_H - 1) * SCOPE_WF_W * sizeof(uint16_t));
+        /* Zero-copy circular ring scroll: advance head backward and write only 1 new row */
+        s_scope_wf_head = (s_scope_wf_head == 0U)
+                              ? (uint16_t)(SCOPE_WF_H - 1U)
+                              : (uint16_t)(s_scope_wf_head - 1U);
+        uint16_t *wf_row = s_scope_wf_buf + (size_t)s_scope_wf_head * SCOPE_WF_W;
         for (int x = 0; x < SCOPE_WF_W; x++) {
-            s_scope_wf_buf[x] = s_scope_wf_acc_valid[x]
-                                ? scope_dsp_color_rgb565(s_scope_wf_acc[x])
-                                : col_bg_dim;
+            wf_row[x] = s_scope_wf_acc_valid[x]
+                        ? scope_dsp_color_rgb565(s_scope_wf_acc[x])
+                        : col_bg_dim;
         }
         if (vfo_x >= 0 && vfo_x < SCOPE_WF_W) {
-            s_scope_wf_buf[vfo_x] = col_vfo;
+            wf_row[vfo_x] = col_vfo;
         }
         s_scope_wf_acc_has_data = false;
         wf_scrolled = true;
@@ -4568,7 +4772,7 @@ static void scope_render_tick(void)
     }
 
     if (s_scope_spec_img) lv_obj_invalidate(s_scope_spec_img);
-    if (wf_scrolled && s_scope_wf_img) lv_obj_invalidate(s_scope_wf_img);
+    if (wf_scrolled) scope_wf_sync_slices(true);
 }
 
 static uint32_t scope_snap_step_hz(const char *mode_str)
@@ -4621,6 +4825,7 @@ static void scope_tap_tune_cb(lv_event_t *e)
 static void scope_gain_btn_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
     static const int16_t k_gains[] = { 0, 140, 200, 280, 360, 440 };
     int idx = 0;
@@ -4628,6 +4833,7 @@ static void scope_gain_btn_cb(lv_event_t *e)
         if (sc->gain_db10 == k_gains[i]) { idx = (i + 1) % 6; break; }
     }
     sc->gain_db10 = k_gains[idx];
+    ui_state_unlock();
     scope_refresh_bezel();
     scope_notify_cfg();
 }
@@ -4635,6 +4841,7 @@ static void scope_gain_btn_cb(lv_event_t *e)
 static void scope_floor_btn_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
     static const int8_t k_floors[] = { -115, -105, -95, -85, -75 };
     int idx = 1;
@@ -4642,8 +4849,10 @@ static void scope_floor_btn_cb(lv_event_t *e)
         if (sc->floor_db == k_floors[i]) { idx = (i + 1) % 5; break; }
     }
     sc->floor_db = k_floors[idx];
+    bool is_cli = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT);
+    ui_state_unlock();
     scope_refresh_bezel();
-    if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
+    if (is_cli) {
         scope_notify_cfg();
     }
 }
@@ -4651,8 +4860,10 @@ static void scope_floor_btn_cb(lv_event_t *e)
 static void scope_wf_btn_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
     sc->wf_speed = (uint8_t)((sc->wf_speed + 1U) % 4U);
+    ui_state_unlock();
     scope_refresh_bezel();
 }
 
@@ -4732,28 +4943,19 @@ static void set_scope_overlay(bool open)
                 lv_image_set_src(s_scope_spec_img, &s_scope_spec_dsc);
             }
         }
+        if (!s_scope_spec_bg_buf) {
+            s_scope_spec_bg_buf = (uint16_t *)scope_buf_calloc((size_t)SCOPE_SPEC_W * SCOPE_SPEC_H, sizeof(uint16_t));
+        }
+        s_scope_spec_bg_valid = false;
         if (!s_scope_wf_buf) {
             s_scope_wf_buf = (uint16_t *)scope_buf_calloc((size_t)SCOPE_WF_W * SCOPE_WF_H, sizeof(uint16_t));
-            if (s_scope_wf_buf) {
-                memset(&s_scope_wf_dsc, 0, sizeof(s_scope_wf_dsc));
-                s_scope_wf_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-                s_scope_wf_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-                s_scope_wf_dsc.header.w = SCOPE_WF_W;
-                s_scope_wf_dsc.header.h = SCOPE_WF_H;
-                s_scope_wf_dsc.header.stride = SCOPE_WF_W * 2U;
-                s_scope_wf_dsc.data_size = (uint32_t)((size_t)SCOPE_WF_W * SCOPE_WF_H * 2U);
-                s_scope_wf_dsc.data = (const uint8_t *)s_scope_wf_buf;
-                lv_image_set_src(s_scope_wf_img, &s_scope_wf_dsc);
-            }
-        } else {
-            memset(s_scope_wf_buf, 0, (size_t)SCOPE_WF_W * SCOPE_WF_H * sizeof(uint16_t));
         }
+        scope_wf_reset();
 
         lv_obj_add_flag(s_tab_cont, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_grid_cont, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(s_scope_cont, LV_OBJ_FLAG_HIDDEN);
 
-        s_scope_wf_acc_has_data = false;
         s_scope_wf_last_ms = lv_tick_get();
         scope_smeter_ensure_bg();
         meter_phys_reset(&s_scope_sm_phys, 0.0f, s_scope_wf_last_ms);
@@ -4761,11 +4963,13 @@ static void set_scope_overlay(bool open)
         s_scope_sm_peak_raw = 0;
         s_scope_sm_last_drawn_peak = 255;
         scope_smeter_update_geom(true, true);
+        ui_state_lock();
         cat_engine_set_scope_mode(true);
         if (!s_scope_hi_res_inited) {
             s_scope_hi_res = (btn_store_get_cfg()->remote.profile == REMOTE_PROF_LAN);
             s_scope_hi_res_inited = true;
         }
+        ui_state_unlock();
         scope_dsp_init();
         scope_refresh_hires_btn();
         scope_refresh_bezel();
@@ -4775,7 +4979,9 @@ static void set_scope_overlay(bool open)
         if (s_scope_cfg_modal) {
             lv_obj_add_flag(s_scope_cfg_modal, LV_OBJ_FLAG_HIDDEN);
         }
+        ui_state_lock();
         cat_engine_set_scope_mode(false);
+        ui_state_unlock();
         lv_obj_add_flag(s_scope_cont, LV_OBJ_FLAG_HIDDEN);
         scope_notify_cfg();
         ui_restore_main_deck_if_idle();
@@ -4982,6 +5188,13 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_obj_set_pos(s_scope_wf_img, 12, 126);
     lv_obj_add_flag(s_scope_wf_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_scope_wf_img, scope_tap_tune_cb, LV_EVENT_CLICKED, NULL);
+
+    s_scope_wf_img_bot = lv_image_create(frame);
+    lv_obj_set_size(s_scope_wf_img_bot, SCOPE_WF_W, 1);
+    lv_obj_set_pos(s_scope_wf_img_bot, 12, 126 + SCOPE_WF_H - 1);
+    lv_obj_add_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_scope_wf_img_bot, scope_tap_tune_cb, LV_EVENT_CLICKED, NULL);
 
     /* Bottom Row (unboxed): Far-left Mini RX S-Meter (270x62) + 4 Illuminated Pills (154x62) */
     lv_obj_t *bar = lv_obj_create(s_scope_cont);
@@ -5309,7 +5522,9 @@ static void wifi_btn_click_cb(lv_event_t *e)
     }
     rem_kb_set_visible(false);
     refresh_rem_modal_draft();
+    ui_state_lock();
     ui_panel_update_remote_state(remote_link_get_status());
+    ui_state_unlock();
     lv_obj_remove_flag(s_rem_modal, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_rem_modal);
 }
@@ -5400,6 +5615,7 @@ static void trim_copy_str(char *dst, size_t dst_sz, const char *src)
 static void rem_modal_apply_cb(lv_event_t *e)
 {
     (void)e;
+    ui_state_lock();
     panel_cfg_t *cfg = btn_store_get_cfg();
     cfg->remote.role     = s_rem_draft_role;
     cfg->remote.profile  = s_rem_draft_prof;
@@ -5417,6 +5633,7 @@ static void rem_modal_apply_cb(lv_event_t *e)
         s_remote_cfg_cb();
     }
     ui_panel_reload_all();
+    ui_state_unlock();
 }
 
 static void build_remote_modal(lv_obj_t *scr)
@@ -6232,7 +6449,9 @@ static void cfg_backlight_slider_cb(lv_event_t *e)
     if (v < (int32_t)BACKLIGHT_MIN_PCT) v = (int32_t)BACKLIGHT_MIN_PCT;
     if (v > (int32_t)BACKLIGHT_MAX_PCT) v = (int32_t)BACKLIGHT_MAX_PCT;
     uint8_t pct = (uint8_t)v;
+    ui_state_lock();
     btn_store_get_cfg()->backlight_pct = pct;
+    ui_state_unlock();
     if (s_cfg_bl_lbl_val) {
         lv_label_set_text_fmt(s_cfg_bl_lbl_val, "%u%%", (unsigned)pct);
     }
@@ -6922,7 +7141,9 @@ static void amp_btn_event_cb(lv_event_t *e)
         }
         s_amp_wake_block_active = false;
     }
+    ui_state_lock();
     amp_client_toggle_bypass();
+    ui_state_unlock();
 }
 
 static void amp_btn_long_press_cb(lv_event_t *e)
@@ -6933,7 +7154,10 @@ static void amp_btn_long_press_cb(lv_event_t *e)
     if (indev) {
         lv_indev_wait_release(indev);
     }
-    if (amp_client_power_off()) {
+    ui_state_lock();
+    bool ok = amp_client_power_off();
+    ui_state_unlock();
+    if (ok) {
         s_amp_wake_block_active = true;
         s_amp_wake_block_until_ms = lv_tick_get() + 2000U;
         if (s_btn_amp && s_lbl_amp_btn) {
@@ -6955,11 +7179,12 @@ static void amp_pwr_btn_short_click_cb(lv_event_t *e)
 {
     (void)e;
     if (s_amp_pwr_long_press_consumed) return;
+    ui_state_lock();
     const amp_status_t *st = amp_client_get_status();
-    if (!st || !st->ws_connected || st->state == AMP_STATE_OFFLINE || st->state == AMP_STATE_QUIESCENT) {
-        return;
+    if (st && st->ws_connected && st->state != AMP_STATE_OFFLINE && st->state != AMP_STATE_QUIESCENT) {
+        amp_client_toggle_power_level();
     }
-    amp_client_toggle_power_level();
+    ui_state_unlock();
 }
 
 static void amp_pwr_btn_long_press_cb(lv_event_t *e)

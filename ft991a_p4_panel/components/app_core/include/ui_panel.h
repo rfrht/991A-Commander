@@ -17,6 +17,7 @@ typedef void (*ui_quiesce_cb_t)(bool quiesce);
 typedef void (*ui_backlight_cb_t)(uint8_t pct, bool commit);
 typedef void (*ui_scope_cfg_cb_t)(bool active, uint32_t if_hz, uint32_t sample_rate_hz, int16_t gain_db10, int16_t ppm);
 typedef void (*ui_remote_cfg_cb_t)(void);
+typedef void (*ui_lock_fn_t)(void);
 
 #define UI_WIFI_SCAN_MAX 12
 
@@ -65,6 +66,7 @@ void ui_panel_set_backlight_cb(ui_backlight_cb_t cb);
 void ui_panel_set_scope_cfg_cb(ui_scope_cfg_cb_t cb);
 void ui_panel_set_scope_available(bool available);
 void ui_panel_set_remote_cfg_cb(ui_remote_cfg_cb_t cb);
+void ui_panel_set_state_lock_cb(ui_lock_fn_t lock_cb, ui_lock_fn_t unlock_cb);
 void ui_panel_tick(void);
 
 #ifdef __cplusplus
