@@ -395,7 +395,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     s_amp.last_rx_ms = now_ms;
     const uint8_t *pl = data + SL_HDR_SIZE;
 
-    if (type == SL_MSG_ACK && plen == 6U) {
+    if (type == SL_MSG_ACK && plen >= 6U) {
         if (pl[4] == 0U) {
             printf("[AMP] Command ACK error: id=%lu err=%u\n",
                    (unsigned long)wire_rd_u32(pl), (unsigned)pl[5]);
@@ -410,7 +410,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             send_sl_command(SL_CMD_SETTINGS_REQ, 0, 0);
         }
         if (recovered) notify_amp_state();
-    } else if (type == SL_MSG_SETTINGS && (plen == 218U || plen == 217U)) {
+    } else if (type == SL_MSG_SETTINGS && plen >= 217U) {
         s_amp.settings_received = true;
         if (!s_amp.stream_configured) {
             s_amp.stream_configured = true;
@@ -446,7 +446,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             s_amp.wait_sync_retries = 0;
         }
         if (next == prev && (recovered || pwr_changed)) notify_amp_state();
-    } else if (type == SL_MSG_BACKEND_RF && plen == 22U) {
+    } else if (type == SL_MSG_BACKEND_RF && plen >= 22U) {
         s_amp.last_rf_rx_ms       = now_ms;
         s_amp.st.in_fwd_x10       = wire_rd_u16(pl + 0);
         s_amp.st.out_fwd_x10      = wire_rd_u16(pl + 2);
@@ -465,7 +465,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         }
         s_amp.st.rf_seq++;
         notify_amp_state();
-    } else if (type == SL_MSG_BACKEND_STATE && plen == 26U) {
+    } else if (type == SL_MSG_BACKEND_STATE && plen >= 26U) {
         uint16_t flags = wire_rd_u16(pl);
         bool changed = false;
         if (flags & 0x0001U) {
@@ -539,7 +539,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         }
     } else if (type == SL_MSG_BACKEND_EVENT) {
         bool changed = false;
-        if (plen == 18U) {
+        if (plen >= 18U) {
             uint16_t flags = wire_rd_u16(pl);
             if (flags & 0x0002U) { /* ControlLink v2 Event.PROTECTION */
                 uint8_t  ftype = pl[15];
@@ -561,7 +561,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 }
             }
         } else {
-            printf("[AMP] Unexpected BACKEND_EVENT plen=%u\n", (unsigned)plen);
+            printf("[AMP] Truncated BACKEND_EVENT plen=%u\n", (unsigned)plen);
             fflush(stdout);
         }
         if (changed || recovered) {
