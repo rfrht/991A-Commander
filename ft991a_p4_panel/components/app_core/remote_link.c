@@ -222,11 +222,17 @@ typedef struct {
 
 typedef struct {
     bool     pending;
+    bool     has_tail;
     uint16_t in_fwd_x10;
     uint16_t out_fwd_x10;
     uint16_t out_rev_x10;
     uint16_t out_fwd_peak_x10;
     uint16_t swr_x100;
+    uint16_t tail_in_fwd_x10;
+    uint16_t tail_out_fwd_x10;
+    uint16_t tail_out_rev_x10;
+    uint16_t tail_out_fwd_peak_x10;
+    uint16_t tail_swr_x100;
 } rl_amp_rf_acc_t;
 
 typedef struct {
@@ -278,6 +284,7 @@ static struct {
     /* Rig & Amp proxy rate limiting / deduplication */
     uint32_t           last_amp_state_tx_ms;
     uint32_t           last_amp_rf_seq;
+    bool               amp_state_dirty;
     int                last_amp_sent_state;
     uint8_t            last_amp_sent_pwr;
     bool               last_amp_sent_flash;
@@ -558,6 +565,7 @@ static void recompute_quality(void)
 
 static void drop_client_session(void);
 static void drop_server_client(int slot, bool allow_disarm);
+static void srv_broadcast_amp_state_tcp(const amp_status_t *st, uint32_t now_ms);
 
 static bool tcp_send_raw(int fd, uint16_t *seq, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
@@ -777,6 +785,7 @@ static void srv_refresh_status(void)
         s_rl.last_amp_sent_fault   = 0U;
         s_rl.last_amp_sent_block   = 0U;
         s_rl.last_amp_sent_fval    = 0U;
+        s_rl.amp_state_dirty       = false;
     } else {
         int pri = (s_rl.audio_slot >= 0 && s_rl.srv[s_rl.audio_slot].tcp_fd >= 0 &&
                    s_rl.srv[s_rl.audio_slot].welcomed)
@@ -1536,6 +1545,7 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
             s_rl.last_amp_sent_block   = ast->block_reason;
             s_rl.last_amp_sent_fval    = ast->fault_val_x10;
             s_rl.last_amp_state_tx_ms  = now_ms;
+            s_rl.amp_state_dirty       = false;
         }
 
         srv_refresh_status();
@@ -2290,6 +2300,10 @@ void remote_link_tick(uint32_t now_ms)
     pump_server_scope(now_ms);
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER && s_rl.st.connected) {
+        if (s_rl.amp_state_dirty && (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
+            srv_broadcast_amp_state_tcp(amp_client_get_status(), now_ms);
+        }
+
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
             rl_srv_client_t *c = &s_rl.srv[i];
             if (c->tcp_fd < 0 || !c->welcomed || !c->peer_udp_valid) continue;
@@ -2314,14 +2328,32 @@ void remote_link_tick(uint32_t now_ms)
 
             if (c->amp_rf_acc.pending &&
                 (c->last_amp_rf_tx_ms == 0U || (now_ms - c->last_amp_rf_tx_ms) >= min_m)) {
+                rl_amp_rf_acc_t *acc = &c->amp_rf_acc;
                 uint8_t rf[10];
-                wire_wr_u16(rf + 0, c->amp_rf_acc.in_fwd_x10);
-                wire_wr_u16(rf + 2, c->amp_rf_acc.out_fwd_x10);
-                wire_wr_u16(rf + 4, c->amp_rf_acc.out_rev_x10);
-                wire_wr_u16(rf + 6, c->amp_rf_acc.out_fwd_peak_x10);
-                wire_wr_u16(rf + 8, c->amp_rf_acc.swr_x100);
+                wire_wr_u16(rf + 0, acc->in_fwd_x10);
+                wire_wr_u16(rf + 2, acc->out_fwd_x10);
+                wire_wr_u16(rf + 4, acc->out_rev_x10);
+                wire_wr_u16(rf + 6, acc->out_fwd_peak_x10);
+                wire_wr_u16(rf + 8, acc->swr_x100);
                 c->last_amp_rf_tx_ms = (now_ms == 0U) ? 1U : now_ms;
-                c->amp_rf_acc.pending = false;
+                bool need_tail = acc->has_tail &&
+                                 (acc->tail_in_fwd_x10 != acc->in_fwd_x10 ||
+                                  acc->tail_out_fwd_x10 != acc->out_fwd_x10 ||
+                                  acc->tail_out_rev_x10 != acc->out_rev_x10 ||
+                                  acc->tail_out_fwd_peak_x10 != acc->out_fwd_peak_x10 ||
+                                  acc->tail_swr_x100 != acc->swr_x100);
+                if (need_tail) {
+                    acc->in_fwd_x10       = acc->tail_in_fwd_x10;
+                    acc->out_fwd_x10      = acc->tail_out_fwd_x10;
+                    acc->out_rev_x10      = acc->tail_out_rev_x10;
+                    acc->out_fwd_peak_x10 = acc->tail_out_fwd_peak_x10;
+                    acc->swr_x100         = acc->tail_swr_x100;
+                    acc->has_tail         = false;
+                    acc->pending          = true;
+                } else {
+                    acc->has_tail         = false;
+                    acc->pending          = false;
+                }
                 udp_send_slot(c, RL_UDP_AMP_RF, rf, sizeof(rf));
             }
         }
@@ -2543,16 +2575,35 @@ bool remote_link_get_scope_frame(remote_scope_frame_t *out, uint32_t *last_seq)
     return true;
 }
 
+static void srv_broadcast_amp_state_tcp(const amp_status_t *st, uint32_t now_ms)
+{
+    if (!st) return;
+    s_rl.last_amp_state_tx_ms = now_ms;
+    uint8_t abuf[RL_AMP_WIRE_SZ];
+    pack_amp_state(st, abuf);
+    if (srv_broadcast_tcp(RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
+        s_rl.amp_state_dirty       = false;
+        s_rl.last_amp_sent_state   = (int)st->state;
+        s_rl.last_amp_sent_pwr     = st->power_level;
+        s_rl.last_amp_sent_flash   = st->disconnect_flash_on;
+        s_rl.last_amp_sent_ws_conn = st->ws_connected;
+        s_rl.last_amp_sent_fault   = st->fault_type;
+        s_rl.last_amp_sent_block   = st->block_reason;
+        s_rl.last_amp_sent_fval    = st->fault_val_x10;
+    }
+}
+
 void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
 {
     if (!s_rl.inited || s_rl.cfg.role != REMOTE_ROLE_SERVER || !s_rl.st.connected || !st) {
         return;
     }
 
-    /* Peak-preserving RF watts/SWR accumulator flushed per client cadence in remote_link_tick() */
+    /* Peak-preserving RF watts/SWR accumulator + trailing sample flushed in remote_link_tick() */
     if (st->state != AMP_STATE_OPERATE) {
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
-            s_rl.srv[i].amp_rf_acc.pending = false;
+            s_rl.srv[i].amp_rf_acc.pending  = false;
+            s_rl.srv[i].amp_rf_acc.has_tail = false;
         }
     } else if (st->rf_seq != s_rl.last_amp_rf_seq) {
         s_rl.last_amp_rf_seq = st->rf_seq;
@@ -2562,6 +2613,7 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
             rl_amp_rf_acc_t *acc = &c->amp_rf_acc;
             if (!acc->pending) {
                 acc->pending          = true;
+                acc->has_tail         = false;
                 acc->in_fwd_x10       = st->in_fwd_x10;
                 acc->out_fwd_x10      = st->out_fwd_x10;
                 acc->out_rev_x10      = st->out_rev_x10;
@@ -2575,11 +2627,17 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
                 if (st->out_fwd_x10 > 0U && st->swr_x100 > acc->swr_x100) {
                     acc->swr_x100 = st->swr_x100;
                 }
+                acc->tail_in_fwd_x10       = st->in_fwd_x10;
+                acc->tail_out_fwd_x10      = st->out_fwd_x10;
+                acc->tail_out_rev_x10      = st->out_rev_x10;
+                acc->tail_out_fwd_peak_x10 = st->out_fwd_peak_x10;
+                acc->tail_swr_x100         = st->swr_x100;
+                acc->has_tail              = true;
             }
         }
     }
 
-    /* Full amp status over reliable TCP (rate-limited, immediate on state/fault/flash/ws change) */
+    /* Full amp status over reliable TCP (rate-limited with deferred dirty flush in tick) */
     bool urgent = ((int)st->state != s_rl.last_amp_sent_state) ||
                   (st->power_level != s_rl.last_amp_sent_pwr) ||
                   (st->disconnect_flash_on != s_rl.last_amp_sent_flash) ||
@@ -2588,18 +2646,9 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
                   (st->block_reason != s_rl.last_amp_sent_block) ||
                   (st->fault_val_x10 != s_rl.last_amp_sent_fval);
     if (urgent || (now_ms - s_rl.last_amp_state_tx_ms) >= 250U) {
-        s_rl.last_amp_state_tx_ms = now_ms;
-        uint8_t abuf[RL_AMP_WIRE_SZ];
-        pack_amp_state(st, abuf);
-        if (srv_broadcast_tcp(RL_TCP_AMP_STATE, abuf, sizeof(abuf))) {
-            s_rl.last_amp_sent_state   = (int)st->state;
-            s_rl.last_amp_sent_pwr     = st->power_level;
-            s_rl.last_amp_sent_flash   = st->disconnect_flash_on;
-            s_rl.last_amp_sent_ws_conn = st->ws_connected;
-            s_rl.last_amp_sent_fault   = st->fault_type;
-            s_rl.last_amp_sent_block   = st->block_reason;
-            s_rl.last_amp_sent_fval    = st->fault_val_x10;
-        }
+        srv_broadcast_amp_state_tcp(st, now_ms);
+    } else {
+        s_rl.amp_state_dirty = true;
     }
 }
 
