@@ -78,6 +78,7 @@ void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx);
 void amp_client_on_ws_open(uint32_t now_ms);
 void amp_client_on_ws_close(uint32_t now_ms);
 void amp_client_on_ws_close_quiet(uint32_t now_ms);
+void amp_client_on_ws_connect_fail(uint32_t now_ms);
 void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms);
 void amp_client_on_ws_activity(uint32_t now_ms);
 

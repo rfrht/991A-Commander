@@ -227,10 +227,11 @@ static void ws_close_fd(uint32_t now_ms, bool notify)
 
 static void ws_start_connect(uint32_t now_ms)
 {
-    if (!s_ws.enabled || s_ws.ip[0] == '\0') return;
+    if (!s_ws.enabled) return;
     int fd = ws_open_nb_tcp(s_ws.ip);
     if (fd < 0) {
         ws_schedule_retry(now_ms, false);
+        amp_client_on_ws_connect_fail(now_ms);
         return;
     }
     s_ws.fd = fd;
@@ -433,9 +434,11 @@ void sim_amp_ws_poll(uint32_t now_ms)
                 s_ws.state_ms = now_ms;
             } else {
                 ws_close_fd(now_ms, false);
+                amp_client_on_ws_connect_fail(now_ms);
             }
         } else if (ready < 0 || (now_ms - s_ws.state_ms) >= WS_CONNECT_TMO_MS) {
             ws_close_fd(now_ms, false);
+            amp_client_on_ws_connect_fail(now_ms);
         }
         return;
     }
@@ -451,6 +454,7 @@ void sim_amp_ws_poll(uint32_t now_ms)
                 int hs = ws_scan_handshake_101(s_ws.rx, &s_ws.rx_len);
                 if (hs < 0) {
                     ws_close_fd(now_ms, false);
+                    amp_client_on_ws_connect_fail(now_ms);
                     return;
                 }
                 if (hs > 0) {
@@ -468,7 +472,11 @@ void sim_amp_ws_poll(uint32_t now_ms)
         } else if (n < 0 && errno == EINTR) {
             continue;
         } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            bool was_hs = (s_ws.state == WS_HANDSHAKE);
             ws_close_fd(now_ms, true);
+            if (was_hs) {
+                amp_client_on_ws_connect_fail(now_ms);
+            }
             return;
         } else {
             break;
@@ -480,6 +488,7 @@ void sim_amp_ws_poll(uint32_t now_ms)
 
     if (s_ws.state == WS_HANDSHAKE && (now_ms - s_ws.state_ms) >= WS_CONNECT_TMO_MS) {
         ws_close_fd(now_ms, false);
+        amp_client_on_ws_connect_fail(now_ms);
     } else if (s_ws.state == WS_OPEN &&
                (now_ms - s_ws.last_rx_ms) >= WS_PING_IDLE_MS &&
                (now_ms - s_ws.last_ping_ms) >= WS_PING_INTERVAL_MS) {

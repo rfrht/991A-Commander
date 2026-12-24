@@ -48,6 +48,12 @@
 #define AMP_FLASH_PERIOD_MS    250U
 #define AMP_FLASH_HALF_CYCLES  4U  /* 2 full red/white flashes */
 
+typedef enum {
+    AMP_PWR_LIM_UNKNOWN = 0, /* Startup / fresh rig-online session */
+    AMP_PWR_LIM_OPER    = 1, /* cmd_on_operate (25W cap) */
+    AMP_PWR_LIM_FULL    = 2  /* cmd_on_standby (100W) */
+} amp_pwr_lim_t;
+
 static struct {
     amp_ws_send_fn_t  ws_send;
     void             *ws_ctx;
@@ -77,7 +83,8 @@ static struct {
     bool              settings_requested;
     bool              settings_received;
     bool              stream_configured;
-    bool              op_cat_sent;
+    bool              state_confirmed;
+    amp_pwr_lim_t     applied_pwr_lim;
     bool              tx_enabled_known;
     bool              last_tx_enabled;
     bool              quiescent_known;
@@ -145,24 +152,57 @@ static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
     return (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0);
 }
 
-static void fire_operate_cat_once(void)
+static amp_pwr_lim_t amp_desired_power_limit(const amp_status_t *st)
 {
-    if (s_amp.op_cat_sent) return;
-    s_amp.op_cat_sent = true;
-    const panel_cfg_t *cfg = btn_store_get_cfg();
-    if (cfg->amp.enabled && s_amp.cat_tx && cfg->amp.cmd_on_operate[0] != '\0') {
-        s_amp.cat_tx(cfg->amp.cmd_on_operate, s_amp.cat_ctx);
+    if (st->fault_type != AMP_FAULT_NONE) {
+        /* Hold last applied limitation while a protection fault is latched (cap 25W on startup) */
+        return (s_amp.applied_pwr_lim == AMP_PWR_LIM_UNKNOWN)
+                   ? AMP_PWR_LIM_OPER
+                   : s_amp.applied_pwr_lim;
+    }
+    switch (st->state) {
+        case AMP_STATE_OPERATE:
+        case AMP_STATE_WAIT:
+            return AMP_PWR_LIM_OPER;
+        case AMP_STATE_STANDBY:
+        case AMP_STATE_QUIESCENT:
+            return AMP_PWR_LIM_FULL;
+        case AMP_STATE_OFFLINE:
+        default:
+            return AMP_PWR_LIM_UNKNOWN;
     }
 }
 
-static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
+static void amp_apply_power_limit(amp_pwr_lim_t target)
+{
+    if (s_amp.remote_client_mode || target == AMP_PWR_LIM_UNKNOWN ||
+        target == s_amp.applied_pwr_lim) {
+        return;
+    }
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (!cfg->amp.enabled || !s_amp.cat_tx) {
+        return;
+    }
+    const char *cmd = (target == AMP_PWR_LIM_OPER)
+                          ? cfg->amp.cmd_on_operate
+                          : cfg->amp.cmd_on_standby;
+    s_amp.applied_pwr_lim = target;
+    if (cmd && cmd[0] != '\0') {
+        s_amp.cat_tx(cmd, s_amp.cat_ctx);
+    }
+}
+
+static void amp_sync_power_limit(void)
+{
+    amp_apply_power_limit(amp_desired_power_limit(&s_amp.st));
+}
+
+static void apply_op_state(amp_op_state_t next, uint32_t now_ms, bool sync_pwr)
 {
     amp_op_state_t prev = s_amp.st.state;
     if (next == prev) return;
 
     s_amp.st.state = next;
-
-    const panel_cfg_t *cfg = btn_store_get_cfg();
     s_amp.st.state_seq++;
     if (next == AMP_STATE_OFFLINE || next == AMP_STATE_STANDBY || next == AMP_STATE_QUIESCENT) {
         s_amp.st.in_fwd_x10 = 0;
@@ -204,8 +244,8 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
     }
 
     if (next == AMP_STATE_OFFLINE) {
-        /* On disconnect/loss: NEVER modify CAT commands; flash pill twice */
-        s_amp.op_cat_sent = false;
+        /* Link loss: keep last applied power limitation untouched; flash pill twice */
+        s_amp.state_confirmed = false;
         if (prev != AMP_STATE_OFFLINE) {
             s_amp.flash_steps_rem = AMP_FLASH_HALF_CYCLES;
             s_amp.flash_last_ms = now_ms;
@@ -217,15 +257,8 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms)
         s_amp.st.disconnect_flash_active = false;
         s_amp.st.disconnect_flash_on = false;
 
-        if (next == AMP_STATE_STANDBY || next == AMP_STATE_QUIESCENT) {
-            s_amp.op_cat_sent = false;
-            if ((prev == AMP_STATE_OPERATE || prev == AMP_STATE_WAIT) &&
-                cfg->amp.enabled && s_amp.cat_tx && cfg->amp.cmd_on_standby[0] != '\0') {
-                s_amp.cat_tx(cfg->amp.cmd_on_standby, s_amp.cat_ctx);
-            }
-        } else {
-            /* Entering WAIT or OPERATE: ensure 25W/5W limiter CAT was sent */
-            fire_operate_cat_once();
+        if (sync_pwr) {
+            amp_sync_power_limit();
         }
     }
 
@@ -274,6 +307,7 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.settings_requested = false;
     s_amp.settings_received = false;
     s_amp.stream_configured = false;
+    s_amp.state_confirmed = false;
     s_amp.tx_enabled_known = false;
     s_amp.last_tx_enabled = false;
     s_amp.quiescent_known = false;
@@ -285,11 +319,9 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.fault_sync_next_ms = 0U;
 
     if (!s_amp.grace_active) {
-        /* Fresh session from OFFLINE: reset operate CAT latch */
         s_amp.st.ws_connected = true;
-        s_amp.op_cat_sent = false;
     }
-    /* During reconnect grace, keep ws_connected=false & op_cat_sent intact until first valid frame */
+    /* During reconnect grace, keep ws_connected=false & applied_pwr_lim intact until first valid frame */
 
     /* Staged Web UI bootstrap: snapshot -> (on SETUP) settings -> (on SETTINGS) stream */
     send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
@@ -299,19 +331,37 @@ void amp_client_on_ws_open(uint32_t now_ms)
 void amp_client_on_ws_close(uint32_t now_ms)
 {
     s_amp.last_now_ms = now_ms;
+    bool was_open = s_amp.ws_open;
     bool was_conn = s_amp.st.ws_connected;
     s_amp.ws_open = false;
     s_amp.st.ws_connected = false;
     if (s_amp.st.state != AMP_STATE_OFFLINE) {
-        /* Enter reconnect holdover grace without dropping state or re-firing operate CAT */
+        /* Enter reconnect holdover grace without dropping state or touching power limits */
         if (!s_amp.grace_active) {
             uint32_t dur = s_amp.closing_from_watchdog ? AMP_GRACE_AFTER_WD_MS : AMP_GRACE_TIMEOUT_MS;
             s_amp.grace_active = true;
             s_amp.grace_until_ms = now_ms + dur;
         }
         notify_amp_state();
-    } else if (was_conn) {
-        notify_amp_state();
+    } else {
+        if (was_open && !s_amp.remote_client_mode &&
+            s_amp.applied_pwr_lim == AMP_PWR_LIM_UNKNOWN) {
+            /* Startup WS closed before amp reported state: run full 100W */
+            amp_apply_power_limit(AMP_PWR_LIM_FULL);
+        }
+        if (was_conn) {
+            notify_amp_state();
+        }
+    }
+}
+
+void amp_client_on_ws_connect_fail(uint32_t now_ms)
+{
+    s_amp.last_now_ms = now_ms;
+    if (s_amp.remote_client_mode) return;
+    if (s_amp.applied_pwr_lim == AMP_PWR_LIM_UNKNOWN) {
+        /* Startup with amp unreachable/unknown: run full 100W */
+        amp_apply_power_limit(AMP_PWR_LIM_FULL);
     }
 }
 
@@ -328,12 +378,13 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
     s_amp.quiescent_psu_low = false;
     s_amp.wake_psu_sync_armed = false;
     s_amp.fault_sync_next_ms = 0U;
+    s_amp.state_confirmed = false;
+    s_amp.applied_pwr_lim = AMP_PWR_LIM_UNKNOWN;
     bool changed = s_amp.st.ws_connected ||
                    (s_amp.st.state != AMP_STATE_OFFLINE) ||
                    s_amp.st.disconnect_flash_active ||
                    (s_amp.st.fault_type != AMP_FAULT_NONE);
     s_amp.st.ws_connected = false;
-    s_amp.op_cat_sent = false;
     s_amp.flash_steps_rem = 0;
     s_amp.st.disconnect_flash_active = false;
     s_amp.st.disconnect_flash_on = false;
@@ -422,12 +473,16 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         s_amp.st.power_level = pl[2];
         amp_op_state_t prev = s_amp.st.state;
         amp_op_state_t next;
+        bool confirmed = false;
         if (s_amp.quiescent_known && s_amp.last_quiescent) {
             next = AMP_STATE_QUIESCENT;
+            confirmed = true;
         } else if (bypass) {
             next = AMP_STATE_STANDBY;
+            confirmed = true;
         } else if (s_amp.tx_enabled_known) {
             next = s_amp.last_tx_enabled ? AMP_STATE_OPERATE : AMP_STATE_WAIT;
+            confirmed = true;
         } else if (prev == AMP_STATE_OPERATE) {
             /* Hold OPERATE across brief reconnect until first 0x0002 state confirms tx_en */
             next = AMP_STATE_OPERATE;
@@ -439,7 +494,13 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         } else {
             next = AMP_STATE_WAIT;
         }
-        apply_op_state(next, now_ms);
+        if (confirmed) {
+            s_amp.state_confirmed = true;
+        }
+        apply_op_state(next, now_ms, confirmed);
+        if (confirmed && next == prev) {
+            amp_sync_power_limit();
+        }
         if (next == AMP_STATE_WAIT && !s_amp.wait_sync_active) {
             s_amp.wait_sync_active  = true;
             s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
@@ -513,6 +574,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             s_amp.last_tx_enabled  = tx_en;
             s_amp.quiescent_known  = true;
             s_amp.last_quiescent   = quiescent;
+            s_amp.state_confirmed  = true;
             if (s_amp.st.block_reason != block_reason) {
                 s_amp.st.block_reason = block_reason;
                 changed = true;
@@ -521,9 +583,10 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                                             : (bypass ? AMP_STATE_STANDBY
                                                       : (tx_en ? AMP_STATE_OPERATE : AMP_STATE_WAIT));
             if (next != s_amp.st.state) {
-                apply_op_state(next, now_ms);
+                apply_op_state(next, now_ms, true);
                 return;
             }
+            amp_sync_power_limit();
             if (next != AMP_STATE_WAIT) {
                 s_amp.wait_sync_active  = false;
                 s_amp.wait_sync_retries = 0;
@@ -553,9 +616,13 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                         s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
                         printf("[AMP] Protection fault=%u val=%u.%u\n",
                                (unsigned)ftype, (unsigned)(fval / 10U), (unsigned)(fval % 10U));
+                        amp_sync_power_limit();
                     } else {
                         s_amp.fault_sync_next_ms = 0U;
                         printf("[AMP] Protection cleared\n");
+                        if (s_amp.state_confirmed) {
+                            amp_sync_power_limit();
+                        }
                     }
                     fflush(stdout);
                 }
@@ -660,7 +727,7 @@ void amp_client_tick(uint32_t now_ms)
     if (s_amp.grace_active && (int32_t)(now_ms - s_amp.grace_until_ms) >= 0) {
         s_amp.grace_active = false;
         if (s_amp.st.state != AMP_STATE_OFFLINE) {
-            apply_op_state(AMP_STATE_OFFLINE, now_ms);
+            apply_op_state(AMP_STATE_OFFLINE, now_ms, false);
         }
     }
 
@@ -700,10 +767,6 @@ bool amp_client_toggle_bypass(void)
             return true;
         }
         return false;
-    }
-    if (s_amp.st.state == AMP_STATE_STANDBY) {
-        /* Immediately limit rig power (5W / 25W max) upon touching the pill */
-        fire_operate_cat_once();
     }
     return send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0);
 }
@@ -758,6 +821,8 @@ void amp_client_set_remote_client_mode(bool enable)
     s_amp.quiescent_psu_low   = false;
     s_amp.wake_psu_sync_armed = false;
     s_amp.fault_sync_next_ms  = 0U;
+    s_amp.state_confirmed     = false;
+    s_amp.applied_pwr_lim     = AMP_PWR_LIM_UNKNOWN;
     if (enable) {
         memset(&s_amp.st, 0, sizeof(s_amp.st));
         s_amp.st.state = AMP_STATE_OFFLINE;
