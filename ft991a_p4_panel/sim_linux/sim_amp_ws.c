@@ -19,9 +19,6 @@
 #define WS_RETRY_MAX_MS     3000U
 #define WS_PING_IDLE_MS     8000U
 #define WS_PING_INTERVAL_MS 4000U
-#define WAKE_DELAY_DOWN_MS 100U
-#define WAKE_DELAY_UP_MS   80U
-#define WAKE_DELAY_CLS_MS  150U
 
 typedef enum {
     WS_IDLE = 0,
@@ -29,15 +26,6 @@ typedef enum {
     WS_HANDSHAKE,
     WS_OPEN
 } ws_state_t;
-
-typedef enum {
-    WAKE_IDLE = 0,
-    WAKE_CONNECTING,
-    WAKE_HANDSHAKE,
-    WAKE_DELAY_DOWN,
-    WAKE_DELAY_UP,
-    WAKE_DELAY_CLOSE
-} ws_wake_state_t;
 
 static struct {
     bool       enabled;
@@ -53,23 +41,6 @@ static struct {
     uint8_t    rx[WS_RX_BUF_SZ];
     size_t     rx_len;
 } s_ws;
-
-static struct {
-    bool            enabled;
-    char            ip[40];
-    int             fd;
-    ws_wake_state_t state;
-    uint32_t        state_ms;
-    uint8_t         rx[512];
-    size_t          rx_len;
-} s_wake;
-
-static const char *wake_resolve_ip(void)
-{
-    if (s_wake.enabled && s_wake.ip[0] != '\0') return s_wake.ip;
-    if (s_ws.enabled && s_ws.ip[0] != '\0') return s_ws.ip;
-    return NULL;
-}
 
 static void ws_arm_quickack(int fd)
 {
@@ -136,17 +107,17 @@ static int ws_poll_connect_ready(int fd)
     return -1;
 }
 
-static bool ws_send_upgrade_req(int fd, const char *host, const char *path)
+static bool ws_send_upgrade_req(int fd)
 {
     char req[256];
     int n = snprintf(req, sizeof(req),
-        "GET %s HTTP/1.1\r\n"
+        "GET /ws HTTP/1.1\r\n"
         "Host: %s\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n",
-        path, (host && host[0]) ? host : "localhost");
+        s_ws.ip);
     if (n <= 0 || (size_t)n >= sizeof(req)) return false;
 
     ssize_t w;
@@ -298,109 +269,11 @@ static void ws_consume_frames(uint32_t now_ms)
     }
 }
 
-static void wake_close(void)
-{
-    if (s_wake.fd >= 0) {
-        close(s_wake.fd);
-        s_wake.fd = -1;
-    }
-    s_wake.state = WAKE_IDLE;
-    s_wake.rx_len = 0;
-}
-
-static void wake_poll(uint32_t now_ms)
-{
-    if (s_wake.state == WAKE_IDLE) return;
-    const char *wip = wake_resolve_ip();
-    if (!wip || s_wake.fd < 0) {
-        wake_close();
-        return;
-    }
-
-    if (s_wake.state == WAKE_CONNECTING) {
-        int ready = ws_poll_connect_ready(s_wake.fd);
-        if (ready > 0) {
-            if (ws_send_upgrade_req(s_wake.fd, wip, "/ws/screen")) {
-                s_wake.state = WAKE_HANDSHAKE;
-                s_wake.state_ms = now_ms;
-                s_wake.rx_len = 0;
-            } else {
-                wake_close();
-            }
-        } else if (ready < 0 || (now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
-            wake_close();
-        }
-        return;
-    }
-
-    if (s_wake.state == WAKE_HANDSHAKE) {
-        ssize_t n = recv(s_wake.fd, s_wake.rx + s_wake.rx_len,
-                         sizeof(s_wake.rx) - s_wake.rx_len, 0);
-        if (n > 0) {
-            s_wake.rx_len += (size_t)n;
-            int hs = ws_scan_handshake_101(s_wake.rx, &s_wake.rx_len);
-            if (hs > 0) {
-                s_wake.state = WAKE_DELAY_DOWN;
-                s_wake.state_ms = now_ms;
-                s_wake.rx_len = 0;
-            } else if (hs < 0 || s_wake.rx_len >= sizeof(s_wake.rx)) {
-                wake_close();
-            }
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            wake_close();
-        } else if ((now_ms - s_wake.state_ms) >= WS_CONNECT_TMO_MS) {
-            wake_close();
-        }
-        return;
-    }
-
-    /* Non-blockingly drain any incoming screen tiles/JSON while waiting */
-    for (int iter = 0; iter < 4; iter++) {
-        ssize_t n = recv(s_wake.fd, s_wake.rx, sizeof(s_wake.rx), 0);
-        if (n > 0) continue;
-        if (n < 0 && errno == EINTR) continue;
-        if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            wake_close();
-            return;
-        }
-        break;
-    }
-
-    if (s_wake.state == WAKE_DELAY_DOWN) {
-        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_DOWN_MS) {
-            static const char k_td[] = "touch:d:240:160";
-            if (ws_send_masked_frame(s_wake.fd, 0x01U, (const uint8_t *)k_td, sizeof(k_td) - 1U) == 0) {
-                s_wake.state = WAKE_DELAY_UP;
-                s_wake.state_ms = now_ms;
-            } else {
-                wake_close();
-            }
-        }
-    } else if (s_wake.state == WAKE_DELAY_UP) {
-        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_UP_MS) {
-            static const char k_tu[] = "touch:u:240:160";
-            if (ws_send_masked_frame(s_wake.fd, 0x01U, (const uint8_t *)k_tu, sizeof(k_tu) - 1U) == 0) {
-                s_wake.state = WAKE_DELAY_CLOSE;
-                s_wake.state_ms = now_ms;
-            } else {
-                wake_close();
-            }
-        }
-    } else if (s_wake.state == WAKE_DELAY_CLOSE) {
-        if ((now_ms - s_wake.state_ms) >= WAKE_DELAY_CLS_MS) {
-            (void)ws_send_masked_frame(s_wake.fd, 0x08U, NULL, 0U);
-            wake_close();
-        }
-    }
-}
-
 void sim_amp_ws_init(void)
 {
     memset(&s_ws, 0, sizeof(s_ws));
     s_ws.fd = -1;
     s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
-    memset(&s_wake, 0, sizeof(s_wake));
-    s_wake.fd = -1;
 }
 
 void sim_amp_ws_configure(bool enabled, const char *ip)
@@ -414,9 +287,6 @@ void sim_amp_ws_configure(bool enabled, const char *ip)
         return;
     }
     if ((was_enabled != enabled) || ip_changed) {
-        if (!s_wake.enabled) {
-            wake_close();
-        }
         s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
         ws_close_fd_ex(s_ws.last_now_ms, true, !enabled);
         s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
@@ -424,22 +294,9 @@ void sim_amp_ws_configure(bool enabled, const char *ip)
     }
 }
 
-void sim_amp_ws_set_wake_target(bool enabled, const char *ip)
-{
-    const char *safe_ip = (ip && ip[0]) ? ip : "";
-    bool eff_en = enabled && (safe_ip[0] != '\0');
-    bool changed = (s_wake.enabled != eff_en) || (strcmp(s_wake.ip, safe_ip) != 0);
-    s_wake.enabled = eff_en;
-    snprintf(s_wake.ip, sizeof(s_wake.ip), "%s", safe_ip);
-    if (changed && (!eff_en || !s_ws.enabled)) {
-        wake_close();
-    }
-}
-
 void sim_amp_ws_poll(uint32_t now_ms)
 {
     s_ws.last_now_ms = now_ms;
-    wake_poll(now_ms);
     if (!s_ws.enabled) {
         if (s_ws.fd >= 0) ws_close_fd_ex(now_ms, true, true);
         return;
@@ -455,7 +312,7 @@ void sim_amp_ws_poll(uint32_t now_ms)
     if (s_ws.state == WS_CONNECTING) {
         int ready = ws_poll_connect_ready(s_ws.fd);
         if (ready > 0) {
-            if (ws_send_upgrade_req(s_ws.fd, s_ws.ip, "/ws")) {
+            if (ws_send_upgrade_req(s_ws.fd)) {
                 s_ws.state = WS_HANDSHAKE;
                 s_ws.state_ms = now_ms;
             } else {
@@ -531,26 +388,6 @@ int sim_amp_ws_send_bin(const uint8_t *data, size_t len, void *ctx)
     (void)ctx;
     if (s_ws.fd < 0 || s_ws.state != WS_OPEN || len > 125U) return -1;
     return (ws_send_masked_frame(s_ws.fd, 0x02U, data, len) == 0) ? 0 : -1;
-}
-
-bool sim_amp_ws_wake_screen(void *ctx)
-{
-    (void)ctx;
-    const char *wip = wake_resolve_ip();
-    if (!wip || s_wake.state != WAKE_IDLE) {
-        return false;
-    }
-
-    int fd = ws_open_nb_tcp(wip);
-    if (fd < 0) return false;
-
-    s_wake.fd = fd;
-    s_wake.state = WAKE_CONNECTING;
-    s_wake.state_ms = s_ws.last_now_ms;
-    s_wake.rx_len = 0;
-    printf("[AMP WS] Waking screen via ws://%s/ws/screen\n", wip);
-    fflush(stdout);
-    return true;
 }
 
 void sim_amp_ws_force_close(void *ctx)

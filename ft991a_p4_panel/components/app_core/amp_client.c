@@ -26,6 +26,7 @@
 #define SL_CMD_BYPASS_TOGGLE  6U
 #define SL_CMD_PWR_LVL_TOGGLE 7U
 #define SL_CMD_POWER_OFF      11U
+#define SL_CMD_POWER_ON       22U
 
 /* Safe Wi-Fi WebSocket profile */
 #define AMP_SILENCE_WS_MS          20000U
@@ -82,8 +83,6 @@ static struct {
     void             *ws_ctx;
     amp_ws_close_fn_t ws_close;
     void             *ws_close_ctx;
-    amp_wake_fn_t     wake_cb;
-    void             *wake_ctx;
     amp_cat_tx_fn_t   cat_tx;
     void             *cat_ctx;
     amp_state_cb_t    state_cb;
@@ -447,12 +446,6 @@ void amp_client_set_ws_close_cb(amp_ws_close_fn_t ws_close, void *ctx)
     s_amp.ws_close_ctx = ctx;
 }
 
-void amp_client_set_wake_cb(amp_wake_fn_t wake_cb, void *ctx)
-{
-    s_amp.wake_cb = wake_cb;
-    s_amp.wake_ctx = ctx;
-}
-
 void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
 {
     s_amp.state_cb = cb;
@@ -461,8 +454,7 @@ void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
 
 void amp_client_set_transport(amp_link_mode_t mode,
                               amp_ws_send_fn_t send_fn, void *send_ctx,
-                              amp_ws_close_fn_t close_fn, void *close_ctx,
-                              amp_wake_fn_t wake_fn, void *wake_ctx)
+                              amp_ws_close_fn_t close_fn, void *close_ctx)
 {
     bool fast = (mode == AMP_LINK_SERIAL);
     bool fast_changed = (!s_amp.remote_client_mode && s_amp.st.fast_link != fast);
@@ -471,8 +463,6 @@ void amp_client_set_transport(amp_link_mode_t mode,
     s_amp.ws_ctx       = send_ctx;
     s_amp.ws_close     = close_fn;
     s_amp.ws_close_ctx = close_ctx;
-    s_amp.wake_cb      = wake_fn;
-    s_amp.wake_ctx     = wake_ctx;
     if (!s_amp.remote_client_mode) {
         s_amp.st.fast_link = fast;
         if (fast_changed) {
@@ -1011,7 +1001,7 @@ bool amp_client_toggle_bypass(void)
             (int32_t)(s_amp.last_now_ms - s_amp.wake_guard_until_ms) < 0) {
             return false;
         }
-        if (s_amp.wake_cb && s_amp.wake_cb(s_amp.wake_ctx)) {
+        if (send_sl_command(SL_CMD_POWER_ON, 0, 0)) {
             s_amp.wake_sync_active   = true;
             s_amp.wake_sync_next_ms  = s_amp.last_now_ms + amp_wake_sync_init_ms();
             s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
