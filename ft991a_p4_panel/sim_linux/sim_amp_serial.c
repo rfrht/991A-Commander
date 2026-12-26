@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
@@ -104,7 +105,8 @@ static int open_amp_serial_115200(const char *dev)
     tty.c_iflag = 0;
     tty.c_lflag = 0;
     tty.c_oflag = 0;
-    tty.c_cc[VMIN]  = 0;
+    /* VMIN=1 with O_NONBLOCK ensures empty-buffer read() returns EAGAIN, not 0 */
+    tty.c_cc[VMIN]  = 1;
     tty.c_cc[VTIME] = 0;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
@@ -126,7 +128,6 @@ static void ser_try_open(uint32_t now_ms)
     }
     s_ser.fd = fd;
     s_ser.rx_len = 0;
-    s_ser.retry_delay_ms = AMP_SER_RETRY_MIN;
     printf("[AMP SER] Opened %s @ 115200 8N1\n", s_ser.dev);
     fflush(stdout);
     amp_client_on_ws_open(now_ms);
@@ -241,6 +242,32 @@ void sim_amp_serial_poll(uint32_t now_ms)
         return;
     }
 
+    struct pollfd pfd;
+    pfd.fd = s_ser.fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0) {
+        if (errno == EINTR) return;
+        printf("[AMP SER] Poll error on %s (err=%d)\n", s_ser.dev, errno);
+        fflush(stdout);
+        ser_close_fd_ex(now_ms, true, false);
+        return;
+    }
+    if (pr == 0) {
+        return;
+    }
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        printf("[AMP SER] Port %s disconnected (revents=0x%x)\n",
+               s_ser.dev, (unsigned)pfd.revents);
+        fflush(stdout);
+        ser_close_fd_ex(now_ms, true, false);
+        return;
+    }
+    if (!(pfd.revents & POLLIN)) {
+        return;
+    }
+
     for (int iter = 0; iter < 16 && s_ser.fd >= 0; iter++) {
         if (s_ser.rx_len >= AMP_SER_RX_BUF_SZ) {
             /* Defensive flush if garbage filled the buffer without a valid frame */
@@ -250,15 +277,28 @@ void sim_amp_serial_poll(uint32_t now_ms)
         if (n > 0) {
             s_ser.rx_len += (size_t)n;
             ser_consume_frames(now_ms);
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n == 0) {
+            /* TTY read() == 0 can occur on empty RX; disconnect only on real hangup/error */
+            pfd.fd = s_ser.fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                printf("[AMP SER] Port %s disconnected (revents=0x%x)\n",
+                       s_ser.dev, (unsigned)pfd.revents);
+                fflush(stdout);
+                ser_close_fd_ex(now_ms, true, false);
+                return;
+            }
+            break;
+        } else if (errno == EINTR) {
             continue;
-        } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            printf("[AMP SER] Port %s disconnected (err=%d)\n", s_ser.dev, (n < 0) ? errno : 0);
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            printf("[AMP SER] Port %s read error (err=%d)\n", s_ser.dev, errno);
             fflush(stdout);
             ser_close_fd_ex(now_ms, true, false);
             return;
-        } else {
-            break;
         }
     }
 }

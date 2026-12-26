@@ -34,7 +34,6 @@
 static int s_serial_fd = -1;
 static bool s_headless = false;
 static bool s_sim_quiesced = false;
-static const char *s_cli_amp_serial = NULL;
 static volatile sig_atomic_t s_quit = 0;
 static bool s_last_rig_online = false;
 static bool s_last_sdr_present = false;
@@ -152,10 +151,6 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
 static void configure_amp_transport(bool active)
 {
     panel_cfg_t *cfg = btn_store_get_cfg();
-    if (s_cli_amp_serial && s_cli_amp_serial[0]) {
-        cfg->amp.transport = AMP_TRANSPORT_SERIAL;
-        snprintf(cfg->amp.serial_dev, sizeof(cfg->amp.serial_dev), "%s", s_cli_amp_serial);
-    }
     if (!active) {
         sim_amp_ws_configure(false, cfg->amp.ip);
         sim_amp_serial_configure(false, cfg->amp.serial_dev);
@@ -346,23 +341,80 @@ static void on_sim_scope_cfg(bool active, uint32_t if_hz, uint32_t sample_rate_h
     sim_rtlsdr_configure(active, if_hz, sample_rate_hz, gain_db10, ppm);
 }
 
+static void print_cli_usage(const char *prog)
+{
+    printf(
+        "Usage: %s [OPTIONS] [RADIO_SERIAL_DEV]\n"
+        "\n"
+        "FT-991A Remote HMI Controller & Headless Shack Server\n"
+        "\n"
+        "Positional arguments:\n"
+        "  RADIO_SERIAL_DEV      FT-991A CAT serial port @ 38400 8N1 (e.g. /dev/ttyRADIO0)\n"
+        "\n"
+        "Options:\n"
+        "  --server              Run headless CLI shack server (no SDL/LVGL GUI, role=SERVER)\n"
+        "  --lan                 Override remote profile to LAN (PCM16 audio, 20 ms fast meters)\n"
+        "  --wan                 Override remote profile to WAN (Opus/ADPCM audio, 80 ms meters)\n"
+        "  --amp-serial <DEV>    Use SmartLinear amp via USB serial @ 115200 8N1 (e.g. /dev/ttyAMP0)\n"
+        "  --amp-ws <IP>         Use SmartLinear amp via WebSocket (ws://<IP>/ws, safe timings)\n"
+        "  -h, --help, -?        Show this help message and exit\n"
+        "\n"
+        "Notes:\n"
+        "  - Config file: %s (also editable live via http://<host>:%u)\n"
+        "  - Remote link: TCP/UDP port 9911 (configurable in %s)\n"
+        "  - --amp-serial and --amp-ws are mutually exclusive startup overrides (not persisted\n"
+        "    until saved from the Web Configurator).\n"
+        "\n"
+        "Examples:\n"
+        "  %s --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0\n"
+        "  %s --server --wan /dev/ttyRADIO0 --amp-ws 172.16.6.182\n"
+        "  %s /dev/ttyRADIO0\n",
+        prog, SIM_JSON_PATH, (unsigned)SIM_HTTP_PORT, SIM_JSON_PATH,
+        prog, prog, prog);
+}
+
 int main(int argc, char **argv)
 {
     const char *serial_dev = NULL;
+    const char *cli_amp_serial = NULL;
+    const char *cli_amp_ws = NULL;
     int cli_prof_override = -1; /* -1 = use buttons.json, 0 = LAN, 1 = WAN */
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--server") == 0) {
+        if (strcmp(argv[i], "-h") == 0 ||
+            strcmp(argv[i], "--help") == 0 ||
+            strcmp(argv[i], "-?") == 0) {
+            print_cli_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--server") == 0) {
             s_headless = true;
         } else if (strcmp(argv[i], "--wan") == 0) {
             cli_prof_override = (int)REMOTE_PROF_WAN;
         } else if (strcmp(argv[i], "--lan") == 0) {
             cli_prof_override = (int)REMOTE_PROF_LAN;
-        } else if (strcmp(argv[i], "--amp-serial") == 0 && (i + 1) < argc) {
-            s_cli_amp_serial = argv[++i];
-        } else if (argv[i][0] != '-') {
+        } else if (strcmp(argv[i], "--amp-serial") == 0) {
+            if ((i + 1) >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "Error: --amp-serial requires a device path (try --help)\n");
+                return 1;
+            }
+            cli_amp_serial = argv[++i];
+        } else if (strcmp(argv[i], "--amp-ws") == 0) {
+            if ((i + 1) >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "Error: --amp-ws requires an IP address (try --help)\n");
+                return 1;
+            }
+            cli_amp_ws = argv[++i];
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "Error: unknown option '%s' (try --help)\n", argv[i]);
+            return 1;
+        } else {
             serial_dev = argv[i];
         }
+    }
+
+    if (cli_amp_serial && cli_amp_ws) {
+        fprintf(stderr, "Error: --amp-serial and --amp-ws are mutually exclusive\n");
+        return 1;
     }
 
     signal(SIGINT,  on_sig_quit);
@@ -383,15 +435,32 @@ int main(int argc, char **argv)
         printf("Loaded button banks from %s\n", SIM_JSON_PATH);
     }
 
-    if (s_headless) {
+    {
         panel_cfg_t *cfg = btn_store_get_cfg();
-        cfg->remote.role = REMOTE_ROLE_SERVER;
         if (cli_prof_override >= 0) {
             cfg->remote.profile = (remote_profile_t)cli_prof_override;
         }
-        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, profile=%s, port=%u)\n",
+        if (cli_amp_serial) {
+            cfg->amp.enabled = true;
+            cfg->amp.transport = AMP_TRANSPORT_SERIAL;
+            snprintf(cfg->amp.serial_dev, sizeof(cfg->amp.serial_dev), "%s", cli_amp_serial);
+        } else if (cli_amp_ws) {
+            cfg->amp.enabled = true;
+            cfg->amp.transport = AMP_TRANSPORT_WS;
+            snprintf(cfg->amp.ip, sizeof(cfg->amp.ip), "%s", cli_amp_ws);
+        }
+    }
+
+    if (s_headless) {
+        panel_cfg_t *cfg = btn_store_get_cfg();
+        cfg->remote.role = REMOTE_ROLE_SERVER;
+        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, profile=%s, port=%u, amp=%s:%s)\n",
                remote_link_profile_str(cfg->remote.profile),
-               (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT));
+               (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT),
+               !cfg->amp.enabled ? "off" :
+               (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? "serial" : "ws"),
+               !cfg->amp.enabled ? "-" :
+               (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? cfg->amp.serial_dev : cfg->amp.ip));
         fflush(stdout);
     } else {
         lv_init();
