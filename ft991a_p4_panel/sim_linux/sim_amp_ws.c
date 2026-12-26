@@ -55,12 +55,21 @@ static struct {
 } s_ws;
 
 static struct {
+    bool            enabled;
+    char            ip[40];
     int             fd;
     ws_wake_state_t state;
     uint32_t        state_ms;
     uint8_t         rx[512];
     size_t          rx_len;
 } s_wake;
+
+static const char *wake_resolve_ip(void)
+{
+    if (s_wake.enabled && s_wake.ip[0] != '\0') return s_wake.ip;
+    if (s_ws.enabled && s_ws.ip[0] != '\0') return s_ws.ip;
+    return NULL;
+}
 
 static void ws_arm_quickack(int fd)
 {
@@ -127,7 +136,7 @@ static int ws_poll_connect_ready(int fd)
     return -1;
 }
 
-static bool ws_send_upgrade_req(int fd, const char *path)
+static bool ws_send_upgrade_req(int fd, const char *host, const char *path)
 {
     char req[256];
     int n = snprintf(req, sizeof(req),
@@ -137,7 +146,7 @@ static bool ws_send_upgrade_req(int fd, const char *path)
         "Connection: Upgrade\r\n"
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n",
-        path, s_ws.ip);
+        path, (host && host[0]) ? host : "localhost");
     if (n <= 0 || (size_t)n >= sizeof(req)) return false;
 
     ssize_t w;
@@ -302,7 +311,8 @@ static void wake_close(void)
 static void wake_poll(uint32_t now_ms)
 {
     if (s_wake.state == WAKE_IDLE) return;
-    if (!s_ws.enabled || s_wake.fd < 0) {
+    const char *wip = wake_resolve_ip();
+    if (!wip || s_wake.fd < 0) {
         wake_close();
         return;
     }
@@ -310,7 +320,7 @@ static void wake_poll(uint32_t now_ms)
     if (s_wake.state == WAKE_CONNECTING) {
         int ready = ws_poll_connect_ready(s_wake.fd);
         if (ready > 0) {
-            if (ws_send_upgrade_req(s_wake.fd, "/ws/screen")) {
+            if (ws_send_upgrade_req(s_wake.fd, wip, "/ws/screen")) {
                 s_wake.state = WAKE_HANDSHAKE;
                 s_wake.state_ms = now_ms;
                 s_wake.rx_len = 0;
@@ -404,7 +414,9 @@ void sim_amp_ws_configure(bool enabled, const char *ip)
         return;
     }
     if ((was_enabled != enabled) || ip_changed) {
-        wake_close();
+        if (!s_wake.enabled) {
+            wake_close();
+        }
         s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
         ws_close_fd_ex(s_ws.last_now_ms, true, !enabled);
         s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
@@ -412,16 +424,26 @@ void sim_amp_ws_configure(bool enabled, const char *ip)
     }
 }
 
+void sim_amp_ws_set_wake_target(bool enabled, const char *ip)
+{
+    const char *safe_ip = (ip && ip[0]) ? ip : "";
+    bool eff_en = enabled && (safe_ip[0] != '\0');
+    bool changed = (s_wake.enabled != eff_en) || (strcmp(s_wake.ip, safe_ip) != 0);
+    s_wake.enabled = eff_en;
+    snprintf(s_wake.ip, sizeof(s_wake.ip), "%s", safe_ip);
+    if (changed && (!eff_en || !s_ws.enabled)) {
+        wake_close();
+    }
+}
+
 void sim_amp_ws_poll(uint32_t now_ms)
 {
     s_ws.last_now_ms = now_ms;
+    wake_poll(now_ms);
     if (!s_ws.enabled) {
-        wake_close();
         if (s_ws.fd >= 0) ws_close_fd_ex(now_ms, true, true);
         return;
     }
-
-    wake_poll(now_ms);
 
     if (s_ws.state == WS_IDLE) {
         if ((int32_t)(now_ms - s_ws.next_retry_ms) >= 0) {
@@ -433,7 +455,7 @@ void sim_amp_ws_poll(uint32_t now_ms)
     if (s_ws.state == WS_CONNECTING) {
         int ready = ws_poll_connect_ready(s_ws.fd);
         if (ready > 0) {
-            if (ws_send_upgrade_req(s_ws.fd, "/ws")) {
+            if (ws_send_upgrade_req(s_ws.fd, s_ws.ip, "/ws")) {
                 s_ws.state = WS_HANDSHAKE;
                 s_ws.state_ms = now_ms;
             } else {
@@ -514,18 +536,19 @@ int sim_amp_ws_send_bin(const uint8_t *data, size_t len, void *ctx)
 bool sim_amp_ws_wake_screen(void *ctx)
 {
     (void)ctx;
-    if (!s_ws.enabled || s_ws.ip[0] == '\0' || s_wake.state != WAKE_IDLE) {
+    const char *wip = wake_resolve_ip();
+    if (!wip || s_wake.state != WAKE_IDLE) {
         return false;
     }
 
-    int fd = ws_open_nb_tcp(s_ws.ip);
+    int fd = ws_open_nb_tcp(wip);
     if (fd < 0) return false;
 
     s_wake.fd = fd;
     s_wake.state = WAKE_CONNECTING;
     s_wake.state_ms = s_ws.last_now_ms;
     s_wake.rx_len = 0;
-    printf("[AMP WS] Waking screen via ws://%s/ws/screen\n", s_ws.ip);
+    printf("[AMP WS] Waking screen via ws://%s/ws/screen\n", wip);
     fflush(stdout);
     return true;
 }

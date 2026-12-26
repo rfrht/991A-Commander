@@ -1017,12 +1017,6 @@ bool amp_client_toggle_bypass(void)
             s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
             return true;
         }
-        if (amp_is_serial() && send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0)) {
-            s_amp.wake_sync_active   = true;
-            s_amp.wake_sync_next_ms  = s_amp.last_now_ms + amp_wake_sync_init_ms();
-            s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
-            return true;
-        }
         return false;
     }
     return send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0);

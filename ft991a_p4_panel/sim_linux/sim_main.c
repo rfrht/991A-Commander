@@ -152,19 +152,22 @@ static void configure_amp_transport(bool active)
 {
     panel_cfg_t *cfg = btn_store_get_cfg();
     if (!active) {
+        sim_amp_ws_set_wake_target(false, NULL);
         sim_amp_ws_configure(false, cfg->amp.ip);
         sim_amp_serial_configure(false, cfg->amp.serial_dev);
         return;
     }
     if (cfg->amp.transport == AMP_TRANSPORT_SERIAL) {
         sim_amp_ws_configure(false, cfg->amp.ip);
+        sim_amp_ws_set_wake_target(cfg->amp.ip[0] != '\0', cfg->amp.ip);
         amp_client_set_transport(AMP_LINK_SERIAL,
                                  sim_amp_serial_send_raw, NULL,
                                  sim_amp_serial_force_close, NULL,
-                                 NULL, NULL);
+                                 sim_amp_ws_wake_screen, NULL);
         sim_amp_serial_configure(true, cfg->amp.serial_dev);
     } else {
         sim_amp_serial_configure(false, cfg->amp.serial_dev);
+        sim_amp_ws_set_wake_target(false, NULL);
         amp_client_set_transport(AMP_LINK_WS,
                                  sim_amp_ws_send_bin, NULL,
                                  sim_amp_ws_force_close, NULL,
@@ -364,6 +367,8 @@ static void print_cli_usage(const char *prog)
         "  - Remote link: TCP/UDP port 9911 (configurable in %s)\n"
         "  - --amp-serial and --amp-ws are mutually exclusive startup overrides (not persisted\n"
         "    until saved from the Web Configurator).\n"
+        "  - In Serial mode, amp.ip (if configured in buttons.json / Web UI) is used only as\n"
+        "    an optional one-shot ws://<IP>/ws/screen wake target from Quiescent.\n"
         "\n"
         "Examples:\n"
         "  %s --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0\n"
