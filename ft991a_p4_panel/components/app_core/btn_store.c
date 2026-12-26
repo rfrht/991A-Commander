@@ -184,7 +184,9 @@ void btn_store_init_defaults(void)
     snprintf(s_cfg.pwr.cmd_off, sizeof(s_cfg.pwr.cmd_off), "PS0;");
 
     s_cfg.amp.enabled = true;
+    s_cfg.amp.transport = AMP_TRANSPORT_WS;
     snprintf(s_cfg.amp.ip,             sizeof(s_cfg.amp.ip),             "172.16.6.182");
+    snprintf(s_cfg.amp.serial_dev,     sizeof(s_cfg.amp.serial_dev),     "/dev/ttyAMP0");
     snprintf(s_cfg.amp.cmd_on_operate, sizeof(s_cfg.amp.cmd_on_operate), "PC005;EX137025;EX138025;");
     snprintf(s_cfg.amp.cmd_on_standby, sizeof(s_cfg.amp.cmd_on_standby), "EX137100;EX138100;");
 

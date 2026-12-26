@@ -21,6 +21,7 @@
 #include "ui_panel.h"
 #include "sim_http.h"
 #include "sim_amp_ws.h"
+#include "sim_amp_serial.h"
 #include "sim_audio.h"
 #include "sim_hid_sc60.h"
 #include "sim_rtlsdr.h"
@@ -33,6 +34,7 @@
 static int s_serial_fd = -1;
 static bool s_headless = false;
 static bool s_sim_quiesced = false;
+static const char *s_cli_amp_serial = NULL;
 static volatile sig_atomic_t s_quit = 0;
 static bool s_last_rig_online = false;
 static bool s_last_sdr_present = false;
@@ -147,6 +149,35 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
     audio_bridge_set_rx_mute(mute);
 }
 
+static void configure_amp_transport(bool active)
+{
+    panel_cfg_t *cfg = btn_store_get_cfg();
+    if (s_cli_amp_serial && s_cli_amp_serial[0]) {
+        cfg->amp.transport = AMP_TRANSPORT_SERIAL;
+        snprintf(cfg->amp.serial_dev, sizeof(cfg->amp.serial_dev), "%s", s_cli_amp_serial);
+    }
+    if (!active) {
+        sim_amp_ws_configure(false, cfg->amp.ip);
+        sim_amp_serial_configure(false, cfg->amp.serial_dev);
+        return;
+    }
+    if (cfg->amp.transport == AMP_TRANSPORT_SERIAL) {
+        sim_amp_ws_configure(false, cfg->amp.ip);
+        amp_client_set_transport(AMP_LINK_SERIAL,
+                                 sim_amp_serial_send_raw, NULL,
+                                 sim_amp_serial_force_close, NULL,
+                                 NULL, NULL);
+        sim_amp_serial_configure(true, cfg->amp.serial_dev);
+    } else {
+        sim_amp_serial_configure(false, cfg->amp.serial_dev);
+        amp_client_set_transport(AMP_LINK_WS,
+                                 sim_amp_ws_send_bin, NULL,
+                                 sim_amp_ws_force_close, NULL,
+                                 sim_amp_ws_wake_screen, NULL);
+        sim_amp_ws_configure(true, cfg->amp.ip);
+    }
+}
+
 static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
 {
     (void)user_ctx;
@@ -156,7 +187,7 @@ static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
         s_last_rig_online = rig_on;
         const panel_cfg_t *cfg = btn_store_get_cfg();
         bool local_amp = cfg->amp.enabled && rig_on && (cfg->remote.role != REMOTE_ROLE_CLIENT);
-        sim_amp_ws_configure(local_amp, cfg->amp.ip);
+        configure_amp_transport(local_amp);
     }
     remote_link_on_local_rig_state(st, sim_now_ms());
     if (!s_headless) {
@@ -261,7 +292,7 @@ static void on_sim_remote_cfg_changed(void)
     const panel_cfg_t *cfg = btn_store_get_cfg();
     bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
                      (cfg->remote.role != REMOTE_ROLE_CLIENT);
-    sim_amp_ws_configure(local_amp, cfg->amp.ip);
+    configure_amp_transport(local_amp);
     remote_link_apply_config(&cfg->remote, sim_now_ms());
     update_dvs_rx_mute(cat_engine_get_state());
     sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
@@ -291,7 +322,7 @@ static void on_sim_quiesce(bool quiesce)
         fflush(stdout);
         remote_link_shutdown();
         sim_http_set_enabled(false);
-        sim_amp_ws_configure(false, cfg->amp.ip);
+        configure_amp_transport(false);
         sim_audio_configure(false, cfg->remote.role);
         cat_engine_set_polling(false, 125);
     } else {
@@ -301,7 +332,7 @@ static void on_sim_quiesce(bool quiesce)
         remote_link_apply_config(&cfg->remote, now_ms);
         bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
                          (cfg->remote.role != REMOTE_ROLE_CLIENT);
-        sim_amp_ws_configure(local_amp, cfg->amp.ip);
+        configure_amp_transport(local_amp);
         sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
         if (cfg->http_enabled) {
             sim_http_init(SIM_HTTP_PORT, SIM_JSON_PATH);
@@ -327,6 +358,8 @@ int main(int argc, char **argv)
             cli_prof_override = (int)REMOTE_PROF_WAN;
         } else if (strcmp(argv[i], "--lan") == 0) {
             cli_prof_override = (int)REMOTE_PROF_LAN;
+        } else if (strcmp(argv[i], "--amp-serial") == 0 && (i + 1) < argc) {
+            s_cli_amp_serial = argv[++i];
         } else if (argv[i][0] != '-') {
             serial_dev = argv[i];
         }
@@ -389,6 +422,7 @@ int main(int argc, char **argv)
     cat_engine_set_rx_frame_cb(on_sim_cat_rx_frame, NULL);
     cat_engine_set_polling(s_serial_fd >= 0, 125);
     sim_amp_ws_init();
+    sim_amp_serial_init();
     amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
     amp_client_set_ws_close_cb(sim_amp_ws_force_close, NULL);
     amp_client_set_wake_cb(sim_amp_ws_wake_screen, NULL);
@@ -402,7 +436,7 @@ int main(int argc, char **argv)
     remote_link_apply_config(&btn_store_get_cfg()->remote, sim_now_ms());
     {
         const panel_cfg_t *cfg = btn_store_get_cfg();
-        sim_amp_ws_configure(false, cfg->amp.ip);
+        configure_amp_transport(false);
         sim_audio_init(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
         if (!s_headless) {
             sim_hid_sc60_init(on_sc60_phone_toggle);
@@ -443,6 +477,7 @@ int main(int argc, char **argv)
         }
 
         sim_amp_ws_poll(now_ms);
+        sim_amp_serial_poll(now_ms);
         if (!s_headless) {
             sim_hid_sc60_poll(now_ms);
         }
@@ -472,7 +507,7 @@ int main(int argc, char **argv)
                 cfg->remote.role = REMOTE_ROLE_SERVER;
             }
             bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online && (cfg->remote.role != REMOTE_ROLE_CLIENT);
-            sim_amp_ws_configure(local_amp, cfg->amp.ip);
+            configure_amp_transport(local_amp);
             remote_link_apply_config(&cfg->remote, now_ms);
             update_dvs_rx_mute(cat_engine_get_state());
             sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
@@ -482,12 +517,21 @@ int main(int argc, char **argv)
         }
 
         if (s_headless) {
-            if (s_serial_fd >= 0) {
+            int amp_fd = sim_amp_serial_get_fd();
+            if (s_serial_fd >= 0 || amp_fd >= 0) {
                 fd_set rfds;
                 FD_ZERO(&rfds);
-                FD_SET(s_serial_fd, &rfds);
+                int max_fd = -1;
+                if (s_serial_fd >= 0) {
+                    FD_SET(s_serial_fd, &rfds);
+                    if (s_serial_fd > max_fd) max_fd = s_serial_fd;
+                }
+                if (amp_fd >= 0) {
+                    FD_SET(amp_fd, &rfds);
+                    if (amp_fd > max_fd) max_fd = amp_fd;
+                }
                 struct timeval tv = { 0, 2000 }; /* Immediate serial RX wakeup, 2 ms cap */
-                (void)select(s_serial_fd + 1, &rfds, NULL, NULL, &tv);
+                (void)select(max_fd + 1, &rfds, NULL, NULL, &tv);
             } else {
                 usleep(2000);
             }
@@ -500,6 +544,7 @@ int main(int argc, char **argv)
 
     printf("\n[SIM] Shutting down cleanly...\n");
     fflush(stdout);
+    configure_amp_transport(false);
     remote_link_shutdown();
     sim_rtlsdr_shutdown();
     if (!s_headless) {

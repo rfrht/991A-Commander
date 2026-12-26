@@ -24,6 +24,7 @@ add_executable(ft991a_sim
     sim_main.c
     sim_http.c
     sim_amp_ws.c
+    sim_amp_serial.c
     sim_audio.c
     sim_hid_sc60.c
     sim_rtlsdr.c

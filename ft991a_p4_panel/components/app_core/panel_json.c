@@ -240,7 +240,10 @@ char *panel_json_serialize_state(bool include_rig_telemetry)
 
     cJSON *amp = cJSON_AddObjectToObject(root, "amp");
     cJSON_AddBoolToObject(amp, "enabled", cfg->amp.enabled);
+    cJSON_AddStringToObject(amp, "transport",
+                            (cfg->amp.transport == AMP_TRANSPORT_SERIAL) ? "serial" : "ws");
     cJSON_AddStringToObject(amp, "ip", cfg->amp.ip);
+    cJSON_AddStringToObject(amp, "serial_dev", cfg->amp.serial_dev);
     cJSON_AddStringToObject(amp, "cmd_on_operate", cfg->amp.cmd_on_operate);
     cJSON_AddStringToObject(amp, "cmd_on_standby", cfg->amp.cmd_on_standby);
 
@@ -393,7 +396,13 @@ bool panel_json_apply_config(const char *json_str)
     const cJSON *j_amp = cJSON_GetObjectItemCaseSensitive(root, "amp");
     if (cJSON_IsObject(j_amp)) {
         json_read_bool(j_amp, "enabled", &cfg->amp.enabled);
+        const cJSON *at = cJSON_GetObjectItemCaseSensitive(j_amp, "transport");
+        if (cJSON_IsString(at) && at->valuestring) {
+            cfg->amp.transport = (strcmp(at->valuestring, "serial") == 0)
+                                     ? AMP_TRANSPORT_SERIAL : AMP_TRANSPORT_WS;
+        }
         json_read_str(j_amp, "ip",             cfg->amp.ip,             sizeof(cfg->amp.ip));
+        json_read_str(j_amp, "serial_dev",     cfg->amp.serial_dev,     sizeof(cfg->amp.serial_dev));
         json_read_str(j_amp, "cmd_on_operate", cfg->amp.cmd_on_operate, sizeof(cfg->amp.cmd_on_operate));
         json_read_str(j_amp, "cmd_on_standby", cfg->amp.cmd_on_standby, sizeof(cfg->amp.cmd_on_standby));
     }

@@ -1177,12 +1177,14 @@ void ui_panel_tick(void)
             peak_dirty = true;
         }
 
-        bool     is_amp  = (s_ameter_active_scale == AMETER_SCALE_AMP);
-        bool     use_pep = (s_ameter_active_scale == AMETER_SCALE_PO || is_amp);
-        uint32_t hold_ms = is_amp ? AMETER_AMP_PEP_HOLD_MS
-                                  : (use_pep ? AMETER_PO_PEP_HOLD_MS : 0U);
-        float    env_dec = is_amp ? AMETER_AMP_PEP_DECAY_MS
-                                  : (use_pep ? AMETER_PO_PEP_DECAY_MS : 0.0f);
+        const amp_status_t *amp_st = amp_client_get_status();
+        bool     amp_fast = (amp_st && amp_st->fast_link);
+        bool     is_amp   = (s_ameter_active_scale == AMETER_SCALE_AMP);
+        bool     use_pep  = (s_ameter_active_scale == AMETER_SCALE_PO || is_amp);
+        uint32_t hold_ms  = (is_amp && !amp_fast) ? AMETER_AMP_PEP_HOLD_MS
+                                                  : (use_pep ? AMETER_PO_PEP_HOLD_MS : 0U);
+        float    env_dec  = (is_amp && !amp_fast) ? AMETER_AMP_PEP_DECAY_MS
+                                                  : (use_pep ? AMETER_PO_PEP_DECAY_MS : 0.0f);
         float    tau_atk = use_pep ? AMETER_PO_ATK_MS : 45.0f;
         float    tau_dec = use_pep ? AMETER_PO_DEC_MS : 140.0f;
 
@@ -1192,7 +1194,6 @@ void ui_panel_tick(void)
             ameter_update_needle_geom(false, peak_dirty);
         }
         if (is_amp) {
-            const amp_status_t *amp_st = amp_client_get_status();
             bool amp_high = (amp_st && amp_st->power_level != 0U);
             ameter_render_amp_val_label(s_ameter_amp_txt_raw_w, amp_high, now_ms);
         }
@@ -3028,7 +3029,8 @@ static void ameter_update_ui(const cat_rig_state_t *st)
             s_ameter_peak_raw = s_ameter_amp_peak_raw;
             ameter_update_needle_geom(false, true);
         }
-        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms, AMETER_AMP_PEP_HOLD_MS);
+        meter_phys_kick(&s_ameter_phys, (float)kick_raw, now_ms,
+                        amp_st->fast_link ? AMETER_PO_PEP_HOLD_MS : AMETER_AMP_PEP_HOLD_MS);
         ameter_render_amp_val_label(kick_w, amp_high, now_ms);
         return;
     }
@@ -7483,6 +7485,18 @@ static void tx_bars_reset(uint32_t now_ms)
     dual_amp_led_render();
 }
 
+static inline uint32_t amp_ui_po_hold_ms(void)
+{
+    const amp_status_t *a = amp_client_get_status();
+    return (a && a->fast_link) ? AM_PO_HOLD_MS : AM_AMP_PO_HOLD_MS;
+}
+
+static inline uint32_t amp_ui_in_hold_ms(void)
+{
+    const amp_status_t *a = amp_client_get_status();
+    return (a && a->fast_link) ? AM_IN_HOLD_MS : AM_AMP_IN_HOLD_MS;
+}
+
 static void tx_bars_tick(uint32_t now_ms)
 {
     const cat_rig_state_t *rig_st = cat_engine_get_state();
@@ -7516,7 +7530,7 @@ static void tx_bars_tick(uint32_t now_ms)
 
     /* Dual-Stack Right Column (Linear Amp) */
     if (s_tx_dual_cont && !lv_obj_has_flag(s_tx_dual_cont, LV_OBJ_FLAG_HIDDEN)) {
-        led_bar_phys_step(&s_tx_amp_po, now_ms, dt, AM_AMP_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+        led_bar_phys_step(&s_tx_amp_po, now_ms, dt, amp_ui_po_hold_ms(), AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
         led_bar_phys_step_peak(&s_tx_amp_po, s_tx_amp_po.disp, now_ms, dt, 0.5f);
 
         led_bar_phys_step(&s_tx_amp_swr, now_ms, dt,
@@ -7847,7 +7861,7 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
     }
     s_am_last_hw_pk_x10 = st->out_fwd_peak_x10;
 
-    led_bar_phys_kick(&s_am_po, out_w_f, kick_w_f, AM_AMP_PO_HOLD_MS, now_ms);
+    led_bar_phys_kick(&s_am_po, out_w_f, kick_w_f, amp_ui_po_hold_ms(), now_ms);
 
     uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
     if (st->out_fwd_x10 > 0U) {
@@ -7859,7 +7873,7 @@ static void amp_mon_update_rf(const amp_status_t *st, uint32_t now_ms)
     }
 
     float in_w_f = (float)st->in_fwd_x10 * 0.1f;
-    led_bar_phys_kick(&s_am_in, in_w_f, in_w_f, AM_AMP_IN_HOLD_MS, now_ms);
+    led_bar_phys_kick(&s_am_in, in_w_f, in_w_f, amp_ui_in_hold_ms(), now_ms);
 
     s_am_txt_po_raw  = out_w;
     s_am_txt_swr_raw = (st->out_fwd_x10 > 0U) ? swr : 100U;
@@ -7879,7 +7893,7 @@ static void amp_mon_tick(uint32_t now_ms)
     float dt = (float)dt_ms;
 
     /* 1. AMP OUTPUT */
-    led_bar_phys_step(&s_am_po, now_ms, dt, AM_AMP_PO_HOLD_MS, AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
+    led_bar_phys_step(&s_am_po, now_ms, dt, amp_ui_po_hold_ms(), AM_PO_ATK_MS, AM_PO_DEC_MS, 0.5f);
     led_bar_phys_step_peak(&s_am_po, s_am_po.disp, now_ms, dt, 0.5f);
 
     /* 2. AMP SWR */
@@ -7891,7 +7905,7 @@ static void amp_mon_tick(uint32_t now_ms)
     led_bar_phys_step_peak(&s_am_swr, s_am_swr_has_rf ? s_am_swr.disp : 100.0f, now_ms, dt, 0.4f);
 
     /* 3. INPUT POWER */
-    led_bar_phys_step(&s_am_in, now_ms, dt, AM_AMP_IN_HOLD_MS, AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
+    led_bar_phys_step(&s_am_in, now_ms, dt, amp_ui_in_hold_ms(), AM_IN_ATK_MS, AM_IN_DEC_MS, 0.12f);
     led_bar_phys_step_peak(&s_am_in, s_am_in.disp, now_ms, dt, 0.12f);
 
     /* 4. IDD CURRENT */
@@ -8307,7 +8321,7 @@ void ui_panel_update_amp_state(const amp_status_t *st)
             }
             s_amp_last_hw_pk_x10 = st->out_fwd_peak_x10;
 
-            led_bar_phys_kick(&s_tx_amp_po, out_w_f, kick_w_f, AM_AMP_PO_HOLD_MS, now_ms);
+            led_bar_phys_kick(&s_tx_amp_po, out_w_f, kick_w_f, amp_ui_po_hold_ms(), now_ms);
 
             uint16_t swr = (st->swr_x100 < 100U) ? 100U : st->swr_x100;
             if (st->out_fwd_x10 > 0U) {

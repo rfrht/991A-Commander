@@ -73,11 +73,18 @@ typedef struct {
     char cmd_off[BTN_CMD_MAX];
 } panel_pwr_cfg_t;
 
+typedef enum {
+    AMP_TRANSPORT_WS     = 0,
+    AMP_TRANSPORT_SERIAL = 1
+} amp_transport_t;
+
 typedef struct {
-    bool enabled;
-    char ip[40];
-    char cmd_on_operate[64];
-    char cmd_on_standby[64];
+    bool            enabled;
+    amp_transport_t transport;
+    char            ip[40];
+    char            serial_dev[128];
+    char            cmd_on_operate[64];
+    char            cmd_on_standby[64];
 } panel_amp_cfg_t;
 
 typedef struct {

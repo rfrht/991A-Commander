@@ -289,6 +289,7 @@ static struct {
     uint8_t            last_amp_sent_pwr;
     bool               last_amp_sent_flash;
     bool               last_amp_sent_ws_conn;
+    bool               last_amp_sent_fast_link;
     uint8_t            last_amp_sent_fault;
     uint8_t            last_amp_sent_block;
     uint16_t           last_amp_sent_fval;
@@ -781,8 +782,9 @@ static void srv_refresh_status(void)
         s_rl.last_amp_sent_state   = -1;
         s_rl.last_amp_sent_pwr     = 255U;
         s_rl.last_amp_sent_flash   = false;
-        s_rl.last_amp_sent_ws_conn = false;
-        s_rl.last_amp_sent_fault   = 0U;
+        s_rl.last_amp_sent_ws_conn   = false;
+        s_rl.last_amp_sent_fast_link = false;
+        s_rl.last_amp_sent_fault     = 0U;
         s_rl.last_amp_sent_block   = 0U;
         s_rl.last_amp_sent_fval    = 0U;
         s_rl.amp_state_dirty       = false;
@@ -1145,7 +1147,8 @@ static void pack_amp_state(const amp_status_t *st, uint8_t out[RL_AMP_WIRE_SZ])
     out[0] = (uint8_t)st->state;
     out[1] = (uint8_t)((st->ws_connected ? 1U : 0U) |
                        (st->disconnect_flash_active ? 2U : 0U) |
-                       (st->disconnect_flash_on ? 4U : 0U));
+                       (st->disconnect_flash_on ? 4U : 0U) |
+                       (st->fast_link ? 8U : 0U));
     out[2] = st->power_level;
     out[3] = st->fan_pct;
     wire_wr_u16(out + 4,  (uint16_t)st->temp_c_x10);
@@ -1168,6 +1171,7 @@ static void unpack_amp_state(const uint8_t in[RL_AMP_WIRE_SZ], amp_status_t *st)
     st->ws_connected            = (in[1] & 1U) != 0U;
     st->disconnect_flash_active = (in[1] & 2U) != 0U;
     st->disconnect_flash_on     = (in[1] & 4U) != 0U;
+    st->fast_link               = (in[1] & 8U) != 0U;
     st->power_level             = in[2];
     st->fan_pct                 = in[3];
     st->temp_c_x10              = wire_rd_i16(in + 4);
@@ -1540,8 +1544,9 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
             s_rl.last_amp_sent_state   = (int)ast->state;
             s_rl.last_amp_sent_pwr     = ast->power_level;
             s_rl.last_amp_sent_flash   = ast->disconnect_flash_on;
-            s_rl.last_amp_sent_ws_conn = ast->ws_connected;
-            s_rl.last_amp_sent_fault   = ast->fault_type;
+            s_rl.last_amp_sent_ws_conn   = ast->ws_connected;
+            s_rl.last_amp_sent_fast_link = ast->fast_link;
+            s_rl.last_amp_sent_fault     = ast->fault_type;
             s_rl.last_amp_sent_block   = ast->block_reason;
             s_rl.last_amp_sent_fval    = ast->fault_val_x10;
             s_rl.last_amp_state_tx_ms  = now_ms;
@@ -2586,8 +2591,9 @@ static void srv_broadcast_amp_state_tcp(const amp_status_t *st, uint32_t now_ms)
         s_rl.last_amp_sent_state   = (int)st->state;
         s_rl.last_amp_sent_pwr     = st->power_level;
         s_rl.last_amp_sent_flash   = st->disconnect_flash_on;
-        s_rl.last_amp_sent_ws_conn = st->ws_connected;
-        s_rl.last_amp_sent_fault   = st->fault_type;
+        s_rl.last_amp_sent_ws_conn   = st->ws_connected;
+        s_rl.last_amp_sent_fast_link = st->fast_link;
+        s_rl.last_amp_sent_fault     = st->fault_type;
         s_rl.last_amp_sent_block   = st->block_reason;
         s_rl.last_amp_sent_fval    = st->fault_val_x10;
     }
@@ -2642,6 +2648,7 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
                   (st->power_level != s_rl.last_amp_sent_pwr) ||
                   (st->disconnect_flash_on != s_rl.last_amp_sent_flash) ||
                   (st->ws_connected != s_rl.last_amp_sent_ws_conn) ||
+                  (st->fast_link != s_rl.last_amp_sent_fast_link) ||
                   (st->fault_type != s_rl.last_amp_sent_fault) ||
                   (st->block_reason != s_rl.last_amp_sent_block) ||
                   (st->fault_val_x10 != s_rl.last_amp_sent_fval);

@@ -27,26 +27,49 @@
 #define SL_CMD_PWR_LVL_TOGGLE 7U
 #define SL_CMD_POWER_OFF      11U
 
-#define AMP_SILENCE_TIMEOUT_MS 20000U
-#define AMP_GRACE_TIMEOUT_MS   20000U
-#define AMP_GRACE_AFTER_WD_MS  10000U
-#define AMP_RF_STALE_MS        3000U
-#define AMP_BOOT_RETRY_MS      2500U
-#define AMP_WAIT_SYNC_INIT_MS   600U
-#define AMP_WAIT_SYNC_FAST_MS   1500U
-#define AMP_WAIT_SYNC_SLOW_MS   3000U
-#define AMP_WAIT_SYNC_FAST_MAX  4U
-#define AMP_WAKE_SYNC_INIT_MS   800U
-#define AMP_WAKE_SYNC_PSU_MS    300U
-#define AMP_WAKE_SYNC_PERIOD_MS 1500U
-#define AMP_WAKE_SYNC_WINDOW_MS 15000U
-#define AMP_WAKE_PSU_LOW_X10    150U /* < 15.0 V confirms 48V bus discharged */
-#define AMP_WAKE_PSU_VOLTS_X10  250U /* >= 25.0 V confirms 48V PSU energized */
-#define AMP_FAULT_SYNC_MS       3000U
-#define SL_STREAM_INTERVAL_MS  100U
-#define AMP_REMOTE_RF_FRESH_MS 350U
-#define AMP_FLASH_PERIOD_MS    250U
-#define AMP_FLASH_HALF_CYCLES  4U  /* 2 full red/white flashes */
+/* Safe Wi-Fi WebSocket profile */
+#define AMP_SILENCE_WS_MS          20000U
+#define AMP_GRACE_WS_MS            20000U
+#define AMP_GRACE_AFTER_WD_WS_MS   10000U
+#define AMP_RF_STALE_WS_MS         3000U
+#define AMP_BOOT_RETRY_WS_MS       2500U
+#define AMP_WAIT_SYNC_INIT_WS_MS   600U
+#define AMP_WAIT_SYNC_FAST_WS_MS   1500U
+#define AMP_WAIT_SYNC_SLOW_WS_MS   3000U
+#define AMP_WAKE_SYNC_INIT_WS_MS   800U
+#define AMP_WAKE_SYNC_PSU_WS_MS    300U
+#define AMP_WAKE_SYNC_PER_WS_MS    1500U
+#define AMP_FAULT_SYNC_WS_MS       3000U
+#define SL_STREAM_INTERVAL_WS_MS   100U
+#define AMP_REMOTE_RF_FRESH_WS_MS  350U
+
+/* Aggressive USB Serial (115200 8N1) profile */
+#define AMP_SER_MAGIC_LEN          11U
+#define AMP_SER_HS_RETRY_MS        350U
+#define AMP_SER_STARTUP_FAIL_MS    3500U
+#define AMP_SER_KEEPALIVE_MS       2000U
+#define AMP_SER_TX_EXPIRE_MS       14000U /* Re-handshake before 15 s CAT revert */
+#define AMP_SER_RX_REHS_MS         4500U  /* Idle controller emits KA every ~3.0 s */
+#define AMP_SILENCE_SER_MS         7500U
+#define AMP_GRACE_SER_MS           3000U
+#define AMP_RF_STALE_SER_MS        800U
+#define AMP_BOOT_RETRY_SER_MS      500U
+#define AMP_WAIT_SYNC_INIT_SER_MS  350U
+#define AMP_WAIT_SYNC_FAST_SER_MS  700U
+#define AMP_WAIT_SYNC_SLOW_SER_MS  1500U
+#define AMP_WAKE_SYNC_INIT_SER_MS  500U
+#define AMP_WAKE_SYNC_PSU_SER_MS   250U
+#define AMP_WAKE_SYNC_PER_SER_MS   1000U
+#define AMP_FAULT_SYNC_SER_MS      1500U
+#define SL_STREAM_INTERVAL_SER_MS  20U
+#define AMP_REMOTE_RF_FRESH_SER_MS 250U
+
+#define AMP_WAIT_SYNC_FAST_MAX     4U
+#define AMP_WAKE_SYNC_WINDOW_MS    15000U
+#define AMP_WAKE_PSU_LOW_X10       150U /* < 15.0 V confirms 48V bus discharged */
+#define AMP_WAKE_PSU_VOLTS_X10     250U /* >= 25.0 V confirms 48V PSU energized */
+#define AMP_FLASH_PERIOD_MS        250U
+#define AMP_FLASH_HALF_CYCLES      4U  /* 2 full red/white flashes */
 
 typedef enum {
     AMP_PWR_LIM_UNKNOWN = 0, /* Startup / fresh rig-online session */
@@ -66,13 +89,20 @@ static struct {
     amp_state_cb_t    state_cb;
     void             *cb_ctx;
 
+    amp_link_mode_t   link_mode;
     uint16_t          tx_seq;
     uint32_t          cmd_id;
     uint32_t          last_now_ms;
     uint32_t          last_rx_ms;
+    uint32_t          last_tx_ms;
     uint32_t          last_rf_rx_ms;
     uint32_t          last_boot_tx_ms;
     bool              ws_open;
+    bool              serial_hs_active;
+    bool              serial_startup_fail_notified;
+    uint32_t          serial_hs_started_ms;
+    uint32_t          serial_hs_last_ms;
+    uint32_t          serial_ka_last_ms;
     bool              grace_active;
     uint32_t          grace_until_ms;
     bool              closing_from_watchdog;
@@ -150,11 +180,75 @@ static void notify_amp_state(void)
     }
 }
 
-static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
+static inline bool amp_is_serial(void)
 {
-    if (!s_amp.ws_send || !s_amp.ws_open) return false;
+    return (s_amp.link_mode == AMP_LINK_SERIAL);
+}
 
-    uint8_t frame[SL_HDR_SIZE + 8U + SL_CRC_SIZE];
+static inline uint16_t amp_stream_interval_ms(void)
+{
+    return amp_is_serial() ? SL_STREAM_INTERVAL_SER_MS : SL_STREAM_INTERVAL_WS_MS;
+}
+
+static inline uint32_t amp_silence_timeout_ms(void)
+{
+    return amp_is_serial() ? AMP_SILENCE_SER_MS : AMP_SILENCE_WS_MS;
+}
+
+static inline uint32_t amp_grace_timeout_ms(bool from_wd)
+{
+    if (amp_is_serial()) return AMP_GRACE_SER_MS;
+    return from_wd ? AMP_GRACE_AFTER_WD_WS_MS : AMP_GRACE_WS_MS;
+}
+
+static inline uint32_t amp_rf_stale_ms(void)
+{
+    return (amp_is_serial() || s_amp.st.fast_link) ? AMP_RF_STALE_SER_MS : AMP_RF_STALE_WS_MS;
+}
+
+static inline uint32_t amp_boot_retry_ms(void)
+{
+    return amp_is_serial() ? AMP_BOOT_RETRY_SER_MS : AMP_BOOT_RETRY_WS_MS;
+}
+
+static inline uint32_t amp_wait_sync_init_ms(void)
+{
+    return amp_is_serial() ? AMP_WAIT_SYNC_INIT_SER_MS : AMP_WAIT_SYNC_INIT_WS_MS;
+}
+
+static inline uint32_t amp_wait_sync_fast_ms(void)
+{
+    return amp_is_serial() ? AMP_WAIT_SYNC_FAST_SER_MS : AMP_WAIT_SYNC_FAST_WS_MS;
+}
+
+static inline uint32_t amp_wait_sync_slow_ms(void)
+{
+    return amp_is_serial() ? AMP_WAIT_SYNC_SLOW_SER_MS : AMP_WAIT_SYNC_SLOW_WS_MS;
+}
+
+static inline uint32_t amp_wake_sync_init_ms(void)
+{
+    return amp_is_serial() ? AMP_WAKE_SYNC_INIT_SER_MS : AMP_WAKE_SYNC_INIT_WS_MS;
+}
+
+static inline uint32_t amp_wake_sync_psu_ms(void)
+{
+    return amp_is_serial() ? AMP_WAKE_SYNC_PSU_SER_MS : AMP_WAKE_SYNC_PSU_WS_MS;
+}
+
+static inline uint32_t amp_wake_sync_per_ms(void)
+{
+    return amp_is_serial() ? AMP_WAKE_SYNC_PER_SER_MS : AMP_WAKE_SYNC_PER_WS_MS;
+}
+
+static inline uint32_t amp_fault_sync_ms(void)
+{
+    return amp_is_serial() ? AMP_FAULT_SYNC_SER_MS : AMP_FAULT_SYNC_WS_MS;
+}
+
+static void encode_sl_command(uint8_t frame[SL_HDR_SIZE + 8U + SL_CRC_SIZE],
+                              uint8_t cmd, uint8_t flags, uint16_t val)
+{
     frame[0] = SL_MAGIC0;
     frame[1] = SL_MAGIC1;
     frame[2] = SL_VERSION;
@@ -169,8 +263,58 @@ static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
 
     uint16_t crc = sl_crc16(frame, SL_HDR_SIZE + 8U);
     wire_wr_u16(frame + 16, crc);
+}
 
-    return (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0);
+static bool send_sl_command(uint8_t cmd, uint8_t flags, uint16_t val)
+{
+    if (!s_amp.ws_send || !s_amp.ws_open) return false;
+
+    uint8_t frame[SL_HDR_SIZE + 8U + SL_CRC_SIZE];
+    encode_sl_command(frame, cmd, flags, val);
+    if (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0) {
+        s_amp.last_tx_ms = s_amp.last_now_ms;
+        s_amp.serial_ka_last_ms = s_amp.last_now_ms;
+        return true;
+    }
+    return false;
+}
+
+static bool send_sl_keepalive(void)
+{
+    if (!s_amp.ws_send || !s_amp.ws_open) return false;
+
+    uint8_t frame[SL_HDR_SIZE + SL_CRC_SIZE];
+    frame[0] = SL_MAGIC0;
+    frame[1] = SL_MAGIC1;
+    frame[2] = SL_VERSION;
+    frame[3] = SL_MSG_KEEP_ALIVE;
+    wire_wr_u16(frame + 4, ++s_amp.tx_seq);
+    wire_wr_u16(frame + 6, 0U);
+    uint16_t crc = sl_crc16(frame, SL_HDR_SIZE);
+    wire_wr_u16(frame + 8, crc);
+
+    if (s_amp.ws_send(frame, sizeof(frame), s_amp.ws_ctx) == 0) {
+        s_amp.last_tx_ms = s_amp.last_now_ms;
+        return true;
+    }
+    return false;
+}
+
+static bool send_serial_handshake(void)
+{
+    if (!s_amp.ws_send || !s_amp.ws_open) return false;
+
+    static const uint8_t k_ser_magic[AMP_SER_MAGIC_LEN] = {
+        0x00U, 'S', 'L', 'C', 'O', 'N', 'S', 'O', 'L', 'E', 0xFFU
+    };
+    uint8_t pkt[AMP_SER_MAGIC_LEN + SL_HDR_SIZE + 8U + SL_CRC_SIZE];
+    memcpy(pkt, k_ser_magic, AMP_SER_MAGIC_LEN);
+    encode_sl_command(pkt + AMP_SER_MAGIC_LEN, SL_CMD_SNAPSHOT_REQ, 0, 0);
+    if (s_amp.ws_send(pkt, sizeof(pkt), s_amp.ws_ctx) == 0) {
+        s_amp.last_tx_ms = s_amp.last_now_ms;
+        return true;
+    }
+    return false;
 }
 
 static amp_pwr_lim_t amp_desired_power_limit(const amp_status_t *st)
@@ -236,7 +380,7 @@ static void apply_op_state(amp_op_state_t next, uint32_t now_ms, bool sync_pwr)
 
     if (next == AMP_STATE_WAIT) {
         s_amp.wait_sync_active  = true;
-        s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+        s_amp.wait_sync_next_ms = now_ms + amp_wait_sync_init_ms();
         s_amp.wait_sync_retries = 0;
     } else {
         s_amp.wait_sync_active  = false;
@@ -315,11 +459,35 @@ void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx)
     s_amp.cb_ctx = cb_ctx;
 }
 
+void amp_client_set_transport(amp_link_mode_t mode,
+                              amp_ws_send_fn_t send_fn, void *send_ctx,
+                              amp_ws_close_fn_t close_fn, void *close_ctx,
+                              amp_wake_fn_t wake_fn, void *wake_ctx)
+{
+    bool fast = (mode == AMP_LINK_SERIAL);
+    bool fast_changed = (!s_amp.remote_client_mode && s_amp.st.fast_link != fast);
+    s_amp.link_mode    = mode;
+    s_amp.ws_send      = send_fn;
+    s_amp.ws_ctx       = send_ctx;
+    s_amp.ws_close     = close_fn;
+    s_amp.ws_close_ctx = close_ctx;
+    s_amp.wake_cb      = wake_fn;
+    s_amp.wake_ctx     = wake_ctx;
+    if (!s_amp.remote_client_mode) {
+        s_amp.st.fast_link = fast;
+        if (fast_changed) {
+            s_amp.st.state_seq++;
+            notify_amp_state();
+        }
+    }
+}
+
 void amp_client_on_ws_open(uint32_t now_ms)
 {
     s_amp.ws_open = true;
     s_amp.last_now_ms = now_ms;
     s_amp.last_rx_ms = now_ms;
+    s_amp.last_tx_ms = now_ms;
     s_amp.last_boot_tx_ms = now_ms;
     s_amp.wake_guard_active = false;
     s_amp.tx_seq = 0;
@@ -338,14 +506,26 @@ void amp_client_on_ws_open(uint32_t now_ms)
     s_amp.wake_sync_active = false;
     s_amp.wake_psu_sync_armed = false;
     s_amp.fault_sync_next_ms = 0U;
+    s_amp.serial_hs_active = false;
+    s_amp.serial_startup_fail_notified = false;
+    s_amp.st.fast_link = amp_is_serial();
 
-    if (!s_amp.grace_active) {
-        s_amp.st.ws_connected = true;
+    if (amp_is_serial()) {
+        /* Keep ws_connected=false until first valid ControlLink frame confirms live amp */
+        s_amp.serial_hs_active     = true;
+        s_amp.serial_hs_started_ms = now_ms;
+        s_amp.serial_hs_last_ms    = now_ms;
+        s_amp.serial_ka_last_ms    = now_ms;
+        (void)send_serial_handshake();
+    } else {
+        if (!s_amp.grace_active) {
+            s_amp.st.ws_connected = true;
+        }
+        /* During reconnect grace, keep ws_connected=false & applied_pwr_lim intact until first valid frame */
+
+        /* Staged Web UI bootstrap: snapshot -> (on SETUP) settings -> (on SETTINGS) stream */
+        send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
     }
-    /* During reconnect grace, keep ws_connected=false & applied_pwr_lim intact until first valid frame */
-
-    /* Staged Web UI bootstrap: snapshot -> (on SETUP) settings -> (on SETTINGS) stream */
-    send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
     notify_amp_state();
 }
 
@@ -355,11 +535,12 @@ void amp_client_on_ws_close(uint32_t now_ms)
     bool was_open = s_amp.ws_open;
     bool was_conn = s_amp.st.ws_connected;
     s_amp.ws_open = false;
+    s_amp.serial_hs_active = false;
     s_amp.st.ws_connected = false;
     if (s_amp.st.state != AMP_STATE_OFFLINE) {
         /* Enter reconnect holdover grace without dropping state or touching power limits */
         if (!s_amp.grace_active) {
-            uint32_t dur = s_amp.closing_from_watchdog ? AMP_GRACE_AFTER_WD_MS : AMP_GRACE_TIMEOUT_MS;
+            uint32_t dur = amp_grace_timeout_ms(s_amp.closing_from_watchdog);
             s_amp.grace_active = true;
             s_amp.grace_until_ms = now_ms + dur;
         }
@@ -390,6 +571,8 @@ void amp_client_on_ws_close_quiet(uint32_t now_ms)
 {
     s_amp.last_now_ms = now_ms;
     s_amp.ws_open = false;
+    s_amp.serial_hs_active = false;
+    s_amp.serial_startup_fail_notified = false;
     s_amp.grace_active = false;
     s_amp.closing_from_watchdog = false;
     s_amp.wake_guard_active = false;
@@ -463,6 +646,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
     s_amp.ws_open = true;
     s_amp.grace_active = false;
     s_amp.st.ws_connected = true;
+    s_amp.st.fast_link = amp_is_serial();
     s_amp.last_now_ms = now_ms;
     s_amp.last_rx_ms = now_ms;
     const uint8_t *pl = data + SL_HDR_SIZE;
@@ -476,6 +660,10 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         if (recovered) notify_amp_state();
     } else if (type == SL_MSG_SETUP) {
         s_amp.setup_received = true;
+        if (s_amp.serial_hs_active) {
+            s_amp.serial_hs_active = false;
+            s_amp.serial_ka_last_ms = now_ms;
+        }
         if (!s_amp.settings_requested) {
             s_amp.settings_requested = true;
             s_amp.last_boot_tx_ms = now_ms;
@@ -486,7 +674,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         s_amp.settings_received = true;
         if (!s_amp.stream_configured) {
             s_amp.stream_configured = true;
-            send_sl_command(SL_CMD_STREAM_CFG, 1, SL_STREAM_INTERVAL_MS);
+            send_sl_command(SL_CMD_STREAM_CFG, 1, amp_stream_interval_ms());
         }
         uint16_t flags = wire_rd_u16(pl);
         bool bypass = ((flags & 0x0001U) != 0U);
@@ -509,7 +697,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
             next = AMP_STATE_OPERATE;
             if (!s_amp.wait_sync_active) {
                 s_amp.wait_sync_active  = true;
-                s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_FAST_MS;
+                s_amp.wait_sync_next_ms = now_ms + amp_wait_sync_fast_ms();
                 s_amp.wait_sync_retries = 0;
             }
         } else {
@@ -524,7 +712,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
         }
         if (next == AMP_STATE_WAIT && !s_amp.wait_sync_active) {
             s_amp.wait_sync_active  = true;
-            s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+            s_amp.wait_sync_next_ms = now_ms + amp_wait_sync_init_ms();
             s_amp.wait_sync_retries = 0;
         }
         if (next == prev && (recovered || pwr_changed)) notify_amp_state();
@@ -568,7 +756,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                            (s_amp.quiescent_psu_low || new_v >= (uint16_t)(prev_v + 20U))) {
                     s_amp.wake_psu_sync_armed = true;
                     s_amp.wake_sync_active    = true;
-                    s_amp.wake_sync_next_ms   = now_ms + AMP_WAKE_SYNC_PSU_MS;
+                    s_amp.wake_sync_next_ms   = now_ms + amp_wake_sync_psu_ms();
                     s_amp.wake_sync_until_ms  = now_ms + AMP_WAKE_SYNC_WINDOW_MS;
                 }
             }
@@ -613,7 +801,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                 s_amp.wait_sync_retries = 0;
             } else if (!s_amp.wait_sync_active) {
                 s_amp.wait_sync_active  = true;
-                s_amp.wait_sync_next_ms = now_ms + AMP_WAIT_SYNC_INIT_MS;
+                s_amp.wait_sync_next_ms = now_ms + amp_wait_sync_init_ms();
                 s_amp.wait_sync_retries = 0;
             }
         }
@@ -633,7 +821,7 @@ void amp_client_on_ws_frame(const uint8_t *data, size_t len, uint32_t now_ms)
                     s_amp.st.fault_val_x10 = fval;
                     changed = true;
                     if (ftype != AMP_FAULT_NONE) {
-                        uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+                        uint32_t next_ms = now_ms + amp_fault_sync_ms();
                         s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
                         printf("[AMP] Protection fault=%u val=%u.%u\n",
                                (unsigned)ftype, (unsigned)(fval / 10U), (unsigned)(fval % 10U));
@@ -669,10 +857,11 @@ void amp_client_tick(uint32_t now_ms)
     }
     if (s_amp.remote_client_mode) {
         if (amp_has_any_rf(&s_amp.st)) {
+            uint32_t fresh_ms = s_amp.st.fast_link ? AMP_REMOTE_RF_FRESH_SER_MS : AMP_REMOTE_RF_FRESH_WS_MS;
             bool tcp_zero_due = s_amp.remote_tcp_zero_pending &&
                                 (s_amp.remote_fast_rf_ms == 0U ||
-                                 (now_ms - s_amp.remote_fast_rf_ms) >= AMP_REMOTE_RF_FRESH_MS);
-            bool rf_stale = ((now_ms - s_amp.last_rf_rx_ms) >= AMP_RF_STALE_MS);
+                                 (now_ms - s_amp.remote_fast_rf_ms) >= fresh_ms);
+            bool rf_stale = ((now_ms - s_amp.last_rf_rx_ms) >= amp_rf_stale_ms());
             if (tcp_zero_due || rf_stale) {
                 s_amp.remote_tcp_zero_pending = false;
                 amp_zero_rf_fields();
@@ -684,9 +873,39 @@ void amp_client_tick(uint32_t now_ms)
         return;
     }
 
-    /* Retry initial ControlLink bootstrap if a request/reply was lost on Wi-Fi */
-    if (s_amp.ws_open && !s_amp.stream_configured &&
-        (now_ms - s_amp.last_boot_tx_ms) >= AMP_BOOT_RETRY_MS) {
+    /* Serial session lifecycle: 350 ms magic+Snapshot until SETUP, then 2 s KeepAlive */
+    if (amp_is_serial() && s_amp.ws_open) {
+        if (s_amp.serial_hs_active) {
+            if ((now_ms - s_amp.serial_hs_last_ms) >= AMP_SER_HS_RETRY_MS) {
+                s_amp.serial_hs_last_ms = now_ms;
+                (void)send_serial_handshake();
+            }
+            if (!s_amp.serial_startup_fail_notified &&
+                s_amp.applied_pwr_lim == AMP_PWR_LIM_UNKNOWN &&
+                (now_ms - s_amp.serial_hs_started_ms) >= AMP_SER_STARTUP_FAIL_MS) {
+                s_amp.serial_startup_fail_notified = true;
+                amp_client_on_ws_connect_fail(now_ms);
+            }
+        } else if ((now_ms - s_amp.last_tx_ms) >= AMP_SER_TX_EXPIRE_MS ||
+                   (now_ms - s_amp.last_rx_ms) >= AMP_SER_RX_REHS_MS) {
+            /* Session expired (>=14 s TX idle before 15 s CAT revert) or controller went silent */
+            s_amp.serial_hs_active     = true;
+            s_amp.serial_hs_started_ms = now_ms;
+            s_amp.serial_hs_last_ms    = now_ms;
+            s_amp.setup_received       = false;
+            s_amp.settings_requested   = false;
+            s_amp.settings_received    = false;
+            s_amp.stream_configured    = false;
+            (void)send_serial_handshake();
+        } else if ((now_ms - s_amp.serial_ka_last_ms) >= AMP_SER_KEEPALIVE_MS) {
+            s_amp.serial_ka_last_ms = now_ms;
+            (void)send_sl_keepalive();
+        }
+    }
+
+    /* Retry initial ControlLink bootstrap if a request/reply was lost */
+    if (s_amp.ws_open && !s_amp.stream_configured && !s_amp.serial_hs_active &&
+        (now_ms - s_amp.last_boot_tx_ms) >= amp_boot_retry_ms()) {
         s_amp.last_boot_tx_ms = now_ms;
         if (!s_amp.setup_received) {
             send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
@@ -706,8 +925,8 @@ void amp_client_tick(uint32_t now_ms)
             }
         }
         uint32_t next_delay = (s_amp.wait_sync_retries > AMP_WAIT_SYNC_FAST_MAX)
-                                  ? AMP_WAIT_SYNC_SLOW_MS
-                                  : AMP_WAIT_SYNC_FAST_MS;
+                                  ? amp_wait_sync_slow_ms()
+                                  : amp_wait_sync_fast_ms();
         s_amp.wait_sync_next_ms = now_ms + next_delay;
     }
 
@@ -719,7 +938,7 @@ void amp_client_tick(uint32_t now_ms)
         } else if (s_amp.stream_configured &&
                    (int32_t)(now_ms - s_amp.wake_sync_next_ms) >= 0) {
             (void)send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
-            s_amp.wake_sync_next_ms = now_ms + AMP_WAKE_SYNC_PERIOD_MS;
+            s_amp.wake_sync_next_ms = now_ms + amp_wake_sync_per_ms();
         }
     }
 
@@ -727,16 +946,18 @@ void amp_client_tick(uint32_t now_ms)
     if (s_amp.ws_open && s_amp.stream_configured &&
         s_amp.st.fault_type != AMP_FAULT_NONE) {
         if (s_amp.fault_sync_next_ms == 0U) {
-            uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+            uint32_t next_ms = now_ms + amp_fault_sync_ms();
             s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
         } else if ((int32_t)(now_ms - s_amp.fault_sync_next_ms) >= 0) {
             (void)send_sl_command(SL_CMD_SNAPSHOT_REQ, 0, 0);
-            uint32_t next_ms = now_ms + AMP_FAULT_SYNC_MS;
+            uint32_t next_ms = now_ms + amp_fault_sync_ms();
             s_amp.fault_sync_next_ms = (next_ms == 0U) ? 1U : next_ms;
         }
     }
 
-    if (s_amp.ws_open && (now_ms - s_amp.last_rx_ms) > AMP_SILENCE_TIMEOUT_MS) {
+    if (s_amp.ws_open &&
+        (!amp_is_serial() || s_amp.st.ws_connected || s_amp.st.state != AMP_STATE_OFFLINE) &&
+        (now_ms - s_amp.last_rx_ms) > amp_silence_timeout_ms()) {
         s_amp.closing_from_watchdog = true;
         if (s_amp.ws_close) {
             s_amp.ws_close(s_amp.ws_close_ctx);
@@ -746,9 +967,9 @@ void amp_client_tick(uint32_t now_ms)
         s_amp.closing_from_watchdog = false;
     }
 
-    /* Zero stale RF watts if RF telemetry pauses during a Wi-Fi fade or reconnect */
+    /* Zero stale RF watts if RF telemetry pauses during a link fade or reconnect */
     if (amp_has_any_rf(&s_amp.st) &&
-        (!s_amp.ws_open || (now_ms - s_amp.last_rf_rx_ms) >= AMP_RF_STALE_MS)) {
+        (!s_amp.ws_open || (now_ms - s_amp.last_rf_rx_ms) >= amp_rf_stale_ms())) {
         amp_zero_rf_fields();
         notify_amp_state();
     }
@@ -792,7 +1013,13 @@ bool amp_client_toggle_bypass(void)
         }
         if (s_amp.wake_cb && s_amp.wake_cb(s_amp.wake_ctx)) {
             s_amp.wake_sync_active   = true;
-            s_amp.wake_sync_next_ms  = s_amp.last_now_ms + AMP_WAKE_SYNC_INIT_MS;
+            s_amp.wake_sync_next_ms  = s_amp.last_now_ms + amp_wake_sync_init_ms();
+            s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
+            return true;
+        }
+        if (amp_is_serial() && send_sl_command(SL_CMD_BYPASS_TOGGLE, 0, 0)) {
+            s_amp.wake_sync_active   = true;
+            s_amp.wake_sync_next_ms  = s_amp.last_now_ms + amp_wake_sync_init_ms();
             s_amp.wake_sync_until_ms = s_amp.last_now_ms + AMP_WAKE_SYNC_WINDOW_MS;
             return true;
         }
@@ -878,10 +1105,13 @@ void amp_client_apply_remote_state(const amp_status_t *remote_st, uint32_t now_m
 
     uint32_t prev_rf_seq    = s_amp.st.rf_seq;
     uint32_t prev_state_seq = s_amp.st.state_seq;
+    uint32_t fresh_ms = (remote_st->fast_link || s_amp.st.fast_link)
+                            ? AMP_REMOTE_RF_FRESH_SER_MS
+                            : AMP_REMOTE_RF_FRESH_WS_MS;
     bool fast_rf_fresh = (remote_st->state == AMP_STATE_OPERATE) &&
                          (s_amp.st.state == AMP_STATE_OPERATE) &&
                          (s_amp.remote_fast_rf_ms != 0U) &&
-                         ((now_ms - s_amp.remote_fast_rf_ms) < AMP_REMOTE_RF_FRESH_MS);
+                         ((now_ms - s_amp.remote_fast_rf_ms) < fresh_ms);
 
     if (fast_rf_fresh) {
         bool incoming_zero = !amp_has_live_rf(remote_st);

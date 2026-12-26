@@ -39,9 +39,15 @@ typedef enum {
 #define AMP_BLOCK_POWER_OFF   5U
 #define AMP_BLOCK_PSU_WAIT    6U
 
+typedef enum {
+    AMP_LINK_WS     = 0,
+    AMP_LINK_SERIAL = 1
+} amp_link_mode_t;
+
 typedef struct {
     amp_op_state_t state;
     bool           ws_connected;
+    bool           fast_link;        /* true when backed by low-latency USB serial */
     bool           disconnect_flash_active;
     bool           disconnect_flash_on;
     uint8_t        power_level;      /* 0 = Low, 2 = High */
@@ -73,6 +79,10 @@ void amp_client_init(amp_ws_send_fn_t ws_send, void *ws_ctx,
 void amp_client_set_ws_close_cb(amp_ws_close_fn_t ws_close, void *ctx);
 void amp_client_set_wake_cb(amp_wake_fn_t wake_cb, void *ctx);
 void amp_client_set_state_cb(amp_state_cb_t cb, void *cb_ctx);
+void amp_client_set_transport(amp_link_mode_t mode,
+                              amp_ws_send_fn_t send_fn, void *send_ctx,
+                              amp_ws_close_fn_t close_fn, void *close_ctx,
+                              amp_wake_fn_t wake_fn, void *wake_ctx);
 
 /* Called by WebSocket transport layer */
 void amp_client_on_ws_open(uint32_t now_ms);

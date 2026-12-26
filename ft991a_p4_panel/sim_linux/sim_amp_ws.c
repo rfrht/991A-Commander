@@ -396,10 +396,14 @@ void sim_amp_ws_init(void)
 void sim_amp_ws_configure(bool enabled, const char *ip)
 {
     const char *safe_ip = ip ? ip : "";
-    bool changed = (s_ws.enabled != enabled) || (strcmp(s_ws.ip, safe_ip) != 0);
+    bool was_enabled = s_ws.enabled;
+    bool ip_changed  = (strcmp(s_ws.ip, safe_ip) != 0);
     s_ws.enabled = enabled;
     snprintf(s_ws.ip, sizeof(s_ws.ip), "%s", safe_ip);
-    if (changed) {
+    if (!was_enabled && !enabled) {
+        return;
+    }
+    if ((was_enabled != enabled) || ip_changed) {
         wake_close();
         s_ws.retry_delay_ms = WS_RETRY_MIN_MS;
         ws_close_fd_ex(s_ws.last_now_ms, true, !enabled);
