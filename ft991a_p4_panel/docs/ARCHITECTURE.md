@@ -16,7 +16,7 @@ components/app_core/
     ui_panel.h         LVGL 9.2.2 HMI callbacks & update API
     web_ui_html.h      Embedded single-page Web Configurator HTML/JS
     wire_le.h          Shared little-endian wire pack/unpack helpers
-  amp_client.c         ControlLink v2 framing, 20 s grace, WAIT resync
+  amp_client.c         ControlLink v2 framing, WS/Serial profiles, faults, power-limit interlock
   audio_bridge.c       Drift-compensating stereo audio rings (PSRAM on P4)
   btn_store.c          Descriptor-driven default banks & deck storage
   cat_engine.c         Reply-driven CAT poller, DVS repeater, SWR disarm, NTP
@@ -31,8 +31,9 @@ main/                  ESP32-P4 firmware (Guition JC1060P470C_I_W_Y)
   p4_net.h/.c          IP101GRI RJ45 Ethernet + optional ESP32-C6 esp_hosted Wi-Fi
 
 sim_linux/             Linux desktop simulator & headless --server
-  sim_main.c           SDL2/headless main loop, serial 38400 8N1, select() wake
-  sim_amp_ws.c         Non-blocking RFC 6455 WS client (/ws & /ws/screen wake)
+  sim_main.c           SDL2/headless loop, CLI flags, 38400 CAT, dual-fd select() wake
+  sim_amp_serial.h/.c  Non-blocking 115200 8N1 ControlLink v2 serial transport (~HUPCL, poll())
+  sim_amp_ws.h/.c      Non-blocking RFC 6455 WebSocket client (ws://<ip>/ws)
   sim_audio.c          Role-aware SDL2 audio streams (Rig CODEC / System Default)
   sim_hid_sc60.c       Sennheiser SC-60 (1395:0033) hidraw MOX & TX LED driver
   sim_http.c           Non-blocking HTTP :8080 server
@@ -53,8 +54,12 @@ sim_linux/             Linux desktop simulator & headless --server
 | **Storage** | SPIFFS (`storage`) + NVS | `/spiffs/buttons.json` (up to 256 KB); Wi-Fi creds isolated in NVS |
 
 ### Memory & Locking Discipline
-* **PSRAM Offload (`EXT_RAM_BSS_ATTR`):** All large static buffers (`s_srv_scope_snap`, `s_cli_scope_frame`, `s_aud_ring`, `s_audio_out48_tmp`, `s_scope_*`, `s_rx_ring`, `s_tx_ring`, `s_hann`, `s_fft_re/im`, `s_avg_db`, LVGL draw buffers, and lazily allocated RGB565 dial/scope bitmaps) live in PSRAM (`UI_EXT_BSS` / `RL_EXT_BSS` / `AB_EXT_BSS` / `SCOPE_EXT_BSS`). Mutexes, task stacks, DMA pools, and active control structs stay in internal SRAM.
-* **Lock Ordering Invariant:** `p4_display_lock()` (`lvgl_port_lock`) is **always outer** to `s_state_lock` (recursive mutex). Blocking operations (`httpd_stop()`, `esp_sntp_stop()`, `p4_display_set_sleep()`) execute strictly **outside** both locks to prevent 3-way deadlocks with `httpd` POST handlers.
+* **PSRAM Offload (`EXT_RAM_BSS_ATTR`):** All large static buffers (`s_srv_scope_snap`, `s_cli_scope_frame`, `s_aud_ring`, `s_audio_out48_tmp`, `s_scope_*`, `s_rx_ring`, `s_tx_ring`, `s_hann`, `s_fft_re/im`, `s_avg_db`, and lazily allocated RGB565 dial, waterfall, and spectrum grid-cache bitmaps) live in PSRAM (`UI_EXT_BSS` / `RL_EXT_BSS` / `AB_EXT_BSS` / `SCOPE_EXT_BSS`). Mutexes, task stacks, DMA pools, and active control structs stay in internal SRAM.
+* **Internal DMA SRAM LVGL Draw Buffers (`p4_display.c`):** Allocates `2 x 24` lines (`96 KB`, `buff_dma = true`) in internal DMA SRAM whenever free internal SRAM `>= 192 KB` and largest block `>= 64 KB`, with automatic runtime fallback to `2 x 50` lines in PSRAM if internal headroom is low.
+* **Decoupled Poll / Deferred UI Flush (`main.c`, `ui_panel.c`):** `app_main` runs in two phases so LVGL flushes never stall network or serial polling:
+  * *Phase A (`s_state_lock` only):* Polls `p4_net_poll_state()`, UART RX, `remote_link_tick()`, `amp_client_tick()`, and `cat_engine_tick()`. Engine callbacks never touch LVGL directly; they set dirty flags and OR-accumulate `dsp_rx_mask` and `meter_rx_mask`.
+  * *Phase B (non-blocking `p4_display_lock(2)` try-lock, or `50 ms` when an HTTP POST config is pending):* Flushes dirty UI snapshots and runs `ui_panel_tick()`.
+* **Lock Ordering Invariant:** `p4_display_lock()` (`lvgl_port_lock`) is **always outer** to `s_state_lock` (recursive mutex, wired into `ui_panel_set_state_lock_cb()` for touch-driven mutations). Blocking operations (`httpd_stop()`, `esp_sntp_stop()`, `p4_display_set_sleep()`) and link-change service starts/stops execute strictly **outside** both locks to prevent deadlocks with `httpd` POST handlers.
 
 ---
 ## 3. Remote Protocol (`TCP/UDP :9911`, `RL_PROTO_VER = 1`)
@@ -72,7 +77,7 @@ sim_linux/             Linux desktop simulator & headless --server
 | TCP | `5` | `RL_TCP_CTRL` | Client -> Server: 9-byte control op (`ANALOG_METER`, `TX_METER_SEL`, `QRM_CONSOLE`, `QRM_SYNC`, `SWR_RESET`, `DVS_TOGGLE`, `DVS_STOP`, `AMP_BYPASS`, `AMP_PWR_LVL`, `AMP_POWER_OFF`) |
 | TCP | `6` | `RL_TCP_DISCONNECT` | Either: polite session teardown |
 | TCP | `7` | `RL_TCP_CAT_RX` | Server -> All: non-telemetry CAT frame forwarding for client-side multi-state button sync |
-| TCP | `8` | `RL_TCP_AMP_STATE` | Server -> All: 28-byte packed `amp_status_t` (immediate on state/power/flash/ws change, else 250 ms) |
+| TCP | `8` | `RL_TCP_AMP_STATE` | Server -> All: 28-byte packed `amp_status_t` (`out[1]` bit 3 = `fast_link`, `out[20..23]` = fault/block/val; urgent on change, else 250 ms deferred flush) |
 | TCP | `9` | `RL_TCP_SCOPE_CFG` | Client -> Server: 32-byte client scope window, HI/ECO flag, IF/gain/PPM/floor/span |
 | UDP | `10/11` | `RL_UDP_HB_PING/PONG` | Client <-> Server: RTT, jitter, and loss heartbeat (200 ms LAN / 500 ms WAN) |
 | UDP | `12/13/14` | `RL_UDP_AUDIO_*` | Bidirectional 16 kHz mono audio: `PCM16` (10 ms LAN), `OPUS` (20 ms WAN), `ADPCM` (20 ms fallback) |
@@ -82,24 +87,30 @@ sim_linux/             Linux desktop simulator & headless --server
 
 ### Multi-Client & Telemetry Guarantees
 * **Slot Limits & Audio Lock:** Up to `RL_MAX_SRV_CLIENTS = 8` on Linux (`4` on ESP32-P4). First audio-capable client claims `audio_slot`; subsequent `NO AUDIO` clients join freely, and additional audio-capable clients automatically downgrade to `REMOTE_CODEC_NONE`.
-* **Peak-Preserving UDP Accumulators:** Server accumulates window maxima per client slot (`rl_meter_acc_t` / `rl_amp_rf_acc_t`) and flushes at each client's cadence (`20 ms` LAN / `80 ms` WAN) in `remote_link_tick()`, preventing peak loss during Wi-Fi bursts.
-* **Freshness & Authority Guards:** In `CLIENT` mode, local `PEAK_HOLD_AGE_MS` expiry is disabled (server is sole authority). Slower TCP `RIG_STATE` / `AMP_STATE` frames do not overwrite fast meter/RF fields while UDP `FAST_METER` (`< 250 ms`) or `AMP_RF` (`< 350 ms`) is active.
+* **Peak-Preserving UDP Accumulators & Trailing-Sample Flush:** Server accumulates window maxima per client slot (`rl_meter_acc_t` / `rl_amp_rf_acc_t`) and flushes at each client's cadence (`20 ms` LAN / `80 ms` WAN) in `remote_link_tick()`. `rl_amp_rf_acc_t` also preserves the final trailing sample (`has_tail` / `tail_*`) so decay and `0 W` transitions re-arm and flush on the next UDP tick instead of sticking on a peak. Throttled `RL_TCP_AMP_STATE` updates set `amp_state_dirty` and flush cleanly in `remote_link_tick()` after `250 ms`.
+* **Freshness & Authority Guards:** In `CLIENT` mode, local `PEAK_HOLD_AGE_MS` expiry is disabled (server is sole authority). Slower TCP `RIG_STATE` / `AMP_STATE` frames do not overwrite fast meter/RF fields while UDP `FAST_METER` (`< 250 ms`) or `AMP_RF` (`< 350 ms` on WS / `< 250 ms` when `fast_link == true`) is active. When a TCP zero-RF update arrives inside that fresh window, `CLIENT` latches `remote_tcp_zero_pending` and executes the zero once the window expires (cancelled by any new live UDP RF frame), backed by a `CLIENT` stale-RF watchdog (`3000 ms` WS / `800 ms` Serial).
 * **Ref-Counted Modes & TX-Owner Disarm:** `analog_meter_mode`, `qrm_console_mode`, and `scope_mode` are ref-counted across all active slots. `tx_owner_slot` (with 2 s key-up grace and TX->RX reset) ensures `TX0;MX0;PB00;` safety disarm fires only if the audio owner, TX owner, or last client drops.
 
 ---
 ## 4. FT-991A CAT Engine (`cat_engine.c`)
-* **Normal RX/SQ Polling:** `125 ms` round-robin (`IF;`, `TX;`, `BY;`, and paced multi-state button polls; headless `--server` suppresses local button polls since each client polls its own active deck).
-* **Reply-Driven Weighted TX Ping-Pong:** On TX entry, replaces fixed polling with reply-driven `{ RM5;, RM6;, RM5;, RM4;, RM5;, TX; }` plus a paced TX button slot (`TX_FAST_POLL_WD_MS = 50 ms` fallback watchdog), raising `RM5;` (PO) to ~40-50 Hz and `RM6;`/`RM4;`/`TX;` to ~14-16 Hz. Headless `--server` uses a 2 ms-capped `select()` on `s_serial_fd` for immediate serial wakeup.
+* **Normal RX/SQ Polling & Hidden-Deck Suppression:** `125 ms` round-robin (`IF;`, `TX;`, `BY;`, and paced multi-state button polls). Headless `--server` suppresses local button polls since each client polls its own active deck; opening the **Amplifier Monitor** (`amp_mon_mode`) likewise suppresses hidden Main-deck and TX-deck button polls across both `LOCAL` and `CLIENT` modes and invalidates active-bank polls on exit for immediate refresh.
+* **Reply-Driven Weighted TX Ping-Pong:** On TX entry, replaces fixed polling with reply-driven `{ RM5;, RM6;, RM5;, RM4;, RM5;, TX; }` plus a paced TX button slot (`TX_FAST_POLL_WD_MS = 50 ms` fallback watchdog), raising `RM5;` (PO) to ~40-50 Hz and `RM6;`/`RM4;`/`TX;` to ~14-16 Hz. Headless `--server` uses a 2 ms-capped `select()` watching both `s_serial_fd` (CAT) and `sim_amp_serial_get_fd()` (amp serial) for immediate wakeup.
 * **Analog Meter Ping-Pong:** Suspends normal polling for continuous active-channel `RM0;`/`RM5;`/`RM6;`/`RM4;` replies, interleaving `TX;` every 15 polls, `RM6;` safety checks during TX, and conservative RX `BY;` (2 Hz) / `IF;` (1 Hz). *(Caveat: if one remote client opens Analog METER, server-side ping-pong temporarily suspends multi-meter TX bars on other clients until METER closes.)*
 * **High-SWR Disarm:** Trips when `swr_x10 >= threshold` for at least `SWR_TRIP_STREAK_REQ = 3` consecutive `RM6;` polls spanning `>= SWR_TRIP_MIN_MS = 240 ms`, immediately emitting `PB00;` (if DVS active) + `TX0;PC005;`.
 * **NTP Clock Sync:** Fires strictly at `:00` seconds (when epoch >= `1700000000`, idle, and not in TX) on connect, GMT offset change, and every 10 minutes (`DT0...;DT1...;DT2...;`).
 
 ---
-## 5. Venture 500/H SmartLinear Integration (`amp_client.c`, `sim_amp_ws.c`)
-* **ControlLink v2 Binary Protocol:** `ws://<amp-ip>/ws` with `SL` v2 8-byte header + CRC-16/Modbus (`0xA001`) + tail-NUL quirk recovery. Bootstrap handshake: `SNAPSHOT_REQ` -> `SETTINGS_REQ` -> `STREAM_CFG` (`SL_STREAM_INTERVAL_MS = 100 ms`).
-* **Lossy Wi-Fi Resilience:** `TCP_NODELAY`, `SO_KEEPALIVE`, `TCP_QUICKACK` re-armed after 16-frame `recv()` drains, progressive reconnect backoff (`500 ms -> 3000 ms`), 20 s silence watchdog, active WS Pings after 8 s idle, 20 s reconnect holdover grace (`~` pill cue without re-firing `cmd_on_operate` or flashing `AMP: LOST`), and `AMP_RF_STALE_MS = 3000 ms`.
-* **Stuck-in-WAIT Recovery:** Periodic `SL_CMD_SNAPSHOT_REQ` (`600 ms` initial, `1500 ms` x4, `3000 ms` backoff) forces fresh `SL_MSG_BACKEND_STATE` (`flags & 0x0002`) replies so missed `tx_en = 1` transitions resolve to `AMP: OPER` automatically, and `AMP_STATE_OPERATE` is preserved across brief reconnects while `!tx_enabled_known`.
-* **Soft Power-Off & Screen Wake:** `SL_CMD_POWER_OFF (11)` puts the amp into `AMP_STATE_QUIESCENT` (with 2000 ms / 1200 ms wake-bounce guards). Waking from Quiescent opens a non-blocking one-shot WebSocket to `ws://<amp-ip>/ws/screen` and sends `touch:d:240:160` -> `80 ms` -> `touch:u:240:160` -> polite close.
+## 5. Venture 500/H SmartLinear Integration (`amp_client.c`, `sim_amp_serial.c`, `sim_amp_ws.c`)
+* **Exclusive Transport Selection (`amp.transport`):** Runs strictly **EITHER** USB Serial (`"serial"`, default `/dev/ttyAMP0`) **OR** WebSocket (`"ws"`, `ws://<amp-ip>/ws`) with zero background traffic on the inactive transport. Both share the same ControlLink v2 framing (`SL\x02` 8-byte header + LE payload + Modbus CRC-16 `0xA001` + tail-NUL recovery) with minimum-length payload checks (`ACK >= 6 B`, `SETTINGS >= 217 B` for 217/218/219+ B firmware, `BACKEND_RF >= 22 B`, `BACKEND_STATE >= 26 B`, `BACKEND_EVENT >= 18 B`).
+* **USB Serial Profile (`AMP_LINK_SERIAL`, `sim_amp_serial.c` -- Aggressive):**
+  * Opens `amp.serial_dev` at `115200 8N1` raw with `HUPCL` cleared (prevents ESP32 DTR/RTS reset), `VMIN = 1, VTIME = 0`, `O_NONBLOCK`, non-blocking `poll()` (`POLLIN | POLLHUP | POLLERR | POLLNVAL`), streaming `SL\x02` deframer (`plen <= 2048`), and `500 ms -> 2000 ms` reconnect backoff.
+  * **Session Handshake & KeepAlive:** Sends raw 11-byte magic (`00 53 4C 43 4F 4E 53 4F 4C 45 FF` = `0x00 "SLCONSOLE" 0xFF`) + `SL_CMD_SNAPSHOT_REQ (1)` every `350 ms` until `SL_MSG_SETUP (4)` confirms the session (magic stops once active), completes `SETTINGS_REQ (2)` -> `STREAM_CFG (4)` at `20 ms` (~25 Hz native RF stream), and sends empty `SL_MSG_KEEP_ALIVE (3)` (10 B) every `2000 ms` (timer reset on any outgoing command). Re-handshakes automatically if TX is idle `>= 14 s` (before the controller's 15 s CAT revert) or RX is silent `>= 4.5 s` (idle controller emits KA every ~3 s). Sets `fast_link = true`, `7.5 s` silence watchdog + `3 s` grace, `800 ms` stale RF zero, `350/700/1500 ms` WAIT resync, and `1500 ms` fault resync.
+* **WebSocket Profile (`AMP_LINK_WS`, `sim_amp_ws.c` -- Safe Wi-Fi):**
+  * Connects to `ws://<amp-ip>/ws` with `TCP_NODELAY`, `SO_KEEPALIVE`, `TCP_QUICKACK` re-armed after 16-frame `recv()` drains, `500 ms -> 3000 ms` backoff, active WS Pings after `8 s` idle, `STREAM_CFG` at `100 ms`, `20 s` silence watchdog + `10-20 s` grace (`~` pill cue), `3000 ms` stale RF zero, `600/1500/3000 ms` WAIT resync, and `3000 ms` fault resync.
+* **Native Soft Power-Off & Wake:** `SL_CMD_POWER_OFF (11)` enters `AMP_STATE_QUIESCENT` (with `2000 ms` / `1200 ms` wake-bounce guards). Tapping `AMP: OFF` in `AMP_STATE_QUIESCENT` sends native ControlLink v2 `SL_CMD_POWER_ON (22)` directly over the active Serial or WebSocket link (no secondary `/ws/screen` socket) and arms a 15 s bounded `wake_sync_active` snapshot re-sync (`500/1000 ms` Serial, `800/1500 ms` WS), backed by a self-healing PSU-voltage contradiction check (`>= 25.0 V` after `< 15.0 V` discharge or `+2.0 V` rise).
+* **Protection Faults & Unified Power-Limit Interlock:**
+  * Decodes `SL_MSG_BACKEND_EVENT (12)` (`flags & 0x0002`) for latched `AMP_FAULT_* (1..11)` and `SL_MSG_BACKEND_STATE` `block_reason (1..6)`. Latched faults persist across `OPERATE` transitions until an explicit clear event (`fault_type == 0`), `OFFLINE`, `QUIESCENT`, or quiet close, blocking `bypass.toggle` and `amp_stby_only` buttons.
+  * Diff-only `applied_pwr_lim` (`UNKNOWN` / `OPER` / `FULL`) maps `OPERATE` and confirmed `WAIT` -> `cmd_on_operate` (25 W cap) and `STANDBY` / `QUIESCENT` -> `cmd_on_standby` (100 W). Unconfirmed `SETTINGS` before `flags & 0x0002` never fires `cmd_on_operate` prematurely; an unreachable amp at startup (`3.5 s` Serial handshake timeout or WS connect failure) resolves once to 100 W while still capping to 25 W if the amp later comes online; latched faults and link-loss grace/OFFLINE hold the last applied limit untouched.
 
 ---
 ## 6. Audio Bridge & RTL-SDR Scope DSP
@@ -113,10 +124,10 @@ sim_linux/             Linux desktop simulator & headless --server
 
 ---
 ## 7. UI Rendering, Meter Ballistics & Tier 2 Soft Quiesce
-* **Cached RGB565 Dials:** Analog METER (`612x280`, 342 KB in PSRAM) and Scope mini S-meter (`234x40`) rasterize anti-aliased arcs and ticks once per scale change; needles and peak markers update inside tight bounding boxes.
+* **Cached RGB565 Dials & Zero-Copy Scope Rendering:** Analog METER (`612x280`, 342 KB in PSRAM) and Scope mini S-meter (`234x40`) rasterize anti-aliased arcs and ticks once per scale change with tight needle bounding boxes. The Scope waterfall uses a zero-copy circular ring buffer (`s_scope_wf_head` + two stacked `lv_image` slices with alternating 2-slot descriptors, writing only `1.9 KB/row` instead of a `490 KB` `memmove`) and a lazily allocated PSRAM spectrum grid cache (`s_scope_spec_bg_buf`) rebuilt only when display window or valid bounds change.
 * **Meter Ballistics (`METER_PHYS_MIN_DT_MS = 8 ms`):**
-  * *Analog Needles:* 2-stage S-curve (`45/140 ms` RX/SWR/ALC; `36/120 ms` + `150/360 ms` PEP on Radio PO; `280/400 ms` PEP + `out_fwd_peak_x10` delta crest recovery on Amp PO).
-  * *Segmented LED Bars (`led_bar_phys_t`):* Single-stage `30 ms` display glide (`AM_DISP_GLIDE_MS`) tracking the PEP envelope (`160 ms` Radio PO / `280 ms` Amp PO / `240 ms` Amp IN hold) plus 2 s decaying zone-colored peak pips and differential per-segment dirty rendering.
+  * *Analog Needles:* 2-stage S-curve (`45/140 ms` RX/SWR/ALC; `36/120 ms` + `150/360 ms` PEP on Radio PO; Amp PO matches Radio `150/360 ms` PEP when `fast_link == true` over USB Serial, or widens to `280/400 ms` PEP over WebSocket, with `out_fwd_peak_x10` delta crest recovery).
+  * *Segmented LED Bars (`led_bar_phys_t`):* Single-stage `30 ms` display glide (`AM_DISP_GLIDE_MS`) tracking the PEP envelope (`160 ms` Radio PO; Amp PO/IN match `160 ms` when `fast_link == true`, or widen to `280 ms` PO / `240 ms` IN over WebSocket) plus 2 s decaying zone-colored peak pips and differential per-segment dirty rendering.
 * **Tier 2 Soft Quiesce (`p4_display.c`, `main.c`, `ui_panel.c`):**
   * Triggered by long-pressing the top-left Power icon (blocked during TX / SWR alarm; guarded by `s_pwr_long_press_consumed` + `lv_indev_wait_release()` + 650 ms release-bounce guard).
   * Closes all overlays and modals, blanks GPIO23 PWM to 0%, sends polite `RL_TCP_DISCONNECT` and closes `:9911`, stops `:8080` HTTP and SNTP, issues JD9165 DCS `0x30 0x00` -> `0x28` (20 ms) -> `0x10` (50 ms) Sleep-In, and throttles `app_main` to 50 ms idle ticks while GT911 touch remains active.

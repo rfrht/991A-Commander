@@ -69,20 +69,32 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ## 3. Running the Linux Binary
 
+Run `./sim_linux/build/ft991a_sim --help` (or `-h` / `-?`) at any time for the complete option summary.
+
 ### Local Mode (Direct Shack Desktop)
-Connects directly to the FT-991A Enhanced CAT port, USB Audio CODEC, local Venture 500/H WebSocket, and local RTL-SDR:
+Connects directly to the FT-991A Enhanced CAT port, USB Audio CODEC, local Venture 500/H (USB serial or WebSocket), and local RTL-SDR:
 ```bash
-./sim_linux/build/ft991a_sim /dev/ttyUSB0
+./sim_linux/build/ft991a_sim /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0
 ```
 
 ### Headless Server Mode (SSH / Shack Host / Raspberry Pi)
 Runs strictly in `SERVER` mode without initializing SDL video or LVGL, traps `SIGINT` / `SIGTERM` (`Ctrl+C`) for clean TX disarm (`TX0;MX0;PB00;`), serves up to 8 simultaneous clients on TCP/UDP `:9911`, and keeps the `:8080` Web Configurator running:
 ```bash
-./sim_linux/build/ft991a_sim --server /dev/ttyUSB0
+./sim_linux/build/ft991a_sim --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0
 ```
-Optional CLI profile overrides:
-* `--lan` -- force LAN profile (`PCM16` audio, 20 ms fast-meter cadence)
-* `--wan` -- force WAN profile (`Opus`/`ADPCM` audio, 80 ms fast-meter cadence)
+
+### CLI Options
+| Option / Argument | Description |
+| :--- | :--- |
+| `RADIO_SERIAL_DEV` | Positional FT-991A Enhanced CAT serial port @ `38400 8N1` (e.g., `/dev/ttyRADIO0` or `/dev/ttyUSB0`) |
+| `--server` | Run headless CLI shack server (no SDL/LVGL GUI, `role=SERVER`) |
+| `--lan` | Override remote profile to LAN (`PCM16` audio, 20 ms fast-meter cadence) |
+| `--wan` | Override remote profile to WAN (`Opus`/`ADPCM` audio, 80 ms fast-meter cadence) |
+| `--amp-serial <DEV>` | Use Venture 500/H over USB serial @ `115200 8N1` (e.g., `/dev/ttyAMP0`, 20 ms aggressive telemetry) |
+| `--amp-ws <IP>` | Use Venture 500/H over WebSocket (`ws://<IP>/ws`, 100 ms safe Wi-Fi timings) |
+| `-h`, `--help`, `-?` | Print usage summary and exit |
+
+*Note:* `--amp-serial` and `--amp-ws` are mutually exclusive startup overrides applied after loading `buttons.json` (they do not overwrite `buttons.json` until you click **Save & Live Reload** in the Web Configurator).
 
 ### Remote Client Mode (Desktop Workstation)
 Launch without a serial device, open the top-bar **Wi-Fi / Remote** modal (or `http://localhost:8080`), set role to `CLIENT`, enter the server IP or hostname, and choose `LAN`, `WAN`, or `NO AUDIO`:
@@ -100,12 +112,22 @@ Launch without a serial device, open the top-bar **Wi-Fi / Remote** modal (or `h
 * Set **033 CAT RTS** to `DISABLE`.
 * For audio bridging via USB, ensure the FT-991A rear USB Audio CODEC (`PCM2903B`) is not muted by the host OS mixer.
 
-### Serial & HID Permissions (Linux)
-Add your user to the `dialout` group (and `plugdev` / udev rule for `/dev/hidraw*` if using the Sennheiser SC-60 headset button):
+### Serial, udev Symlinks & HID Permissions (Linux)
+Add your user to the `dialout` group:
 ```bash
 sudo usermod -aG dialout "$USER"
 ```
 Log out and back in for group changes to take effect.
+
+When both the FT-991A and the Venture 500/H are connected over USB on a shack host, create persistent `udev` symlinks (e.g., `/dev/ttyRADIO0` and `/dev/ttyAMP0` matched by USB vendor/product/serial via `udevadm info -a -n /dev/ttyUSB0`) so device indices never swap across reboots. For the Sennheiser SC-60 inline MOX button and TX LED (`1395:0033`), grant `/dev/hidraw*` access:
+```bash
+echo 'SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1395", ATTRS{idProduct}=="0033", MODE="0666"' | sudo tee /etc/udev/rules.d/99-sc60.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+### Venture 500/H Firmware Requirements
+* USB Serial ControlLink (`115200 8N1`, `SLCONSOLE` session handshake) and native `power.on` (`cmd = 22`) wake from Quiescent require Venture 500/H firmware supporting ControlLink v2 serial console and `power.on` (219-byte `SETTINGS` schema).
+* In WebSocket mode (`--amp-ws`), the same `power.on` (`cmd = 22`) command is used over `ws://<amp-ip>/ws`.
 
 ### RTL-SDR Kernel Driver Blacklist
 If the Linux DVB TV driver claims the RTL-SDR dongle at boot, blacklist it:

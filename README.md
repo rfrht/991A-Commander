@@ -18,8 +18,8 @@ A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/100501
 | [Built-in Web Configurator (`:8080`) with JSON import/export](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/configurable-buttons-own-http-server.png) | Automatic High-SWR TX disarm, DVS contest keyer, NTP `:00` clock sync, and Tier 2 Soft Quiesce |
 
 * **Dual-Target C11 + LVGL 9.2.2 Core:** Runs natively on the Guition ESP32-P4 7" panel (RJ45 Ethernet + optional ESP32-C6 Wi-Fi) and on Linux (`sim_linux` desktop GUI or headless `--server`).
-* **Multi-Client Remote Operation:** By feeding 991A's USB port, one station `SERVER` bridges FT-991A CAT, full-duplex audio (`PCM16` on LAN / `Opus` or `IMA-ADPCM` on WAN), Venture 500/H telemetry, and on-demand RTL-SDR waterfall to 1 audio client plus multiple `NO AUDIO` companion panels simultaneously.
-* **Station Protection & Contest Tools:** Sustained High-SWR auto-disarm (`TX0;PC005;`), amp power-limiting interlocks, TX-owner dead-man's switch, DVS repeating voice keyer with optional RX mute, Sennheiser SC-60 USB headset MOX/LED integration, and touch-and-hold display/network Soft Quiesce.
+* **Multi-Client Remote Operation:** By feeding 991A's USB port, one station `SERVER` bridges FT-991A CAT, full-duplex audio (`PCM16` on LAN / `Opus` or `IMA-ADPCM` on WAN), Venture 500/H telemetry (via low-latency USB serial `115200 8N1` or WebSocket), and on-demand RTL-SDR waterfall to 1 audio client plus multiple `NO AUDIO` companion panels simultaneously.
+* **Station Protection & Contest Tools:** Sustained High-SWR auto-disarm (`TX0;PC005;`), unified amp power-limiting interlocks, latched amplifier protection fault alerts, native ControlLink v2 `power.on`/`power.off`, TX-owner dead-man's switch, DVS repeating voice keyer with optional RX mute, Sennheiser SC-60 USB headset MOX/LED integration, and touch-and-hold display/network Soft Quiesce.
 
 
 ## Remote operation diagram
@@ -37,8 +37,10 @@ A dual-target (**[ESP32-P4 7" touchscreen](https://pt.aliexpress.com/item/100501
 ```bash
 # Linux desktop / headless server
 cmake -B sim_linux/build -S sim_linux && cmake --build sim_linux/build -j
-./sim_linux/build/ft991a_sim --server /dev/ttyUSB0   # Headless station server
-./sim_linux/build/ft991a_sim                         # Remote desktop client
+./sim_linux/build/ft991a_sim --help
+./sim_linux/build/ft991a_sim --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0   # Headless server (USB serial amp)
+./sim_linux/build/ft991a_sim --server /dev/ttyUSB0 --amp-ws 172.16.6.182         # Headless server (WebSocket amp)
+./sim_linux/build/ft991a_sim                                                     # Remote desktop client
 
 # ESP32-P4 touchscreen firmware (ESP-IDF >= 5.3)
 idf.py set-target esp32p4 && idf.py build && idf.py flash monitor

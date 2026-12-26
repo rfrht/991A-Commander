@@ -47,20 +47,25 @@ The bottom status bar shows the active operating mode (`VFO`, `MEM 001 | TAG`, `
 ### `AMP` & `LOW / HIGH` Pills (Venture 500/H)
 * **`AMP` Pill Colors:**
   * Gray `AMP: OFF` -- Offline / disconnected (flashes red/white `AMP: LOST` twice on unexpected loss).
-  * Blue `AMP: OFF` -- Quiescent soft-off (48 V PSU off, Wi-Fi alive).
+  * Flashing Red/White `FLT: ...` -- Latched protection fault (`FLT: INP`, `FLT: PWR`, `FLT: SWR`, `FLT: GAIN`, `FLT: TEMP`, `FLT: VOLT`, `FLT: IDD`, `FLT: SENS`, `FLT: FAN`, `FLT: PSU`, `FLT: LINK`). Persists until cleared on the amplifier; `AMP: LOST` takes priority if comms drop.
+  * Blue `AMP: OFF` -- Quiescent soft-off (48 V PSU off, ControlLink alive).
   * Cyan `AMP: BYP` -- Bypass (48 V PSU on, RF bypassed).
   * Yellow `WAIT` -- Warming up / PSU stabilizing (auto-recovers to `OPER`).
   * Green `AMP: OPER` -- Active operate mode (automatically sends `cmd_on_operate` drive limiter).
-  * Amber border + `~` suffix (`AMP: OPER~`) -- Brief Wi-Fi reconnect holdover (up to 20 s; interlocks stay safe).
-* **`AMP` Pill Gestures:** **Short-tap** toggles Bypass <-> Operate (or wakes the amp from Quiescent). **Long-press** powers the amp off into Quiescent (`AMP: OFF...`).
+  * Amber border + `~` suffix (`AMP: OPER~`) -- Brief link reconnect holdover (up to 20 s on WebSocket, 3 s on Serial; power limits stay held safely).
+* **`AMP` Pill Gestures:**
+  * **Short-tap:** Toggles Bypass <-> Operate, wakes the amp from Quiescent via native `power.on`, or -- while a **protection fault** is flashing -- opens the **Amplifier Monitor** in display-only mode to inspect the exact trip reading (never sends bypass or rearm).
+  * **Long-press:** Powers the amp off into Quiescent (`AMP: OFF...`).
+* **Power-Limiting Interlock:** `OPERATE` and confirmed `WAIT` apply `cmd_on_operate` (e.g., 25 W drive cap); `BYP`, `QUIESCENT`, or an unreachable amp at startup apply `cmd_on_standby` (100 W). Latched protection faults and link-loss holdover preserve the active limit until cleared or restored, and `Byp`-gated buttons stay locked during wake, holdover, or active faults.
 * **`LOW / HIGH` Pill Gestures:** **Short-tap** toggles amplifier power level when active. **Long-press** opens or closes the dedicated **Amplifier Monitor** page (works in any amp state and stays open during TX).
 
 ### Dedicated Amplifier Monitor (2-Column 60 FPS LED View)
-* **Left Column (RF Metering):** `AMP OUTPUT` (auto-scales `LOW` 0-450 W / `HIGH` 0-550 W with `PK` readout), `AMP SWR` (1.0-3.0 + `REF` watts), and logarithmic `INPUT POWER` (0-40 W).
+* **Status Header:** Displays `OPERATE LOW/HIGH`, `BYPASS LOW/HIGH`, contextual `WAIT (PSU)` / `WAIT (BAND)` / `WAIT (CFG)`, `QUIESCENT`, `OFFLINE`, or flashing red/white fault details (e.g., `FLT: SWR 1:3.2`, `FLT: INP 35.2W`, `FLT: TEMP 55C`).
+* **Left Column (RF Metering):** `AMP OUTPUT` (auto-scales `LOW` 0-450 W / `HIGH` 0-550 W with `PK` readout), `AMP SWR` (1.0-3.0 + `REF` watts), and logarithmic `INPUT POWER` (0-40 W). When the server is linked to the amplifier over USB serial, meter ballistics automatically tighten to match the FT-991A radio bars.
 * **Right Column (PSU & Thermal):**
   * `IDD CURRENT` (linear 0-12 A, 36 LEDs): dynamic zones (`LOW`: Green 0.0-6.9 A / Yellow 7.0-8.9 A / Red >= 9.0 A; `HIGH`: Green 0.0-5.9 A / Yellow 6.0-7.9 A / Red >= 8.0 A).
   * `FAN` (0-100%), `TEMPERATURE` (20-60 C), and `VOLTAGE` (30-60 V with dynamic green band: 40-45 V in `LOW`, 50-55 V in `HIGH`).
-* Tap `CLOSE` (top right) or long-press `LOW`/`HIGH` again to exit.
+* Hidden Main-deck and TX-deck CAT button polls are paused automatically while Amplifier Monitor is open and refresh immediately upon closing. Tap `CLOSE` (top right) or long-press `LOW`/`HIGH` again to exit.
 
 ### `DSP / QRM` Console & SSB DSP Scissor
 * **Live Passband Scope:** Visualizes active IF passband, nominal flat reference, Contour cut/boost curve, and Manual Notch V-cut.
@@ -93,7 +98,7 @@ When connected on Linux (`LOCAL` or `CLIENT` mode) with **Headset** enabled in c
 ---
 ## 7. Built-in Web Configurator (`http://<ip>:8080`)
 * **System, Time & Protection:** Configure TX long-QSO warning minutes, GMT offset for NTP clock sync, High-SWR disarm enable & threshold, inactivity sleep hours (`0` = off), and display backlight percentage.
-* **Subsystem Bars:** Configure Power ON/OFF macros, Remote role/profile/host/port/timeouts, Amplifier IP & Operate/Bypass CAT macros, Headset MOX macros, DSP/QRM preset buttons, and RTL-SDR IF/offsets/gain/floor/band edges.
+* **Subsystem Bars:** Configure Power ON/OFF macros, Remote role/profile/host/port/timeouts, Amplifier link (`WebSocket` with Amp IP, or `Serial (115200)` with device path such as `/dev/ttyAMP0`) & Operate/Bypass CAT macros, Headset MOX macros, DSP/QRM preset buttons, and RTL-SDR IF/offsets/gain/floor/band edges.
 * **Deck Editor:** Edit up to 64 banks (15 buttons each), **TX DECK (5)**, and **SCOPE DECK (4)**. Drag any card's grip handle to swap slots, or use **Copy** to duplicate a button across banks.
 * **Import / Export JSON:**
   * **Export JSON** downloads a clean `buttons.json` backup (telemetry stripped).
