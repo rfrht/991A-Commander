@@ -2,19 +2,408 @@
 #include "sim_audio.h"
 #include "audio_bridge.h"
 
-#include <SDL2/SDL.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+static bool s_active = false;
+static bool s_enabled = false;
+static remote_role_t s_role = REMOTE_ROLE_LOCAL;
+
+static uint16_t desired_period_frames(void)
+{
+#ifdef HEADLESS_ONLY
+    uint32_t def = 960U; /* 20 ms @ 48 kHz (exact 3:1 multiple for 16 kHz remote link) */
+#else
+    uint32_t def = 240U; /* 5 ms @ 48 kHz for low-latency desktop LOCAL/CLIENT */
+#endif
+    const char *env = getenv("FT991A_AUDIO_SAMPLES");
+    if (env && env[0] != '\0') {
+        unsigned long v = strtoul(env, NULL, 10);
+        if (v >= 240UL && v <= 2400UL) {
+            def = (uint32_t)v;
+        }
+    }
+    /* Keep divisible by 3 so 48 kHz <-> 16 kHz decimation aligns cleanly */
+    def = (def / 3U) * 3U;
+    if (def < 240U) def = 240U;
+    return (uint16_t)def;
+}
+
+#if defined(HEADLESS_ONLY) && defined(HAVE_ALSA)
+
+#include <alsa/asoundlib.h>
+#include <pthread.h>
+#include <time.h>
+
+#define ALSA_PERIODS_COUNT 4U /* 4 x 20 ms = 80 ms hardware ring buffer */
+#define ALSA_MAX_PERIOD    2400U
+
+static snd_pcm_t        *s_cap_pcm = NULL;
+static snd_pcm_t        *s_play_pcm = NULL;
+static pthread_t         s_cap_thr;
+static pthread_t         s_play_thr;
+static bool              s_cap_thr_ok = false;
+static bool              s_play_thr_ok = false;
+static volatile bool     s_stop = false;
+static volatile bool     s_hw_fault = false;
+static snd_pcm_uframes_t s_cap_period = 960U;
+static snd_pcm_uframes_t s_play_period = 960U;
+
+static uint32_t alsa_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L));
+}
+
+static bool alsa_find_rig_device(char *out_name, size_t out_sz)
+{
+    const char *env_dev = getenv("FT991A_AUDIO_DEV");
+    if (env_dev && env_dev[0] != '\0') {
+        snprintf(out_name, out_sz, "%s", env_dev);
+        return true;
+    }
+
+    FILE *fp = fopen("/proc/asound/cards", "r");
+    if (!fp) {
+        out_name[0] = '\0';
+        return false;
+    }
+
+    int primary_card = -1;
+    int fallback_card = -1;
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *endp = NULL;
+        const char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') continue;
+        long idx = strtol(p, &endp, 10);
+        if (endp == p || idx < 0 || idx > 64) continue;
+        if (strstr(line, "USB Audio CODEC") || strstr(line, "PCM2903")) {
+            primary_card = (int)idx;
+            break;
+        }
+        if (fallback_card < 0 && strstr(line, "CODEC")) {
+            fallback_card = (int)idx;
+        }
+    }
+    fclose(fp);
+
+    int card = (primary_card >= 0) ? primary_card : fallback_card;
+    if (card >= 0) {
+        snprintf(out_name, out_sz, "plughw:%d,0", card);
+        return true;
+    }
+
+    out_name[0] = '\0';
+    return false;
+}
+
+static void alsa_log_cards(void)
+{
+    FILE *fp = fopen("/proc/asound/cards", "r");
+    if (!fp) return;
+    printf("[AUDIO] Available ALSA cards (/proc/asound/cards):\n");
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        printf("[AUDIO]   %s", line);
+    }
+    fclose(fp);
+}
+
+static snd_pcm_t *alsa_open_pcm(const char *dev, snd_pcm_stream_t stream,
+                                snd_pcm_uframes_t want_period,
+                                snd_pcm_uframes_t *out_period,
+                                snd_pcm_uframes_t *out_buf)
+{
+    snd_pcm_t *pcm = NULL;
+    int err = snd_pcm_open(&pcm, dev, stream, 0);
+    if (err < 0) {
+        printf("[AUDIO] ALSA open %s (%s) failed: %s\n",
+               (stream == SND_PCM_STREAM_CAPTURE) ? "capture" : "playback",
+               dev, snd_strerror(err));
+        return NULL;
+    }
+
+    snd_pcm_hw_params_t *hw = NULL;
+    snd_pcm_hw_params_malloc(&hw);
+    if (!hw) {
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+
+    unsigned int rate = AUDIO_BRIDGE_RATE_HZ;
+    snd_pcm_uframes_t period = want_period;
+    snd_pcm_uframes_t buf_sz = want_period * ALSA_PERIODS_COUNT;
+
+    if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0 ||
+        (err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+        (err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE)) < 0 ||
+        (err = snd_pcm_hw_params_set_channels(pcm, hw, AUDIO_BRIDGE_CHANNELS)) < 0 ||
+        (err = snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, NULL)) < 0 ||
+        (err = snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, NULL)) < 0 ||
+        (err = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buf_sz)) < 0 ||
+        (err = snd_pcm_hw_params(pcm, hw)) < 0) {
+        printf("[AUDIO] ALSA hw_params %s (%s) failed: %s\n",
+               (stream == SND_PCM_STREAM_CAPTURE) ? "capture" : "playback",
+               dev, snd_strerror(err));
+        snd_pcm_hw_params_free(hw);
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+    snd_pcm_hw_params_free(hw);
+
+    if (period == 0U || period > ALSA_MAX_PERIOD) {
+        period = want_period;
+    }
+
+    if (stream == SND_PCM_STREAM_PLAYBACK) {
+        snd_pcm_sw_params_t *sw = NULL;
+        snd_pcm_sw_params_malloc(&sw);
+        if (sw) {
+            if (snd_pcm_sw_params_current(pcm, sw) == 0) {
+                snd_pcm_uframes_t start_th = period * 2U;
+                if (start_th > buf_sz) start_th = buf_sz;
+                (void)snd_pcm_sw_params_set_start_threshold(pcm, sw, start_th);
+                (void)snd_pcm_sw_params_set_avail_min(pcm, sw, period);
+                (void)snd_pcm_sw_params(pcm, sw);
+            }
+            snd_pcm_sw_params_free(sw);
+        }
+    }
+
+    if ((err = snd_pcm_prepare(pcm)) < 0) {
+        printf("[AUDIO] ALSA prepare %s failed: %s\n",
+               (stream == SND_PCM_STREAM_CAPTURE) ? "capture" : "playback",
+               snd_strerror(err));
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+
+    if (out_period) *out_period = period;
+    if (out_buf)    *out_buf    = buf_sz;
+    return pcm;
+}
+
+static bool alsa_is_fatal_err(int err)
+{
+    return (err == -ENODEV || err == -EIO || err == -EBADFD || err == -ENXIO);
+}
+
+static void *alsa_cap_thread(void *arg)
+{
+    (void)arg;
+    int16_t buf[ALSA_MAX_PERIOD * AUDIO_BRIDGE_CHANNELS];
+    snd_pcm_uframes_t period = s_cap_period;
+    if (period == 0U || period > ALSA_MAX_PERIOD) period = 960U;
+
+    uint32_t last_xrun_log_ms = 0;
+    uint32_t xrun_cnt = 0;
+
+    (void)snd_pcm_start(s_cap_pcm);
+
+    while (!s_stop) {
+        int w = snd_pcm_wait(s_cap_pcm, 50);
+        if (s_stop) break;
+        if (w == 0) continue;
+        if (w < 0) {
+            if (alsa_is_fatal_err(w)) {
+                printf("[AUDIO] ALSA capture device lost: %s\n", snd_strerror(w));
+                fflush(stdout);
+                s_hw_fault = true;
+                break;
+            }
+            if (snd_pcm_recover(s_cap_pcm, w, 1) < 0) {
+                s_hw_fault = true;
+                break;
+            }
+            (void)snd_pcm_start(s_cap_pcm);
+            continue;
+        }
+
+        snd_pcm_sframes_t n = snd_pcm_readi(s_cap_pcm, buf, period);
+        if (n > 0) {
+            audio_bridge_rx_push(buf, (size_t)n);
+        } else if (n == -EPIPE || n == -ESTRPIPE || n == -EINTR) {
+            if (n == -EPIPE) {
+                xrun_cnt++;
+                uint32_t now_ms = alsa_now_ms();
+                if (last_xrun_log_ms == 0U || (now_ms - last_xrun_log_ms) >= 5000U) {
+                    last_xrun_log_ms = now_ms;
+                    printf("[AUDIO] ALSA capture overrun recovered (count=%lu)\n",
+                           (unsigned long)xrun_cnt);
+                    fflush(stdout);
+                }
+            }
+            if (snd_pcm_recover(s_cap_pcm, (int)n, 1) < 0) {
+                s_hw_fault = true;
+                break;
+            }
+            (void)snd_pcm_start(s_cap_pcm);
+        } else if (n < 0 && alsa_is_fatal_err((int)n)) {
+            printf("[AUDIO] ALSA capture disconnected: %s\n", snd_strerror((int)n));
+            fflush(stdout);
+            s_hw_fault = true;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void *alsa_play_thread(void *arg)
+{
+    (void)arg;
+    int16_t buf[ALSA_MAX_PERIOD * AUDIO_BRIDGE_CHANNELS];
+    snd_pcm_uframes_t period = s_play_period;
+    if (period == 0U || period > ALSA_MAX_PERIOD) period = 960U;
+
+    uint32_t last_xrun_log_ms = 0;
+    uint32_t xrun_cnt = 0;
+
+    /* Pre-fill 2 silent periods to satisfy start_threshold cleanly */
+    memset(buf, 0, (size_t)period * AUDIO_BRIDGE_CHANNELS * sizeof(int16_t));
+    for (int i = 0; i < 2 && !s_stop; i++) {
+        (void)snd_pcm_writei(s_play_pcm, buf, period);
+    }
+
+    while (!s_stop) {
+        int w = snd_pcm_wait(s_play_pcm, 50);
+        if (s_stop) break;
+        if (w == 0) continue;
+        if (w < 0) {
+            if (alsa_is_fatal_err(w)) {
+                printf("[AUDIO] ALSA playback device lost: %s\n", snd_strerror(w));
+                fflush(stdout);
+                s_hw_fault = true;
+                break;
+            }
+            if (snd_pcm_recover(s_play_pcm, w, 1) < 0) {
+                s_hw_fault = true;
+                break;
+            }
+            continue;
+        }
+
+        audio_bridge_tx_pull(buf, (size_t)period);
+        snd_pcm_sframes_t n = snd_pcm_writei(s_play_pcm, buf, period);
+        if (n == -EPIPE || n == -ESTRPIPE || n == -EINTR) {
+            if (n == -EPIPE) {
+                xrun_cnt++;
+                uint32_t now_ms = alsa_now_ms();
+                if (last_xrun_log_ms == 0U || (now_ms - last_xrun_log_ms) >= 5000U) {
+                    last_xrun_log_ms = now_ms;
+                    printf("[AUDIO] ALSA playback underrun recovered (count=%lu)\n",
+                           (unsigned long)xrun_cnt);
+                    fflush(stdout);
+                }
+            }
+            if (snd_pcm_recover(s_play_pcm, (int)n, 1) < 0) {
+                s_hw_fault = true;
+                break;
+            }
+            /* Re-prime playback ring with current period after underrun */
+            (void)snd_pcm_writei(s_play_pcm, buf, period);
+        } else if (n < 0 && alsa_is_fatal_err((int)n)) {
+            printf("[AUDIO] ALSA playback disconnected: %s\n", snd_strerror((int)n));
+            fflush(stdout);
+            s_hw_fault = true;
+            break;
+        }
+    }
+    return NULL;
+}
+
+void sim_audio_shutdown(void)
+{
+    s_stop = true;
+    if (s_cap_thr_ok) {
+        (void)pthread_join(s_cap_thr, NULL);
+        s_cap_thr_ok = false;
+    }
+    if (s_play_thr_ok) {
+        (void)pthread_join(s_play_thr, NULL);
+        s_play_thr_ok = false;
+    }
+    if (s_cap_pcm) {
+        (void)snd_pcm_drop(s_cap_pcm);
+        (void)snd_pcm_close(s_cap_pcm);
+        s_cap_pcm = NULL;
+    }
+    if (s_play_pcm) {
+        (void)snd_pcm_drop(s_play_pcm);
+        (void)snd_pcm_close(s_play_pcm);
+        s_play_pcm = NULL;
+    }
+    s_active   = false;
+    s_hw_fault = false;
+}
+
+static bool try_start_bridge_once(remote_role_t role)
+{
+    (void)role;
+    sim_audio_shutdown();
+    audio_bridge_reset();
+
+    char dev[128];
+    if (!alsa_find_rig_device(dev, sizeof(dev))) {
+        printf("[AUDIO] Native ALSA standby (missing rig CODEC)\n");
+        alsa_log_cards();
+        fflush(stdout);
+        return false;
+    }
+
+    snd_pcm_uframes_t want_p = desired_period_frames();
+    snd_pcm_uframes_t cap_buf = 0, play_buf = 0;
+
+    s_cap_pcm  = alsa_open_pcm(dev, SND_PCM_STREAM_CAPTURE,  want_p, &s_cap_period,  &cap_buf);
+    s_play_pcm = alsa_open_pcm(dev, SND_PCM_STREAM_PLAYBACK, want_p, &s_play_period, &play_buf);
+    if (!s_cap_pcm || !s_play_pcm) {
+        sim_audio_shutdown();
+        fflush(stdout);
+        return false;
+    }
+
+    s_stop     = false;
+    s_hw_fault = false;
+    if (pthread_create(&s_cap_thr, NULL, alsa_cap_thread, NULL) == 0) {
+        s_cap_thr_ok = true;
+    }
+    if (s_cap_thr_ok && pthread_create(&s_play_thr, NULL, alsa_play_thread, NULL) == 0) {
+        s_play_thr_ok = true;
+    }
+    if (!s_cap_thr_ok || !s_play_thr_ok) {
+        sim_audio_shutdown();
+        return false;
+    }
+
+    s_active = true;
+    printf("[AUDIO] SERVER Rig CODEC (native ALSA): [%s] @ %uHz (period=%lu, buf=%lu/%lu)\n",
+           dev, (unsigned)AUDIO_BRIDGE_RATE_HZ,
+           (unsigned long)s_cap_period, (unsigned long)cap_buf, (unsigned long)play_buf);
+    fflush(stdout);
+    return true;
+}
+
+bool sim_audio_is_active(void)
+{
+    if (s_hw_fault && s_active) {
+        sim_audio_shutdown();
+    }
+    return s_active;
+}
+
+#else /* SDL2 audio backend (Fedora GUI + non-ALSA fallback) */
+
+#include <SDL2/SDL.h>
+
 static SDL_AudioDeviceID s_rig_cap  = 0;
 static SDL_AudioDeviceID s_hs_play  = 0;
 static SDL_AudioDeviceID s_hs_cap   = 0;
 static SDL_AudioDeviceID s_rig_play = 0;
-static bool s_active = false;
-static bool s_enabled = false;
-static remote_role_t s_role = REMOTE_ROLE_LOCAL;
 static bool s_sdl_audio_inited = false;
 
 static void cb_rig_cap(void *ud, Uint8 *stream, int len)
@@ -116,7 +505,7 @@ static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_A
     want.freq     = (int)AUDIO_BRIDGE_RATE_HZ;
     want.format   = AUDIO_S16SYS;
     want.channels = (Uint8)AUDIO_BRIDGE_CHANNELS;
-    want.samples  = 240; /* Exact 5 ms @ 48 kHz; allow backend adjustment (e.g. 256 on RHEL 8) */
+    want.samples  = desired_period_frames();
     want.callback = cb;
 
     SDL_AudioDeviceID id = SDL_OpenAudioDevice(dev_name, is_capture, &want, &have,
@@ -220,6 +609,13 @@ static bool try_start_bridge_once(remote_role_t role)
     return false;
 }
 
+bool sim_audio_is_active(void)
+{
+    return s_active;
+}
+
+#endif /* HEADLESS_ONLY && HAVE_ALSA */
+
 static void start_bridge(remote_role_t role)
 {
     if (try_start_bridge_once(role)) {
@@ -231,7 +627,6 @@ static void start_bridge(remote_role_t role)
     usleep(150000);
     (void)try_start_bridge_once(role);
 }
-
 void sim_audio_init(bool enabled, remote_role_t role)
 {
     audio_bridge_init();

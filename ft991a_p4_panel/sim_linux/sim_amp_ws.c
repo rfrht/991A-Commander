@@ -390,6 +390,16 @@ int sim_amp_ws_send_bin(const uint8_t *data, size_t len, void *ctx)
     return (ws_send_masked_frame(s_ws.fd, 0x02U, data, len) == 0) ? 0 : -1;
 }
 
+int sim_amp_ws_get_fd(void)
+{
+    return s_ws.fd;
+}
+
+bool sim_amp_ws_is_connecting(void)
+{
+    return (s_ws.fd >= 0 && s_ws.state == WS_CONNECTING);
+}
+
 void sim_amp_ws_force_close(void *ctx)
 {
     (void)ctx;

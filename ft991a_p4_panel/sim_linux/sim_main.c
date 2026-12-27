@@ -48,6 +48,8 @@ static volatile sig_atomic_t s_quit = 0;
 static bool s_last_rig_online = false;
 static bool s_last_sdr_present = false;
 static uint32_t s_last_sdr_probe_ms = 0;
+static uint32_t s_last_audio_retry_ms = 0;
+static bool s_audio_inited = false;
 
 static void on_sig_quit(int sig)
 {
@@ -162,6 +164,36 @@ static void update_dvs_rx_mute(const cat_rig_state_t *st)
     audio_bridge_set_rx_mute(mute);
 }
 
+static bool compute_want_audio(void)
+{
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    if (!cfg->headset.enabled || cfg->remote.no_audio) {
+        return false;
+    }
+    if (cfg->remote.role == REMOTE_ROLE_SERVER) {
+        const cat_rig_state_t *rig = cat_engine_get_state();
+        const remote_status_t *rs  = remote_link_get_status();
+        return (rig && rig->online) &&
+               (rs && rs->connected && rs->codec != REMOTE_CODEC_NONE);
+    }
+    return true;
+}
+
+static void sync_sim_audio(uint32_t now_ms)
+{
+    if (!s_audio_inited) return;
+    const panel_cfg_t *cfg = btn_store_get_cfg();
+    bool want = compute_want_audio();
+    if (!want) {
+        sim_audio_configure(false, cfg->remote.role);
+        return;
+    }
+    if (!sim_audio_is_active()) {
+        s_last_audio_retry_ms = now_ms;
+    }
+    sim_audio_configure(true, cfg->remote.role);
+}
+
 static void configure_amp_transport(bool active)
 {
     panel_cfg_t *cfg = btn_store_get_cfg();
@@ -190,13 +222,15 @@ static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
     (void)user_ctx;
     update_dvs_rx_mute(st);
     bool rig_on = (st && st->online);
+    uint32_t now_ms = sim_now_ms();
     if (rig_on != s_last_rig_online) {
         s_last_rig_online = rig_on;
         const panel_cfg_t *cfg = btn_store_get_cfg();
         bool local_amp = cfg->amp.enabled && rig_on && (cfg->remote.role != REMOTE_ROLE_CLIENT);
         configure_amp_transport(local_amp);
+        sync_sim_audio(now_ms);
     }
-    remote_link_on_local_rig_state(st, sim_now_ms());
+    remote_link_on_local_rig_state(st, now_ms);
 #ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_update_rig_state(st);
@@ -277,12 +311,19 @@ static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
 static void on_sim_remote_status(const remote_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
+    if (st && st->role == REMOTE_ROLE_SERVER) {
+        bool want = compute_want_audio();
+        if (want != sim_audio_is_active()) {
+            uint32_t now_ms = sim_now_ms();
+            if (!want || (now_ms - s_last_audio_retry_ms) >= 3000U || s_last_audio_retry_ms == 0U) {
+                sync_sim_audio(now_ms);
+            }
+        }
+    }
 #ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_update_remote_state(st);
     }
-#else
-    (void)st;
 #endif
 }
 
@@ -311,9 +352,10 @@ static void on_sim_remote_cfg_changed(void)
     bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
                      (cfg->remote.role != REMOTE_ROLE_CLIENT);
     configure_amp_transport(local_amp);
-    remote_link_apply_config(&cfg->remote, sim_now_ms());
+    uint32_t now_ms = sim_now_ms();
+    remote_link_apply_config(&cfg->remote, now_ms);
     update_dvs_rx_mute(cat_engine_get_state());
-    sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+    sync_sim_audio(now_ms);
     panel_json_save_file(SIM_JSON_PATH);
 }
 
@@ -351,7 +393,7 @@ static void on_sim_quiesce(bool quiesce)
         bool local_amp = cfg->amp.enabled && cat_engine_get_state()->online &&
                          (cfg->remote.role != REMOTE_ROLE_CLIENT);
         configure_amp_transport(local_amp);
-        sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+        sync_sim_audio(now_ms);
         if (cfg->http_enabled) {
             sim_http_init(SIM_HTTP_PORT, SIM_JSON_PATH);
         }
@@ -388,7 +430,7 @@ static void print_cli_usage(const char *prog)
         "  - Remote link: TCP/UDP port 9911 (configurable in %s)\n"
         "  - --amp-serial and --amp-ws are mutually exclusive startup overrides (not persisted\n"
         "    until saved from the Web Configurator).\n"
-        "  - Env overrides: SDL_AUDIODRIVER=alsa, FT991A_AUDIO_DEV=<name-or-substring>\n"
+        "  - Env overrides: FT991A_AUDIO_DEV=<dev>, FT991A_AUDIO_SAMPLES=<240..2400>, SDL_AUDIODRIVER=alsa\n"
 #ifdef HEADLESS_ONLY
         "  - Built with HEADLESS_ONLY=1 (CLI shack server only; --server is implicit).\n"
 #endif
@@ -538,7 +580,8 @@ int main(int argc, char **argv)
     {
         const panel_cfg_t *cfg = btn_store_get_cfg();
         configure_amp_transport(false);
-        sim_audio_init(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+        s_audio_inited = true;
+        sim_audio_init(compute_want_audio(), cfg->remote.role);
 #ifndef HEADLESS_ONLY
         if (!s_headless) {
             sim_hid_sc60_init(on_sc60_phone_toggle);
@@ -608,6 +651,11 @@ int main(int argc, char **argv)
         remote_link_tick(now_ms);
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
+        if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_SERVER &&
+            compute_want_audio() && !sim_audio_is_active() &&
+            (now_ms - s_last_audio_retry_ms) >= 3000U) {
+            sync_sim_audio(now_ms);
+        }
 #ifndef HEADLESS_ONLY
         if (!s_headless) {
             ui_panel_tick();
@@ -624,7 +672,7 @@ int main(int argc, char **argv)
             configure_amp_transport(local_amp);
             remote_link_apply_config(&cfg->remote, now_ms);
             update_dvs_rx_mute(cat_engine_get_state());
-            sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+            sync_sim_audio(now_ms);
 #ifndef HEADLESS_ONLY
             if (!s_headless) {
                 ui_panel_reload_all();
@@ -633,23 +681,62 @@ int main(int argc, char **argv)
         }
 
         if (s_headless) {
+            fd_set rfds, wfds;
+            FD_ZERO(&rfds);
+            FD_ZERO(&wfds);
+            int max_fd = -1;
+            bool has_wfds = false;
+
+            if (s_serial_fd >= 0) {
+                FD_SET(s_serial_fd, &rfds);
+                if (s_serial_fd > max_fd) max_fd = s_serial_fd;
+            }
             int amp_fd = sim_amp_serial_get_fd();
-            if (s_serial_fd >= 0 || amp_fd >= 0) {
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                int max_fd = -1;
-                if (s_serial_fd >= 0) {
-                    FD_SET(s_serial_fd, &rfds);
-                    if (s_serial_fd > max_fd) max_fd = s_serial_fd;
+            if (amp_fd >= 0) {
+                FD_SET(amp_fd, &rfds);
+                if (amp_fd > max_fd) max_fd = amp_fd;
+            }
+            int aws_fd = sim_amp_ws_get_fd();
+            if (aws_fd >= 0) {
+                FD_SET(aws_fd, &rfds);
+                if (sim_amp_ws_is_connecting()) {
+                    FD_SET(aws_fd, &wfds);
+                    has_wfds = true;
                 }
-                if (amp_fd >= 0) {
-                    FD_SET(amp_fd, &rfds);
-                    if (amp_fd > max_fd) max_fd = amp_fd;
+                if (aws_fd > max_fd) max_fd = aws_fd;
+            }
+            int rl_fds[16];
+            int rl_n = remote_link_get_poll_fds(rl_fds, 16);
+            for (int i = 0; i < rl_n; i++) {
+                if (rl_fds[i] >= 0) {
+                    FD_SET(rl_fds[i], &rfds);
+                    if (rl_fds[i] > max_fd) max_fd = rl_fds[i];
                 }
-                struct timeval tv = { 0, 2000 }; /* Immediate serial RX wakeup, 2 ms cap */
-                (void)select(max_fd + 1, &rfds, NULL, NULL, &tv);
+            }
+            int http_fds[4];
+            int http_n = sim_http_get_poll_fds(http_fds, 4);
+            for (int i = 0; i < http_n; i++) {
+                if (http_fds[i] >= 0) {
+                    FD_SET(http_fds[i], &rfds);
+                    if (http_fds[i] > max_fd) max_fd = http_fds[i];
+                }
+            }
+
+            const cat_rig_state_t *rig_now = cat_engine_get_state();
+            const remote_status_t *rs_now  = remote_link_get_status();
+            long tmo_us = 25000L; /* Idle, no clients: 40 Hz max timer tick */
+            if ((rig_now && (rig_now->is_tx || rig_now->analog_meter_mode || rig_now->scope_mode)) ||
+                sim_audio_is_active()) {
+                tmo_us = 5000L;  /* Active TX / fast meters / Scope / Audio: 5 ms cap */
+            } else if (rs_now && rs_now->connected) {
+                tmo_us = 15000L; /* Connected idle RX/SQ (e.g. NO AUDIO client): 15 ms cap */
+            }
+
+            if (max_fd >= 0) {
+                struct timeval tv = { 0, tmo_us };
+                (void)select(max_fd + 1, &rfds, has_wfds ? &wfds : NULL, NULL, &tv);
             } else {
-                usleep(2000);
+                usleep((useconds_t)tmo_us);
             }
         }
 #ifndef HEADLESS_ONLY

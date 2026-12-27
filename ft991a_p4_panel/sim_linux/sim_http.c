@@ -123,6 +123,15 @@ int sim_http_init(uint16_t port, const char *json_path)
     return open_listen_socket();
 }
 
+int sim_http_get_poll_fds(int *out_fds, int max_fds)
+{
+    if (!out_fds || max_fds <= 0) return 0;
+    int cnt = 0;
+    if (s_listen_fd >= 0 && cnt < max_fds) out_fds[cnt++] = s_listen_fd;
+    if (s_client_fd >= 0 && cnt < max_fds) out_fds[cnt++] = s_client_fd;
+    return cnt;
+}
+
 void sim_http_set_enabled(bool enable)
 {
     if (enable) {

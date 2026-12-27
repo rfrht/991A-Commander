@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+int  sim_amp_ws_get_fd(void);
+bool sim_amp_ws_is_connecting(void);
 void sim_amp_ws_init(void);
 void sim_amp_ws_configure(bool enabled, const char *ip);
 void sim_amp_ws_poll(uint32_t now_ms);

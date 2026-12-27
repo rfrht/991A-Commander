@@ -6,9 +6,16 @@ set(CMAKE_C_STANDARD 11)
 option(HEADLESS_ONLY "Build headless CLI shack server without LVGL/GUI/HID" OFF)
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(RTLSDR librtlsdr)
 pkg_check_modules(OPUS opus)
+if(HEADLESS_ONLY)
+    pkg_check_modules(ALSA alsa)
+    if(NOT ALSA_FOUND)
+        pkg_check_modules(SDL2 REQUIRED sdl2)
+    endif()
+else()
+    pkg_check_modules(SDL2 REQUIRED sdl2)
+endif()
 
 if(NOT HEADLESS_ONLY)
     include(FetchContent)
@@ -45,6 +52,16 @@ add_executable(ft991a_sim
 
 if(HEADLESS_ONLY)
     target_compile_definitions(ft991a_sim PRIVATE HEADLESS_ONLY=1)
+    if(ALSA_FOUND)
+        message(STATUS "HEADLESS_ONLY native ALSA backend ENABLED (zero SDL2/hotplug overhead)")
+        target_compile_definitions(ft991a_sim PRIVATE HAVE_ALSA=1)
+        target_include_directories(ft991a_sim PRIVATE ${ALSA_INCLUDE_DIRS})
+        target_link_libraries(ft991a_sim PRIVATE ${ALSA_LIBRARIES})
+    else()
+        message(STATUS "libasound (alsa) not found - HEADLESS_ONLY using SDL2 audio fallback")
+        target_include_directories(ft991a_sim PRIVATE ${SDL2_INCLUDE_DIRS})
+        target_link_libraries(ft991a_sim PRIVATE ${SDL2_LIBRARIES})
+    endif()
 else()
     target_sources(ft991a_sim PRIVATE
         sim_hid_sc60.c
@@ -55,12 +72,12 @@ else()
         LV_CONF_PATH=${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h
         LV_LVGL_H_INCLUDE_SIMPLE
     )
-    target_link_libraries(ft991a_sim PRIVATE lvgl)
+    target_include_directories(ft991a_sim PRIVATE ${SDL2_INCLUDE_DIRS})
+    target_link_libraries(ft991a_sim PRIVATE lvgl ${SDL2_LIBRARIES})
 endif()
 
 target_include_directories(ft991a_sim PRIVATE
     ../components/app_core/include
-    ${SDL2_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -85,7 +102,6 @@ else()
 endif()
 
 target_link_libraries(ft991a_sim PRIVATE
-    ${SDL2_LIBRARIES}
     pthread
     m
 )

@@ -478,7 +478,11 @@ static void codecs_init_for_codec(remote_codec_t *codec)
             return;
         }
         (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_SET_BITRATE(20000));
+#if defined(__arm__) && !defined(__ARM_NEON)
+        (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_SET_COMPLEXITY(1));
+#else
         (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_SET_COMPLEXITY(4));
+#endif
         (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_SET_INBAND_FEC(1));
         (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_SET_PACKET_LOSS_PERC(5));
 
@@ -2161,18 +2165,21 @@ void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms)
     close_all_sockets();
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        audio_bridge_set_rx_ring_enabled(false);
         audio_bridge_set_rx_tap(s_rl.cfg.no_audio ? NULL : audio_tap_adapter, NULL);
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
         amp_client_set_remote_client_mode(false);
         (void)open_server_sockets(s_rl.cfg.port);
     } else if (s_rl.cfg.role == REMOTE_ROLE_CLIENT) {
+        audio_bridge_set_rx_ring_enabled(true);
         audio_bridge_set_rx_tap(NULL, NULL);
         audio_bridge_set_tx_tap(s_rl.cfg.no_audio ? NULL : audio_tap_adapter, NULL);
         cat_engine_set_remote_client_mode(true);
         amp_client_set_remote_client_mode(true);
         start_client_connect(now_ms);
     } else {
+        audio_bridge_set_rx_ring_enabled(true);
         audio_bridge_set_rx_tap(NULL, NULL);
         audio_bridge_set_tx_tap(NULL, NULL);
         cat_engine_set_remote_client_mode(false);
@@ -2402,6 +2409,7 @@ void remote_link_shutdown(void)
     } else if (s_rl.tcp_fd >= 0 && s_rl.st.connected) {
         (void)cli_send_tcp(RL_TCP_DISCONNECT, NULL, 0);
     }
+    audio_bridge_set_rx_ring_enabled(true);
     audio_bridge_set_rx_tap(NULL, NULL);
     audio_bridge_set_tx_tap(NULL, NULL);
     close_all_sockets();
@@ -2657,6 +2665,23 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms)
     } else {
         s_rl.amp_state_dirty = true;
     }
+}
+
+int remote_link_get_poll_fds(int *out_fds, int max_fds)
+{
+    if (!s_rl.inited || !out_fds || max_fds <= 0) return 0;
+    int cnt = 0;
+    if (s_rl.tcp_listen_fd >= 0 && cnt < max_fds) out_fds[cnt++] = s_rl.tcp_listen_fd;
+    if (s_rl.udp_fd >= 0 && cnt < max_fds)        out_fds[cnt++] = s_rl.udp_fd;
+    if (s_rl.tcp_fd >= 0 && cnt < max_fds)        out_fds[cnt++] = s_rl.tcp_fd;
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        for (int i = 0; i < RL_MAX_SRV_CLIENTS && cnt < max_fds; i++) {
+            if (s_rl.srv[i].tcp_fd >= 0) {
+                out_fds[cnt++] = s_rl.srv[i].tcp_fd;
+            }
+        }
+    }
+    return cnt;
 }
 
 const remote_status_t *remote_link_get_status(void)

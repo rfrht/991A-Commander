@@ -37,12 +37,19 @@ typedef int ab_mutex_t;
 #define AB_ZERO_CHUNK_FRAMES 256U
 #define AB_RING_SAMPLES      (AB_RING_FRAMES * AUDIO_BRIDGE_CHANNELS)
 
+/* Q15 fixed-point ASRC (1.0 == 32768; max diff*frac = 65535*32767 < INT32_MAX) */
+#define AB_FRAC_BITS         15U
+#define AB_FRAC_ONE          (1U << AB_FRAC_BITS)
+#define AB_FRAC_MASK         (AB_FRAC_ONE - 1U)
+#define AB_STEP_MIN_Q15      32604 /* ~0.995 * 32768 */
+#define AB_STEP_MAX_Q15      32932 /* ~1.005 * 32768 */
+
 typedef struct {
     ab_mutex_t lock;
     int16_t   *ring;
     uint32_t   wr_idx;
     uint32_t   rd_idx;
-    double     frac_pos;
+    uint32_t   frac_q15;
     int16_t    prev_l;
     int16_t    prev_r;
     bool       primed;
@@ -55,6 +62,7 @@ static ab_stream_t s_tx;
 static bool s_inited = false;
 static volatile uint16_t s_rx_gain_pct = AUDIO_BRIDGE_RX_GAIN_DEFAULT_PCT;
 static volatile bool     s_rx_muted = false;
+static volatile bool     s_rx_ring_enabled = true;
 static const int16_t     s_zero_pcm[AB_ZERO_CHUNK_FRAMES * AUDIO_BRIDGE_CHANNELS];
 static audio_bridge_tap_cb_t s_rx_tap_cb = NULL;
 static void                 *s_rx_tap_ctx = NULL;
@@ -66,7 +74,7 @@ static void stream_reset(ab_stream_t *st)
     AB_LOCK(st->lock);
     st->wr_idx = 0;
     st->rd_idx = 0;
-    st->frac_pos = 0.0;
+    st->frac_q15 = 0U;
     st->prev_l = 0;
     st->prev_r = 0;
     st->primed = false;
@@ -111,11 +119,11 @@ static void stream_pull(ab_stream_t *st, int16_t *pcm_out, size_t frames)
         return;
     }
 
-    /* Proportional drift control: +/- 0.5% max step adjustment around 1.0 */
+    /* Proportional drift control (Q15 integer): +/- 0.5% max step adjustment around 1.0 */
     int32_t err = (int32_t)avail - (int32_t)AB_TARGET_FILL;
-    double step = 1.0 + ((double)err * 0.000004);
-    if (step < 0.995) step = 0.995;
-    if (step > 1.005) step = 1.005;
+    int32_t step_q15 = (int32_t)AB_FRAC_ONE + ((err * 33) / 256);
+    if (step_q15 < AB_STEP_MIN_Q15) step_q15 = AB_STEP_MIN_Q15;
+    if (step_q15 > AB_STEP_MAX_Q15) step_q15 = AB_STEP_MAX_Q15;
 
     for (size_t i = 0; i < frames; i++) {
         avail = st->wr_idx - st->rd_idx;
@@ -127,10 +135,12 @@ static void stream_pull(ab_stream_t *st, int16_t *pcm_out, size_t frames)
 
         uint32_t p0 = (st->rd_idx & AB_RING_MASK) * AUDIO_BRIDGE_CHANNELS;
         uint32_t p1 = ((st->rd_idx + 1U) & AB_RING_MASK) * AUDIO_BRIDGE_CHANNELS;
-        double f = st->frac_pos;
+        int32_t f   = (int32_t)st->frac_q15;
+        int32_t l0  = (int32_t)st->ring[p0];
+        int32_t r0  = (int32_t)st->ring[p0 + 1U];
 
-        int32_t l = (int32_t)((double)st->ring[p0] + f * (double)(st->ring[p1] - st->ring[p0]));
-        int32_t r = (int32_t)((double)st->ring[p0 + 1U] + f * (double)(st->ring[p1 + 1U] - st->ring[p0 + 1U]));
+        int32_t l = l0 + (((int32_t)(st->ring[p1] - l0) * f) >> AB_FRAC_BITS);
+        int32_t r = r0 + (((int32_t)(st->ring[p1 + 1U] - r0) * f) >> AB_FRAC_BITS);
         if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
         if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
 
@@ -139,9 +149,9 @@ static void stream_pull(ab_stream_t *st, int16_t *pcm_out, size_t frames)
         pcm_out[i * 2U]      = st->prev_l;
         pcm_out[i * 2U + 1U] = st->prev_r;
 
-        st->frac_pos += step;
-        uint32_t adv = (uint32_t)st->frac_pos;
-        st->frac_pos -= (double)adv;
+        st->frac_q15 += (uint32_t)step_q15;
+        uint32_t adv = st->frac_q15 >> AB_FRAC_BITS;
+        st->frac_q15 &= AB_FRAC_MASK;
         if (adv >= avail) adv = avail - 1U;
         st->rd_idx += adv;
     }
@@ -178,11 +188,15 @@ void audio_bridge_rx_push(const int16_t *pcm, size_t frames)
     audio_bridge_tap_cb_t cb = s_rx_tap_cb;
     void *ctx = s_rx_tap_ctx;
 
+    bool use_ring = s_rx_ring_enabled;
+
     if (s_rx_muted) {
         size_t rem = frames;
         while (rem > 0) {
             size_t chunk = (rem > AB_ZERO_CHUNK_FRAMES) ? AB_ZERO_CHUNK_FRAMES : rem;
-            stream_push(&s_rx, s_zero_pcm, chunk);
+            if (use_ring) {
+                stream_push(&s_rx, s_zero_pcm, chunk);
+            }
             if (cb) {
                 cb(s_zero_pcm, chunk, ctx);
             }
@@ -191,7 +205,9 @@ void audio_bridge_rx_push(const int16_t *pcm, size_t frames)
         return;
     }
 
-    stream_push(&s_rx, pcm, frames);
+    if (use_ring) {
+        stream_push(&s_rx, pcm, frames);
+    }
     if (cb) {
         cb(pcm, frames, ctx);
     }
@@ -241,6 +257,11 @@ void audio_bridge_set_rx_mute(bool mute)
 bool audio_bridge_get_rx_mute(void)
 {
     return s_rx_muted;
+}
+
+void audio_bridge_set_rx_ring_enabled(bool enable)
+{
+    s_rx_ring_enabled = enable;
 }
 
 void audio_bridge_tx_push(const int16_t *pcm, size_t frames)
