@@ -49,13 +49,23 @@ static void cb_rig_play(void *ud, Uint8 *stream, int len)
     }
 }
 
-static bool find_audio_device(int is_capture, const char *kw1, const char *kw2,
-                              char *out_name, size_t out_sz)
+static bool is_digital_spdif_device(const char *name)
+{
+    if (!name) return false;
+    return (strstr(name, "IEC958") != NULL ||
+            strstr(name, "iec958") != NULL ||
+            strstr(name, "S/PDIF") != NULL ||
+            strstr(name, "spdif")  != NULL);
+}
+
+static bool find_audio_device_pass(int is_capture, const char *kw1, const char *kw2,
+                                   bool skip_spdif, char *out_name, size_t out_sz)
 {
     int n = SDL_GetNumAudioDevices(is_capture);
     for (int i = 0; i < n; i++) {
         const char *name = SDL_GetAudioDeviceName(i, is_capture);
         if (!name) continue;
+        if (skip_spdif && is_digital_spdif_device(name)) continue;
         if ((kw1 && strstr(name, kw1)) || (kw2 && strstr(name, kw2))) {
             snprintf(out_name, out_sz, "%s", name);
             return true;
@@ -63,6 +73,39 @@ static bool find_audio_device(int is_capture, const char *kw1, const char *kw2,
     }
     out_name[0] = '\0';
     return false;
+}
+
+static bool find_rig_audio_device(int is_capture, char *out_name, size_t out_sz)
+{
+    const char *env_dev = getenv("FT991A_AUDIO_DEV");
+    if (env_dev && env_dev[0] != '\0') {
+        if (find_audio_device_pass(is_capture, env_dev, NULL, false, out_name, out_sz)) {
+            return true;
+        }
+        /* Allow raw ALSA PCM names (e.g. plughw:CARD=CODEC,DEV=0) directly */
+        snprintf(out_name, out_sz, "%s", env_dev);
+        return true;
+    }
+
+    if (find_audio_device_pass(is_capture, "USB Audio CODEC", "PCM2903", true, out_name, out_sz)) {
+        return true;
+    }
+    if (find_audio_device_pass(is_capture, "USB Audio CODEC", "PCM2903", false, out_name, out_sz)) {
+        return true;
+    }
+    return find_audio_device_pass(is_capture, "CODEC", NULL, true, out_name, out_sz);
+}
+
+static void log_audio_devices(int is_capture)
+{
+    int n = SDL_GetNumAudioDevices(is_capture);
+    const char *drv = SDL_GetCurrentAudioDriver();
+    printf("[AUDIO] Available %s devices (driver=%s, count=%d):\n",
+           is_capture ? "capture" : "playback", drv ? drv : "unknown", n);
+    for (int i = 0; i < n; i++) {
+        const char *name = SDL_GetAudioDeviceName(i, is_capture);
+        printf("[AUDIO]   [%d] %s\n", i, name ? name : "(null)");
+    }
 }
 
 static SDL_AudioDeviceID open_stream(const char *dev_name, int is_capture, SDL_AudioCallback cb,
@@ -116,12 +159,15 @@ static bool try_start_bridge_once(remote_role_t role)
     bool need_rig = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_SERVER);
     bool need_hs  = (role == REMOTE_ROLE_LOCAL || role == REMOTE_ROLE_CLIENT);
 
-    bool ok_ri = need_rig ? find_audio_device(1, "USB Audio CODEC", "PCM2903", rig_in, sizeof(rig_in)) : true;
-    bool ok_ro = need_rig ? find_audio_device(0, "USB Audio CODEC", "PCM2903", rig_out, sizeof(rig_out)) : true;
+    bool ok_ri = need_rig ? find_rig_audio_device(1, rig_in, sizeof(rig_in)) : true;
+    bool ok_ro = need_rig ? find_rig_audio_device(0, rig_out, sizeof(rig_out)) : true;
 
     if (!ok_ri || !ok_ro) {
-        printf("[AUDIO] Bridge standby (missing rig CODEC): rig_in=%s rig_out=%s\n",
-               ok_ri ? "OK" : "NO", ok_ro ? "OK" : "NO");
+        const char *drv = SDL_GetCurrentAudioDriver();
+        printf("[AUDIO] Bridge standby (missing rig CODEC, driver=%s): rig_in=%s rig_out=%s\n",
+               drv ? drv : "unknown", ok_ri ? "OK" : "NO", ok_ro ? "OK" : "NO");
+        if (!ok_ri) log_audio_devices(1);
+        if (!ok_ro) log_audio_devices(0);
         fflush(stdout);
         return false;
     }
@@ -154,9 +200,10 @@ static bool try_start_bridge_once(remote_role_t role)
         if (s_hs_play)  SDL_PauseAudioDevice(s_hs_play,  0);
         if (s_hs_cap)   SDL_PauseAudioDevice(s_hs_cap,   0);
         s_active = true;
+        const char *drv = SDL_GetCurrentAudioDriver();
         if (role == REMOTE_ROLE_SERVER) {
-            printf("[AUDIO] SERVER Rig CODEC: [%s] @ %dHz (%u smps)\n",
-                   rig_in, have_spec.freq, (unsigned)have_spec.samples);
+            printf("[AUDIO] SERVER Rig CODEC (%s): [%s] @ %dHz (%u smps)\n",
+                   drv ? drv : "unknown", rig_in, have_spec.freq, (unsigned)have_spec.samples);
         } else if (role == REMOTE_ROLE_CLIENT) {
             printf("[AUDIO] CLIENT Audio: [System Default] @ %dHz (%u smps)\n",
                    have_spec.freq, (unsigned)have_spec.samples);

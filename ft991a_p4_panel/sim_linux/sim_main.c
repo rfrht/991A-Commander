@@ -12,18 +12,24 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <arpa/inet.h>
+#ifndef HEADLESS_ONLY
 #include <SDL2/SDL.h>
 #include "lvgl.h"
+#endif
 #include "audio_bridge.h"
 #include "btn_store.h"
 #include "cat_engine.h"
 #include "panel_json.h"
+#ifndef HEADLESS_ONLY
 #include "ui_panel.h"
+#endif
 #include "sim_http.h"
 #include "sim_amp_ws.h"
 #include "sim_amp_serial.h"
 #include "sim_audio.h"
+#ifndef HEADLESS_ONLY
 #include "sim_hid_sc60.h"
+#endif
 #include "sim_rtlsdr.h"
 #include "amp_client.h"
 #include "remote_link.h"
@@ -32,8 +38,12 @@
 #define SIM_HTTP_PORT 8080
 
 static int s_serial_fd = -1;
+#ifdef HEADLESS_ONLY
+static bool s_headless = true;
+#else
 static bool s_headless = false;
 static bool s_sim_quiesced = false;
+#endif
 static volatile sig_atomic_t s_quit = 0;
 static bool s_last_rig_online = false;
 static bool s_last_sdr_present = false;
@@ -47,9 +57,11 @@ static void on_sig_quit(int sig)
 
 static uint32_t sim_now_ms(void)
 {
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         return SDL_GetTicks();
     }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L));
@@ -127,6 +139,7 @@ static int serial_transport_tx(const char *data, size_t len, void *user_ctx)
     return (n == (ssize_t)len) ? 0 : -1;
 }
 
+#ifndef HEADLESS_ONLY
 static void on_ui_btn_cat_tx(const char *cat_cmd)
 {
     if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
@@ -139,6 +152,7 @@ static void on_ui_btn_cat_tx(const char *cat_cmd)
     fflush(stdout);
     cat_engine_send_cmd(cat_cmd);
 }
+#endif
 
 static void update_dvs_rx_mute(const cat_rig_state_t *st)
 {
@@ -183,12 +197,15 @@ static void on_rig_state_changed(const cat_rig_state_t *st, void *user_ctx)
         configure_amp_transport(local_amp);
     }
     remote_link_on_local_rig_state(st, sim_now_ms());
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_update_rig_state(st);
     }
     sim_hid_sc60_set_tx_led(st && st->is_tx);
+#endif
 }
 
+#ifndef HEADLESS_ONLY
 static void on_sc60_phone_toggle(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
@@ -215,6 +232,7 @@ static void on_sc60_phone_toggle(void)
         cat_engine_send_cmd(full_cmd);
     }
 }
+#endif
 
 static void on_amp_cat_tx(const char *cat_cmd, void *user_ctx)
 {
@@ -228,9 +246,11 @@ static void on_amp_state_changed(const amp_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
     remote_link_on_local_amp_state(st, sim_now_ms());
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_update_amp_state(st);
     }
+#endif
 }
 
 static void on_sim_amp_remote_ctrl(uint8_t ctrl_type, void *user_ctx)
@@ -257,9 +277,13 @@ static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
 static void on_sim_remote_status(const remote_status_t *st, void *user_ctx)
 {
     (void)user_ctx;
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_update_remote_state(st);
     }
+#else
+    (void)st;
+#endif
 }
 
 static void on_sim_cat_remote_ctrl(uint8_t ctrl_type, uint32_t arg0, uint32_t arg1, void *user_ctx)
@@ -280,6 +304,7 @@ static void on_sim_cat_rx_frame(const char *frame, size_t len, void *user_ctx)
     remote_link_on_local_cat_frame(frame, len);
 }
 
+#ifndef HEADLESS_ONLY
 static void on_sim_remote_cfg_changed(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
@@ -338,6 +363,7 @@ static void on_sim_scope_cfg(bool active, uint32_t if_hz, uint32_t sample_rate_h
 {
     sim_rtlsdr_configure(active, if_hz, sample_rate_hz, gain_db10, ppm);
 }
+#endif
 
 static void print_cli_usage(const char *prog)
 {
@@ -362,6 +388,10 @@ static void print_cli_usage(const char *prog)
         "  - Remote link: TCP/UDP port 9911 (configurable in %s)\n"
         "  - --amp-serial and --amp-ws are mutually exclusive startup overrides (not persisted\n"
         "    until saved from the Web Configurator).\n"
+        "  - Env overrides: SDL_AUDIODRIVER=alsa, FT991A_AUDIO_DEV=<name-or-substring>\n"
+#ifdef HEADLESS_ONLY
+        "  - Built with HEADLESS_ONLY=1 (CLI shack server only; --server is implicit).\n"
+#endif
         "\n"
         "Examples:\n"
         "  %s --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0\n"
@@ -460,7 +490,9 @@ int main(int argc, char **argv)
                !cfg->amp.enabled ? "-" :
                (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? cfg->amp.serial_dev : cfg->amp.ip));
         fflush(stdout);
-    } else {
+    }
+#ifndef HEADLESS_ONLY
+    else {
         lv_init();
         lv_tick_set_cb(SDL_GetTicks);
 
@@ -475,12 +507,15 @@ int main(int argc, char **argv)
         ui_panel_set_remote_cfg_cb(on_sim_remote_cfg_changed);
         ui_panel_set_scope_cfg_cb(on_sim_scope_cfg);
     }
+#endif
 
     sim_rtlsdr_init();
     s_last_sdr_present = sim_rtlsdr_is_present();
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         ui_panel_set_scope_available(s_last_sdr_present);
     }
+#endif
 
     cat_engine_init(serial_transport_tx, &s_serial_fd);
     cat_engine_set_state_cb(on_rig_state_changed, NULL);
@@ -504,9 +539,11 @@ int main(int argc, char **argv)
         const panel_cfg_t *cfg = btn_store_get_cfg();
         configure_amp_transport(false);
         sim_audio_init(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+#ifndef HEADLESS_ONLY
         if (!s_headless) {
             sim_hid_sc60_init(on_sc60_phone_toggle);
         }
+#endif
     }
 
     if (btn_store_get_cfg()->http_enabled) {
@@ -519,18 +556,23 @@ int main(int argc, char **argv)
         if (s_headless) {
             printf("[SERVER] Web Configurator: http://%s\n", lan_addr);
             fflush(stdout);
-        } else {
+        }
+#ifndef HEADLESS_ONLY
+        else {
             ui_panel_set_net_status(lan_addr);
         }
+#endif
     }
 
     while (!s_quit) {
+#ifndef HEADLESS_ONLY
         if (!s_headless && s_sim_quiesced) {
             uint32_t sleep_ms = lv_timer_handler();
             if (sleep_ms > 25) sleep_ms = 25;
             usleep(sleep_ms * 1000);
             continue;
         }
+#endif
 
         uint32_t now_ms = sim_now_ms();
 
@@ -544,27 +586,33 @@ int main(int argc, char **argv)
 
         sim_amp_ws_poll(now_ms);
         sim_amp_serial_poll(now_ms);
+#ifndef HEADLESS_ONLY
         if (!s_headless) {
             sim_hid_sc60_poll(now_ms);
         }
+#endif
         if (!sim_rtlsdr_is_live_hw() && (now_ms - s_last_sdr_probe_ms) >= 3000U) {
             s_last_sdr_probe_ms = now_ms;
             bool present = sim_rtlsdr_is_present();
             if (present != s_last_sdr_present) {
                 s_last_sdr_present = present;
                 remote_link_set_local_sdr_present(present);
+#ifndef HEADLESS_ONLY
                 if (!s_headless) {
                     ui_panel_set_scope_available(present);
                 }
+#endif
             }
         }
         sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
         remote_link_tick(now_ms);
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
+#ifndef HEADLESS_ONLY
         if (!s_headless) {
             ui_panel_tick();
         }
+#endif
 
         if (sim_http_poll()) {
             panel_cfg_t *cfg = btn_store_get_cfg();
@@ -577,9 +625,11 @@ int main(int argc, char **argv)
             remote_link_apply_config(&cfg->remote, now_ms);
             update_dvs_rx_mute(cat_engine_get_state());
             sim_audio_configure(cfg->headset.enabled && !cfg->remote.no_audio, cfg->remote.role);
+#ifndef HEADLESS_ONLY
             if (!s_headless) {
                 ui_panel_reload_all();
             }
+#endif
         }
 
         if (s_headless) {
@@ -601,11 +651,14 @@ int main(int argc, char **argv)
             } else {
                 usleep(2000);
             }
-        } else {
+        }
+#ifndef HEADLESS_ONLY
+        else {
             uint32_t sleep_ms = lv_timer_handler();
             if (sleep_ms > 10) sleep_ms = 10;
             usleep(sleep_ms * 1000);
         }
+#endif
     }
 
     printf("\n[SIM] Shutting down cleanly...\n");
@@ -613,9 +666,11 @@ int main(int argc, char **argv)
     configure_amp_transport(false);
     remote_link_shutdown();
     sim_rtlsdr_shutdown();
+#ifndef HEADLESS_ONLY
     if (!s_headless) {
         sim_hid_sc60_shutdown();
     }
+#endif
     sim_audio_shutdown();
     if (s_serial_fd >= 0) {
         close(s_serial_fd);
