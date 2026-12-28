@@ -195,6 +195,51 @@ static size_t b64_encode(const uint8_t *in, size_t len, char *out, size_t out_sz
     return o;
 }
 
+static void init_ws_token(char out_hex[33])
+{
+    uint8_t rnd[16];
+    size_t got = 0U;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (got < sizeof(rnd)) {
+            ssize_t n = read(fd, rnd + got, sizeof(rnd) - got);
+            if (n > 0) got += (size_t)n;
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+        }
+        close(fd);
+    }
+    if (got < sizeof(rnd)) {
+        struct timespec ts1, ts2;
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        clock_gettime(CLOCK_REALTIME, &ts2);
+        uint8_t seed[40];
+        memset(seed, 0, sizeof(seed));
+        memcpy(seed + 0, &ts1, sizeof(ts1) <= 16U ? sizeof(ts1) : 16U);
+        memcpy(seed + 16, &ts2, sizeof(ts2) <= 16U ? sizeof(ts2) : 16U);
+        uint32_t pid = (uint32_t)getpid();
+        wire_wr_u32(seed + 32, pid);
+        uint8_t dig[20];
+        sha1_digest(seed, sizeof(seed), dig);
+        memcpy(rnd, dig, sizeof(rnd));
+    }
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+        out_hex[i * 2U]      = k_hex[(rnd[i] >> 4) & 0x0FU];
+        out_hex[i * 2U + 1U] = k_hex[rnd[i] & 0x0FU];
+    }
+    out_hex[32] = '\0';
+}
+
+static bool ct_streq(const char *a, const char *b, size_t len)
+{
+    uint8_t diff = 0U;
+    for (size_t i = 0; i < len; i++) {
+        diff |= (uint8_t)((uint8_t)a[i] ^ (uint8_t)b[i]);
+    }
+    return (diff == 0U);
+}
+
 /* --- Exact IMA-ADPCM codec matching remote_link.c (used for PCM16<->WAN fallback) --- */
 static const int8_t k_ima_idx_tbl[16] = {
     -1, -1, -1, -1, 2, 4, 6, 8,
@@ -393,6 +438,7 @@ static struct {
     uint16_t cfg_http_port;
     char     cfg_file_path[256];
     char     mox_off_cmd[64];
+    char     ws_token[33];
 
     /* Listening + HTTP pool */
     int        listen_fd;
@@ -1586,7 +1632,7 @@ static void http_send_all(int fd, const char *data, size_t len)
 static void http_send_resp(int fd, const char *status, const char *ctype,
                            const char *extra_hdr, const char *body, size_t blen)
 {
-    char hdr[384];
+    char hdr[512];
     int hlen = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %s\r\n"
         "Content-Type: %s\r\n"
@@ -1632,8 +1678,71 @@ static bool http_extract_header_ci(const char *req, size_t rlen, const char *nam
     return false;
 }
 
+static bool http_is_https_proxied(const char *req, size_t rlen)
+{
+    char proto[32];
+    if (!http_extract_header_ci(req, rlen, "X-Forwarded-Proto", proto, sizeof(proto))) {
+        return false;
+    }
+    size_t len = 0U;
+    while (proto[len] && proto[len] != ',' && proto[len] != ' ' && proto[len] != '\t') {
+        proto[len] = (char)tolower((unsigned char)proto[len]);
+        len++;
+    }
+    return (len == 5U && memcmp(proto, "https", 5U) == 0);
+}
+
+static bool http_has_valid_ws_cookie(const char *req, size_t rlen)
+{
+    const char *p = req;
+    const char *end = req + rlen;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (llen > 7U &&
+            tolower((unsigned char)p[0]) == 'c' &&
+            tolower((unsigned char)p[1]) == 'o' &&
+            tolower((unsigned char)p[2]) == 'o' &&
+            tolower((unsigned char)p[3]) == 'k' &&
+            tolower((unsigned char)p[4]) == 'i' &&
+            tolower((unsigned char)p[5]) == 'e' &&
+            p[6] == ':') {
+            const char *v = p + 7U;
+            const char *vend = p + llen;
+            while (v < vend) {
+                while (v < vend && (*v == ' ' || *v == '\t' || *v == ';')) v++;
+                if (v >= vend) break;
+                const char *semi = memchr(v, ';', (size_t)(vend - v));
+                const char *tok_end = semi ? semi : vend;
+                while (tok_end > v && (tok_end[-1] == '\r' || tok_end[-1] == ' ' || tok_end[-1] == '\t')) {
+                    tok_end--;
+                }
+                size_t tlen = (size_t)(tok_end - v);
+                if (tlen == 10U + 32U && memcmp(v, "ft991a_ws=", 10U) == 0) {
+                    if (ct_streq(v + 10U, s_wb.ws_token, 32U)) {
+                        return true;
+                    }
+                }
+                if (!semi) break;
+                v = semi + 1;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return false;
+}
+
 static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
 {
+    if (!http_has_valid_ws_cookie((const char *)hc->rx, hdr_len)) {
+        http_send_resp(hc->fd, "403 Forbidden", "text/plain", NULL, "Auth cookie required", 20);
+        close(hc->fd); hc->fd = -1; hc->rx_len = 0U;
+        printf("[WEB] Rejected WS upgrade (403: missing/invalid cookie)\n");
+        fflush(stdout);
+        return;
+    }
+
     char key[128];
     if (!http_extract_header_ci((const char *)hc->rx, hdr_len, "Sec-WebSocket-Key", key, sizeof(key))) {
         http_send_resp(hc->fd, "400 Bad Request", "text/plain", NULL, "Missing WS key", 14);
@@ -1746,8 +1855,14 @@ static void poll_http_clients(uint32_t now_ms)
         } else if (strncmp((char *)hc->rx, "GET / ", 6) == 0 ||
                    strncmp((char *)hc->rx, "GET /index.html ", 16) == 0 ||
                    strncmp((char *)hc->rx, "GET /?", 6) == 0) {
+            bool is_https = http_is_https_proxied((const char *)hc->rx, hdr_len);
+            char extra[192];
+            snprintf(extra, sizeof(extra),
+                     "Cache-Control: no-store\r\n"
+                     "Set-Cookie: ft991a_ws=%s; Path=/; HttpOnly; SameSite=Strict%s\r\n",
+                     s_wb.ws_token, is_https ? "; Secure" : "");
             http_send_resp(hc->fd, "200 OK", "text/html; charset=utf-8",
-                           "Cache-Control: no-cache\r\n",
+                           extra,
                            k_web_mobile_html, strlen(k_web_mobile_html));
         } else {
             http_send_resp(hc->fd, "404 Not Found", "text/plain", NULL, "Not Found", 9);
@@ -1965,6 +2080,7 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
+    init_ws_token(s_wb.ws_token);
 
     s_wb.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (s_wb.listen_fd < 0) { perror("socket"); return 1; }
