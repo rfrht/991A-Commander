@@ -101,6 +101,19 @@ else()
     message(STATUS "libopus not found - WAN audio will use built-in IMA-ADPCM fallback")
 endif()
 
+add_executable(ft991a_web
+    web_bridge.c
+)
+target_include_directories(ft991a_web PRIVATE
+    ../components/app_core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+target_compile_options(ft991a_web PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(ft991a_web PRIVATE
+    pthread
+    m
+)
+
 target_link_libraries(ft991a_sim PRIVATE
     pthread
     m
