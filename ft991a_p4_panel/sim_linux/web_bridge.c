@@ -82,7 +82,9 @@
 #define WS_TX_INIT_CAP         32768U
 #define WS_TX_MAX_CAP          393216U
 #define CFG_JSON_MAX           262144U
-#define WS_HB_TIMEOUT_MS       3000U
+#define WS_TX_HB_TIMEOUT_MS    3000U
+#define WS_RX_HB_TIMEOUT_MS    10000U
+#define WS_PING_INTERVAL_MS    2000U
 #define TX_HOLD_MS             2000U
 #define MTR_PUSH_MS            80U
 #define RL_RECONNECT_MS        1000U
@@ -452,6 +454,7 @@ static struct {
     size_t     ws_tx_cap;
     size_t     ws_tx_len;
     uint32_t   ws_last_rx_ms;
+    uint32_t   ws_last_ping_ms;
     bool       ws_tx_keyed;
 
     /* Audio & S-meter session preferences */
@@ -1578,6 +1581,8 @@ static void ws_consume_rx(uint32_t now_ms)
             return;
         } else if (op == 0x09U) {
             (void)ws_queue_frame(0x0AU, pl, (plen <= 125U) ? plen : 0U, now_ms);
+        } else if (op == 0x0AU) {
+            /* Pong received (ws_last_rx_ms refreshed on recv) */
         }
 
         size_t tot = hdr + plen;
@@ -1790,11 +1795,12 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     s_wb.ws_rx_len = 0U;
     s_wb.ws_tx_len = 0U;
     s_wb.ws_last_rx_ms = now_ms;
+    s_wb.ws_last_ping_ms = now_ms;
     s_wb.ws_tx_keyed = false;
     s_wb.want_audio = false;
     s_wb.want_pcm16 = false;
     s_wb.audio_busy = false;
-    s_wb.smeter_user_req = false;
+    s_wb.smeter_user_req = true;
     if (extra > 0U && extra < sizeof(s_wb.ws_rx)) {
         memcpy(s_wb.ws_rx, hc->rx + hdr_len, extra);
         s_wb.ws_rx_len = extra;
@@ -1876,7 +1882,7 @@ static void poll_http_clients(uint32_t now_ms)
 /* --- Multi-state deck polling (mirrors cat_engine.c remote_client_mode) --- */
 static void tick_deck_polls(uint32_t now_ms)
 {
-    if (!s_wb.rl_connected || !s_wb.rig.online || s_wb.smeter_sent_on) return;
+    if (!s_wb.rl_connected || !s_wb.rig.online) return;
 
     if (s_wb.rig.trx_state == 3U) {
         if (s_wb.tx_poll_cnt <= 0 || (now_ms - s_wb.last_btn_poll_ms) < 250U) return;
@@ -1895,7 +1901,9 @@ static void tick_deck_polls(uint32_t now_ms)
     }
 
     if (s_wb.rx_poll_cnt <= 0) return;
-    if ((now_ms - s_wb.last_btn_poll_ms) >= 120U) {
+    uint32_t prio_ms = s_wb.smeter_sent_on ? 150U : 120U;
+    uint32_t per_ms  = s_wb.smeter_sent_on ? 1000U : 350U;
+    if ((now_ms - s_wb.last_btn_poll_ms) >= prio_ms) {
         for (int i = 0; i < s_wb.rx_poll_cnt; i++) {
             if (s_wb.rx_polls[i].last_ms == 0U) {
                 s_wb.rx_polls[i].last_ms = (now_ms == 0U) ? 1U : now_ms;
@@ -1905,7 +1913,7 @@ static void tick_deck_polls(uint32_t now_ms)
             }
         }
     }
-    if ((now_ms - s_wb.last_btn_poll_ms) >= 350U) {
+    if ((now_ms - s_wb.last_btn_poll_ms) >= per_ms) {
         for (int off = 0; off < s_wb.rx_poll_cnt; off++) {
             int idx = (s_wb.rx_poll_cur + off) % s_wb.rx_poll_cnt;
             poll_item_t *it = &s_wb.rx_polls[idx];
@@ -1924,12 +1932,20 @@ static void bridge_tick(uint32_t now_ms)
 {
     if (s_wb.ws_fd < 0) return;
 
-    if ((now_ms - s_wb.ws_last_rx_ms) >= WS_HB_TIMEOUT_MS) {
-        printf("[WEB] Browser heartbeat timeout (>%ums) -> closing session\n",
-               (unsigned)WS_HB_TIMEOUT_MS);
+    bool tx_active = (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed);
+    uint32_t ws_tmo = tx_active ? WS_TX_HB_TIMEOUT_MS : WS_RX_HB_TIMEOUT_MS;
+    if ((now_ms - s_wb.ws_last_rx_ms) >= ws_tmo) {
+        printf("[WEB] Browser heartbeat timeout (>%ums, %s) -> closing session\n",
+               (unsigned)ws_tmo, tx_active ? "TX" : "RX");
         fflush(stdout);
         ws_drop_session(now_ms, true);
         return;
+    }
+    if ((now_ms - s_wb.ws_last_ping_ms) >= WS_PING_INTERVAL_MS &&
+        (now_ms - s_wb.ws_last_rx_ms) >= WS_PING_INTERVAL_MS) {
+        static const uint8_t k_ping[4] = { 'F', '9', 'K', 'A' };
+        s_wb.ws_last_ping_ms = now_ms;
+        (void)ws_queue_frame(0x09U, k_ping, sizeof(k_ping), now_ms);
     }
 
     if (s_wb.rl_tcp_fd < 0) {
