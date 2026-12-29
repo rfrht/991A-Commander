@@ -1,56 +1,20 @@
 # Build, Installation & Deployment Guide
 
+> **NOTE 1 -- Valid HTTPS Required for Two-Way Mobile Audio (TX & RX):**
+> Modern mobile browsers strictly block both `AudioWorklet` (RX speaker playback) and `getUserMedia()` (TX microphone capture) on plain HTTP or untrusted self-signed certificates. To get working two-way audio on a smartphone, you **must** serve the Mobile Web UI over a **valid, trusted HTTPS session**. You can deploy this either behind a local **`nginx` TLS reverse proxy** (Let's Encrypt via HTTP-01 on `:443` or DNS-01 on a custom port) or using the **Cloudflare Free Tier** (Cloudflare Tunnel `cloudflared` or Cloudflare proxied DNS on supported HTTPS ports, gated with Cloudflare Access or local `nginx` Basic Auth).
+
+> **NOTE 2 -- Validated Mobile Platform:**
+> The Mobile Web UI (`ft991a_web`) was developed and validated on **Apple iPhone / iOS Safari** (iOS 27.2). Android Chrome / Chromium implements the same standard Web APIs (`AudioWorklet`, WebCodecs Opus with automatic ADPCM fallback, `getUserMedia`, Wake Lock, and `MediaSession`) and should be largely compatible, but has **not** been hardware-validated on Android devices.
+
 This guide covers building and deploying **FT-991A Commander** across all supported platforms:
-1. **Linux Desktop GUI** (`ft991a_sim` + `ft991a_web`)
-2. **Headless Raspberry Pi Shack Server** (`HEADLESS_ONLY=ON` with native ALSA, `ft991a_web`, `nginx` HTTPS reverse proxy, and `systemd` services)
-3. **ESP32-P4 Touchscreen Firmware** (`Guition JC1060P470C_I_W_Y`)
+1. **Headless Raspberry Pi Shack Server** (`HEADLESS_ONLY=ON` with native ALSA, `ft991a_web`, HTTPS reverse proxy / Cloudflare, and `systemd` services)
+2. **ESP32-P4 Touchscreen Firmware** (`Guition JC1060P470C_I_W_Y`)
+3. **Linux Desktop Client** (`sim_linux` GUI with SDL2/LVGL)
 
 ---
 
-## 1. Linux Desktop Build (`sim_linux`)
-
-The default CMake build compiles both `sim_linux/build/ft991a_sim` (desktop GUI client / local shack controller / headless `--server`) and `sim_linux/build/ft991a_web` (local mobile WebSocket/HTTP bridge).
-
-### Prerequisites
-* CMake >= 3.20, GCC or Clang (`C11`), `pkg-config`
-* `SDL2` (`SDL2-devel` / `libsdl2-dev`)
-* **Optional (Recommended):**
-  * `libopus` -- enables low-bitrate Opus audio over WAN links (otherwise falls back to built-in IMA-ADPCM).
-  * `librtlsdr` -- enables live RTL-SDR IF panadapter and waterfall capture (otherwise falls back to synthetic RF test beacons).
-
-#### Fedora
-```bash
-sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
-```
-
-#### RHEL 8 / Rocky Linux 8 / AlmaLinux 8
-Enable CodeReady Linux Builder (CRB) / PowerTools and EPEL first for `opus-devel` and `rtl-sdr-devel`:
-```bash
-sudo subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
-sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
-```
-
-#### Debian / Ubuntu (Desktop)
-```bash
-sudo apt update
-sudo apt install -y build-essential cmake pkg-config libsdl2-dev libopus-dev librtlsdr-dev
-```
-
-### Configure & Compile
-```bash
-cmake -B sim_linux/build -S sim_linux
-cmake --build sim_linux/build -j
-```
-
-Confirm CMake detects the optional libraries during configuration:
-* `Opus WAN audio codec ENABLED (libopus found)`
-* `RTL-SDR support ENABLED (librtlsdr found)`
-
-*(LVGL v9.2.2 is fetched automatically via CMake `FetchContent` during the first desktop configure.)*
-
----
-
-## 2. Headless Raspberry Pi Shack Server (`HEADLESS_ONLY=ON`)
+## 1. Headless Raspberry Pi Shack Server (`HEADLESS_ONLY=ON`)
+This workload is supported from a Raspberry Pi B+ V. 1.2 and onward.
 
 On a fresh vanilla **Raspberry Pi OS (Debian Bookworm or Trixie)**, enable `-DHEADLESS_ONLY=ON` to skip LVGL, SDL2, and HID completely. CMake auto-detects `libasound2-dev` and builds `ft991a_sim` with the **native ALSA** backend (zero SDL2/hotplug overhead, 80 ms hardware ring headroom, on-demand PCM2903B open/close, and ARMv6-safe Opus complexity) alongside the lightweight pure-C **`ft991a_web`** mobile bridge (~1.5 MB RSS).
 
@@ -63,10 +27,10 @@ sudo apt install -y git build-essential cmake pkg-config libasound2-dev libopus-
 # Optional: only needed if plugging an RTL-SDR dongle into the Pi for remote panadapter
 sudo apt install -y librtlsdr-dev
 
-# Required for HTTPS Mobile Web UI (iOS Safari AudioWorklet & microphone require TLS)
+# Required for local nginx HTTPS reverse proxy (skip if terminating TLS via Cloudflare Tunnel)
 sudo apt install -y nginx apache2-utils certbot
 ```
-*(If you plan to use HTTP-01 certificate validation on port 80, also install `python3-certbot-nginx`.)*
+*(If you plan to use Let's Encrypt HTTP-01 certificate validation on port 80, also install `python3-certbot-nginx`.)*
 
 ### Fast RAM Build in `/tmp` (`tmpfs` Trick)
 Building inside `/tmp` avoids thousands of small compiler writes to the microSD card and is dramatically faster. If `/tmp` is not already a `tmpfs` on your Pi, you can mount a temporary RAM disk (on 512 MB models such as Pi B+ / Pi Zero, use `size=192M` and compile with `-j1` to avoid OOM; on Pi 3 / 4 / 5, use `-j$(nproc)`):
@@ -96,16 +60,18 @@ cp /tmp/ft991a-build/ft991a_web sim_linux/build/ft991a_web
 
 ---
 
-## 3. HTTPS Mobile Web UI (`ft991a_web` + `nginx` TLS)
+## 2. HTTPS Mobile Web UI (`ft991a_web` + `nginx` TLS or Cloudflare Free Tier)
 
-Modern mobile browsers (especially **iOS Safari**) strictly require a **Secure Context (`https://`)** for both `AudioWorklet` RX playback and `getUserMedia()` microphone TX capture. Run `ft991a_web` bound exclusively to loopback (`127.0.0.1:8081`) behind `nginx` TLS.
+Keep `ft991a_web` bound exclusively to loopback (`127.0.0.1:8081`) and terminate HTTPS in front of it using **Option A (`nginx` + Let's Encrypt)** or **Option B (Cloudflare Free Tier)**.
 
-### 3.1 Create HTTP Basic Auth Credentials
+### Option A: Local `nginx` Reverse Proxy + Let's Encrypt
+
+#### 2.1 Create HTTP Basic Auth Credentials
 ```bash
 sudo htpasswd -c /etc/nginx/.htpasswd_ft991a <your_username>
 ```
 
-### 3.2 Provision a Trusted TLS Certificate (Let's Encrypt)
+#### 2.2 Provision a Trusted TLS Certificate (Let's Encrypt)
 * **Standard port 443 (port 80 forwarded to the Pi):**
   ```bash
   sudo certbot certonly --nginx -d radio.example.com
@@ -116,7 +82,7 @@ sudo htpasswd -c /etc/nginx/.htpasswd_ft991a <your_username>
   ```
   Create the `_acme-challenge` TXT record Certbot displays, wait for DNS propagation, and press Enter.
 
-### 3.3 Install the `nginx` Reverse-Proxy Config
+#### 2.3 Install the `nginx` Reverse-Proxy Config
 The repository ships a ready-to-copy reference template at **`deploy/nginx-ft991a.conf`** (configured for Debian Trixie's `http2 on;` syntax, `absolute_redirect off;`, `satisfy any;` passwordless LAN bypass + external Basic Auth, and cookie-authenticated `/ws` so iOS Safari prompts only once on cellular).
 
 ```bash
@@ -136,14 +102,19 @@ sudo nginx -t && sudo systemctl reload nginx
 
 *(Note: If you mount `/var/log` on `tmpfs`, add `d /var/log/nginx 0755 www-data adm -` to `/etc/tmpfiles.d/nginx.conf` and run `sudo systemd-tmpfiles --create /etc/tmpfiles.d/nginx.conf` so `/var/log/nginx` is recreated automatically on boot.)*
 
-### 3.4 Seamless Internal LAN Access (Valid TLS Certificate on Wi-Fi)
+#### 2.4 Seamless Internal LAN Access (Valid TLS Certificate on Wi-Fi)
 Connecting directly to `https://<pi-lan-ip>` triggers a certificate hostname mismatch. Keep using the exact same `https://radio.example.com:<port>/` URL on both home Wi-Fi and cellular by configuring:
 * **Split-Horizon DNS (Recommended):** Map `radio.example.com` to your Pi's LAN IP on your local router/DNS server (e.g., `address=/radio.example.com/172.16.6.12` in `dnsmasq`, a `local-data:` entry in Unbound, or a Local DNS Record in Pi-hole / AdGuard Home). On iOS Wi-Fi settings for your home SSID, disable *Limit IP Address Tracking* if Safari bypasses local DNS.
 * **Hairpin NAT / NAT Reflection (Optional Companion):** Enable NAT reflection on your router's port-forward rule so instant 5G-to-Wi-Fi handovers keep working even while a device still holds a cached public IP.
 
+### Option B: Cloudflare Free Tier (Zero Port Forwarding or Proxied DNS)
+* **Cloudflare Tunnel (`cloudflared`, Recommended if you cannot open router ports):** Run `cloudflared` on the Pi and publish `radio.example.com` over HTTPS (`:443`) with WebSockets enabled automatically (no Let's Encrypt renewals or inbound firewall rules needed).
+* **Cloudflare Proxied DNS (Orange Cloud):** Works with a local `nginx` origin on Cloudflare's supported HTTPS ports (`443`, `2053`, `2083`, `2087`, `2096`, `8443`). Arbitrary ports such as `1111` are not proxied by Cloudflare's free tier.
+* **Mandatory Upstream Authentication:** `ft991a_web` has no built-in login screen -- it trusts `GET /` to mint the `ft991a_ws` session cookie. Never point a public Cloudflare Tunnel straight to `http://127.0.0.1:8081` without authentication. Either protect the hostname with **Cloudflare Access (Zero Trust Free Tier)** (ensuring `/worklet.js` and `/manifest.json` are permitted once authenticated, or bypassed cleanly), or point the tunnel to your local **`nginx`** instance with HTTP Basic Auth.
+
 ---
 
-## 4. `systemd` Auto-Start Services (Raspberry Pi / Linux Server)
+## 3. `systemd` Auto-Start Services (Raspberry Pi / Linux Server)
 
 Reference unit files are versioned under **`deploy/ft991a-sim.service`** (shack server `:9911`/`:8080`) and **`deploy/ft991a-web.service`** (mobile web bridge `127.0.0.1:8081`).
 
@@ -169,7 +140,7 @@ journalctl -u ft991a-sim.service -u ft991a-web.service -n 30 --no-pager
 
 ---
 
-## 5. ESP32-P4 Firmware Build (`JC1060P470C_I_W_Y`)
+## 4. ESP32-P4 Firmware Build (`JC1060P470C_I_W_Y`)
 
 ### Prerequisites
 * **ESP-IDF >= 5.3** (tested with **ESP-IDF v6.1.1**) with the `esp32p4` toolchain installed and sourced (`export.sh`).
@@ -189,17 +160,17 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ---
 
-## 6. Running the Linux Binaries Manually
+## 5. Running the Linux Binaries Manually
 
 Run `./sim_linux/build/ft991a_sim --help` or `./sim_linux/build/ft991a_web --help` at any time for the complete option summary.
 
 ### `ft991a_sim` Launch Modes
 ```bash
-# Local Mode (Direct Shack Desktop)
-./sim_linux/build/ft991a_sim /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0
-
 # Headless Server Mode (SSH / Raspberry Pi)
 ./sim_linux/build/ft991a_sim --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0
+
+# Local Mode (Direct Shack Desktop)
+./sim_linux/build/ft991a_sim /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0
 
 # Remote Desktop Client Mode (configure host/IP in Wi-Fi modal or http://localhost:8080)
 ./sim_linux/build/ft991a_sim
@@ -221,7 +192,7 @@ Run `./sim_linux/build/ft991a_sim --help` or `./sim_linux/build/ft991a_web --hel
 ### `ft991a_web` CLI Options
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `--listen <IP:PORT>` | `127.0.0.1:8081` | HTTP/WebSocket bind address (keep on loopback behind `nginx` TLS) |
+| `--listen <IP:PORT>` | `127.0.0.1:8081` | HTTP/WebSocket bind address (keep on loopback behind `nginx` TLS or Cloudflare) |
 | `--server <IP:PORT>` | `127.0.0.1:9911` | Target `ft991a_sim --server` TCP/UDP remote-link address |
 | `--http-cfg <URL>` | `127.0.0.1:8080` | `ft991a_sim` HTTP `/api/config` endpoint for live deck sync |
 | `--config <PATH>` | `buttons.json` | Fallback local JSON path if `:8080` is disabled |
@@ -229,7 +200,7 @@ Run `./sim_linux/build/ft991a_sim --help` or `./sim_linux/build/ft991a_web --hel
 
 ---
 
-## 7. Operational & OS Notes
+## 6. Operational & OS Notes
 
 ### FT-991A Menu Settings
 * Set **031 CAT RATE** to `38400 bps` (matching `38400 8N1`).
@@ -271,5 +242,49 @@ sudo modprobe -r dvb_usb_rtl28xxu
 ### Firewall & WAN Port Forwarding
 * **LAN:** Allow inbound **TCP `9911`**, **UDP `9911`**, your `nginx` HTTPS port (e.g., **TCP `443`** or **`1111`**), and (optionally) **TCP `8080`** on the `SERVER` host firewall. Keep `ft991a_web` bound strictly to `127.0.0.1:8081`.
 * **WAN (Desktop / ESP32-P4 Clients):** Forward **TCP `9911`** and **UDP `9911`** on your router (ideally restricted to known IPs or over WireGuard/VPN).
-* **WAN (Smartphone HTTPS Web UI):** Forward your `nginx` TLS port (e.g., **TCP `443`** or **`1111`**) to the Raspberry Pi. Never expose raw `:8080` or `:8081` directly to the public internet.
+* **WAN (Smartphone HTTPS Web UI):** Forward your `nginx` TLS port (e.g., **TCP `443`** or **`1111`**) to the Raspberry Pi, or use Cloudflare Tunnel with zero open ports. Never expose raw `:8080` or `:8081` directly to the public internet.
 * **Stability:** Prefer wired RJ45 Ethernet over Wi-Fi on both the station server and the ESP32-P4 panel.
+
+---
+
+## 7. Linux Desktop Client Build (`sim_linux` GUI)
+
+The default desktop CMake build (`HEADLESS_ONLY=OFF`) compiles both `sim_linux/build/ft991a_sim` (full 1024x600 SDL2/LVGL desktop client or local shack controller with audio and SC-60 HID) and `sim_linux/build/ft991a_web`.
+
+### Prerequisites
+* CMake >= 3.20, GCC or Clang (`C11`), `pkg-config`
+* `SDL2` (`SDL2-devel` / `libsdl2-dev`)
+* **Optional (Recommended):**
+  * `libopus` -- enables low-bitrate Opus audio over WAN links (otherwise falls back to built-in IMA-ADPCM).
+  * `librtlsdr` -- enables live RTL-SDR IF panadapter and waterfall capture (otherwise falls back to synthetic RF test beacons).
+
+#### Fedora
+```bash
+sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
+```
+
+#### RHEL 8 / Rocky Linux 8 / AlmaLinux 8
+Enable CodeReady Linux Builder (CRB) / PowerTools and EPEL first for `opus-devel` and `rtl-sdr-devel`:
+```bash
+sudo subscription-manager repos --enable codeready-builder-for-rhel-8-$(arch)-rpms
+sudo dnf install -y gcc cmake pkgconf-pkg-config SDL2-devel opus-devel rtl-sdr-devel
+```
+
+#### Debian / Ubuntu (Desktop)
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake pkg-config libsdl2-dev libopus-dev librtlsdr-dev
+```
+
+### Configure, Compile & Run
+```bash
+cmake -B sim_linux/build -S sim_linux
+cmake --build sim_linux/build -j
+./sim_linux/build/ft991a_sim
+```
+
+Confirm CMake detects the optional libraries during configuration:
+* `Opus WAN audio codec ENABLED (libopus found)`
+* `RTL-SDR support ENABLED (librtlsdr found)`
+
+*(LVGL v9.2.2 is fetched automatically via CMake `FetchContent` during the first desktop configure. Open the top-bar Wi-Fi / Remote modal or `http://localhost:8080` to configure `CLIENT` mode pointing at your Raspberry Pi server.)*
