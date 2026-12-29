@@ -50,12 +50,18 @@
 #define RL_UDP_HB_PING         10U
 #define RL_UDP_HB_PONG         11U
 #define RL_UDP_AUDIO_PCM16     12U
+#define RL_UDP_AUDIO_OPUS      13U
 #define RL_UDP_AUDIO_ADPCM     14U
 #define RL_UDP_FAST_METER      15U
 #define RL_UDP_AMP_RF          16U
 
 #define RL_CAP_PCM16           (1U << 0)
+#define RL_CAP_OPUS            (1U << 1)
 #define RL_CAP_ADPCM           (1U << 2)
+
+#define WB_AUD_ADPCM           0U
+#define WB_AUD_PCM16           1U
+#define WB_AUD_OPUS            2U
 
 #define RL_CODEC_NONE          0U
 #define RL_CODEC_PCM16         1U
@@ -459,7 +465,7 @@ static struct {
 
     /* Audio & S-meter session preferences */
     bool       want_audio;
-    bool       want_pcm16;
+    uint8_t    want_aud_mode;
     bool       audio_busy;
     bool       smeter_user_req;
     bool       smeter_sent_on;
@@ -768,13 +774,23 @@ static void rl_close_sockets(bool polite_disc)
     s_wb.st_dirty = true;
 }
 
+static const char *wb_aud_mode_str(uint8_t mode)
+{
+    if (mode == WB_AUD_OPUS)  return "opus";
+    if (mode == WB_AUD_PCM16) return "pcm16";
+    return "adpcm";
+}
+
 static void rl_send_hello(uint32_t now_ms)
 {
     uint8_t hello[8];
     if (!s_wb.want_audio) {
         hello[0] = 1U;
         hello[1] = 0U;
-    } else if (s_wb.want_pcm16) {
+    } else if (s_wb.want_aud_mode == WB_AUD_OPUS) {
+        hello[0] = 1U;
+        hello[1] = (uint8_t)(RL_CAP_OPUS | RL_CAP_ADPCM);
+    } else if (s_wb.want_aud_mode == WB_AUD_PCM16) {
         hello[0] = 0U;
         hello[1] = (uint8_t)(RL_CAP_PCM16 | RL_CAP_ADPCM);
     } else {
@@ -1142,8 +1158,13 @@ static void rl_poll_udp(uint32_t now_ms)
             s_wb.amp.out_fwd_peak_x10 = wire_rd_u16(pl + 6);
             s_wb.amp.swr_x100         = wire_rd_u16(pl + 8);
             s_wb.mtr_dirty = true;
+        } else if (type == RL_UDP_AUDIO_OPUS && plen >= 1U && s_wb.want_audio && s_wb.ws_fd >= 0) {
+            uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
+            out[0] = 0x03U;
+            memcpy(out + 1, pl, plen);
+            (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
         } else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U && s_wb.want_audio && s_wb.ws_fd >= 0) {
-            if (!s_wb.want_pcm16) {
+            if (s_wb.want_aud_mode != WB_AUD_PCM16) {
                 uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
                 out[0] = 0x01U;
                 memcpy(out + 1, pl, plen);
@@ -1318,7 +1339,7 @@ static void push_state_json(uint32_t now_ms)
         (unsigned)s_wb.rig.dvs_ch, s_wb.rig.dvs_in_tx ? 1U : 0U, (unsigned)s_wb.rig.dvs_rem_sec,
         s_wb.rig.swr_tripped ? 1U : 0U, (unsigned)s_wb.rig.swr_trip_x10,
         (unsigned)s_wb.rl_codec, s_wb.audio_busy ? 1U : 0U,
-        s_wb.want_pcm16 ? "pcm16" : "adpcm", (unsigned)s_wb.rl_rtt_ms,
+        wb_aud_mode_str(s_wb.want_aud_mode), (unsigned)s_wb.rl_rtt_ms,
         s_wb.smeter_user_req ? 1U : 0U,
         (unsigned)s_wb.amp.state, s_wb.amp.ws_conn ? 1U : 0U, s_wb.amp.fast_link ? 1U : 0U,
         s_wb.amp.disc_flash ? 1U : 0U, (unsigned)s_wb.amp.pwr_lvl,
@@ -1389,6 +1410,7 @@ static void ws_drop_session(uint32_t now_ms, bool disarm)
     s_wb.ws_tx_len = 0U;
     s_wb.ws_tx_keyed = false;
     s_wb.want_audio = false;
+    s_wb.want_aud_mode = WB_AUD_ADPCM;
     s_wb.audio_busy = false;
     s_wb.smeter_user_req = false;
     s_wb.rx_poll_cnt = 0;
@@ -1478,11 +1500,12 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
         char mode[16] = "adpcm";
         if (json_get_u32(txt, "en", &en)) {
             (void)json_get_str(txt, "m", mode, sizeof(mode));
-            bool new_en  = (en != 0U);
-            bool new_pcm = (strcmp(mode, "pcm16") == 0);
-            if (new_en != s_wb.want_audio || (new_en && new_pcm != s_wb.want_pcm16)) {
+            bool new_en = (en != 0U);
+            uint8_t new_mode = (strcmp(mode, "opus") == 0) ? WB_AUD_OPUS
+                             : ((strcmp(mode, "pcm16") == 0) ? WB_AUD_PCM16 : WB_AUD_ADPCM);
+            if (new_en != s_wb.want_audio || (new_en && new_mode != s_wb.want_aud_mode)) {
                 s_wb.want_audio = new_en;
-                s_wb.want_pcm16 = new_pcm;
+                s_wb.want_aud_mode = new_mode;
                 s_wb.audio_busy = false;
                 rl_reconnect_now(now_ms);
             }
@@ -1535,6 +1558,10 @@ static void ws_handle_binary(const uint8_t *pl, size_t plen)
             uint8_t enc[4 + 160];
             size_t elen = ima_encode_block(&s_wb.tx_ima_enc, pcm, ns, enc);
             rl_send_udp(RL_UDP_AUDIO_ADPCM, enc, (uint16_t)elen);
+        }
+    } else if (tag == 0x03U && dlen >= 1U && dlen <= RL_MAX_UDP_PAYLOAD) {
+        if (s_wb.rl_codec == RL_CODEC_OPUS) {
+            rl_send_udp(RL_UDP_AUDIO_OPUS, data, (uint16_t)dlen);
         }
     }
 }
@@ -1798,7 +1825,7 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     s_wb.ws_last_ping_ms = now_ms;
     s_wb.ws_tx_keyed = false;
     s_wb.want_audio = false;
-    s_wb.want_pcm16 = false;
+    s_wb.want_aud_mode = WB_AUD_ADPCM;
     s_wb.audio_busy = false;
     s_wb.smeter_user_req = true;
     if (extra > 0U && extra < sizeof(s_wb.ws_rx)) {
