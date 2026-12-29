@@ -1,5 +1,5 @@
 # Operator Manual
-This manual covers every control, screen, gesture, and configuration option in **FT-991A Commander** (ESP32-P4 touchscreen and Linux desktop client).
+This manual covers every control, screen, gesture, and configuration option in **FT-991A Commander** (ESP32-P4 touchscreen, Linux desktop client, Built-in Web Configurator, and the Smartphone HTTPS Mobile Web UI).
 
 ---
 ## 1. Top Header Bar
@@ -105,3 +105,39 @@ When connected on Linux (`LOCAL` or `CLIENT` mode) with **Headset** enabled in c
   * **Import JSON** (default, **Full** unchecked) imports only button banks, TX/Scope decks, and QRM presets while preserving the target device's local Remote, Amp, Scope, and Backlight settings -- ideal for syncing decks between your Linux workstation and ESP32-P4.
   * Check **Full** before importing to transfer every setting (prompts for confirmation if Remote role/audio would change).
 * Click **Save & Live Reload** to persist to disk/SPIFFS and reload the touchscreen immediately without rebooting.
+
+---
+## 8. Smartphone HTTPS Mobile Web Interface (`ft991a_web`)
+
+![Smartphone running the FT-991A HTTPS Mobile Web UI](https://github.com/rfrht/991A-Commander/blob/master/ft991a_p4_panel/screenshots/cell-remote.png)
+
+Open `https://<your-domain>:<port>/` in **iOS Safari** (or tap **Share -> Add to Home Screen** to launch as a full-screen portrait standalone PWA). The mobile UI is synced live from your server's `buttons.json` (`:8080/api/config`) and fits in a single non-scrolling portrait viewport.
+
+### Top Bar & Modals
+* **PWR Dot:** Tap to open a confirmation dialog before sending the FT-991A Power ON or Power OFF macro.
+* **Mode Pill:** Opens the 12-mode grid with active mode highlighted.
+* **VFO Readout & Step Buttons (`-` / `+`):**
+  * **Short-tap VFO:** Opens the tall **Direct Frequency** phone-layout keypad (`1 2 3 / 4 5 6 / 7 8 9 / DEL 0 ENT`, kHz entry `30`-`470000`) plus the 12-band selector.
+  * **Long-press VFO (or tap amber `CLR` badge):** Opens the **RX Clarifier (`CLAR`)** modal (`-10 Hz`, `+10 Hz`, `CLAR: ON/OFF`, `CLEAR`).
+  * **`-` / `+`:** Steps VFO by `1 kHz` (`10 kHz` in FM/C4FM); hold to repeat.
+* **State Stopwatch & Link Pill:** Shows `RX`/`SQ`/`TX mm:ss` (flashes at `tx_warn_sec`) and live link/codec status (`OPU <rtt>ms`, `ADP <rtt>ms`, `PCM <rtt>ms`, `NO AUD`, `AUD BUSY`, `SRV WAIT`, or `WS OFF`). Tap the link pill to open **Audio & Link Settings** (AF gain slider `0-400%`, codec selector `OPUS (20k)` / `ADPCM (64k)` / `PCM16 (256k)`, `RELOAD DECKS`, and `RECONNECT`).
+
+### Meter Strip, Separate RX Deck & TX Deck
+* **RX View:** Shows the **S-meter** (enabled by default; tap `S-MTR` to toggle OFF/ON; automatically releases during TX so multi-meter TX polling is never starved) plus a 1-line Venture 500/H status & vitals readout (`OPER HI | 52.1V 1.2A 31C FAN 25%`), followed by horizontally scrollable **Bank Tabs** and the **3x5 RX Deck** (multi-state sync, DVS countdowns, `REV;`, and `amp_stby_only` lockout).
+* **TX View (Auto-Switches on TX + 2 s Post-TX Hold):** Automatically swaps the bank tabs and 3x5 grid for the **5-button TX Deck** (`tx_buttons` from `buttons.json`), expands the meter strip into live Radio (`PO`/`SWR`/`ALC`) or Dual-Stack Amp (`AMP` 450/550 W auto-scale + `PK`, `ASWR`/`REF`, mini `DRV`/`RSWR`/`ALC`, and vitals), and displays a flashing full-width **`STOP TX`** override above the bottom bar.
+* **Alerts:** Flashing red/white banners override the meter strip on High-SWR disarm (tap to reset) or latched amplifier faults.
+
+### Fixed Bottom Bar & Two-Way Audio
+| Button | Tap | Long Press / Behavior |
+| :--- | :--- | :--- |
+| **`AMP`** | Toggles Bypass <-> Operate, wakes from Quiescent, or shows active fault detail | **Hold (600 ms):** Powers amp off into Quiescent (`power.off`) with release-bounce guard |
+| **`PWR`** | Toggles amplifier `LOW` / `HIGH` | Disabled (`---`) when Offline or Quiescent |
+| **`RX`** | Toggles speaker RX audio ON/OFF | Auto-arms on page open (amber `TAP` cue on iOS Safari until first tap anywhere unlocks Web Audio). **Hold (550 ms):** Opens AF Gain & Codec modal. |
+| **`MIC`** | Arms/disarms iPhone microphone (`getUserMedia`) for TX | Kept separate from `RX` so casual listening plays at full iPhone speaker volume instead of voice-call earpiece routing. Auto-disarms when switching apps. |
+| **`MOX`** | Keys/unkeys TX using `headset.cmd_mox_on` / `cmd_mox_off` | Turns solid red while transmitting; backgrounding Safari during TX/DVS immediately sends `STOP TX`. |
+
+### Codecs, Background Audio, Wake Lock & Multi-Tab Safety
+* **Native WebCodecs Opus + Fallback:** Probes browser WebCodecs support at load and defaults to **`OPUS (20k)`** (~20 kbps) on capable browsers such as iOS Safari, falling back automatically to **`ADPCM (64k)`** if unsupported or if the server was built without `libopus`. Your chosen codec (`OPUS`, `ADPCM`, or `PCM16`) persists in `localStorage`.
+* **Background RX Playback & Screen Wake Lock:** While connected in the foreground, the page holds a Screen Wake Lock to prevent inactivity screen lock. Routing RX audio through a hidden `<audio>` MediaStream with `MediaSession` metadata allows shack audio to keep playing when switching Safari to other apps (and shows the frequency on the iOS Lock Screen).
+* **Desktop `audio_slot` Priority:** If a desktop client already holds the server's single audio slot, the phone stays connected for full control and reports `AUD BUSY` instead of stealing audio.
+* **Single-Operator Tab Guard:** Opening a second mobile tab while idle cleanly moves control to the new tab (`4001`: displaced tab stops auto-reconnecting). Opening a second tab while actively transmitting rejects the newcomer (`4002`) so a live QSO is never interrupted.
