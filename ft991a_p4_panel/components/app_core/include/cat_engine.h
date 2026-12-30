@@ -24,6 +24,7 @@ typedef struct {
     bool            is_busy;
     bool            online;
     bool            macro_busy;
+    bool            vox_on;            /* VX0/VX1 state for remote TX audio gating */
     cat_trx_state_t trx_state;
     uint32_t        state_since_ms;
     uint32_t        state_elapsed_sec;

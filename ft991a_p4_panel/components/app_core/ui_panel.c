@@ -5431,6 +5431,12 @@ static void refresh_rem_modal_draft(void)
         if (s_rem_draft_no_audio) {
             ctxt = "NO AUDIO";
             cbg = 0x4E342EU; cfg_col = 0xFFD54FU; cbrd = 0xFFB300U;
+        } else if (s_rem_draft_role == REMOTE_ROLE_SERVER) {
+            ctxt = "CLIENT-DRIVEN";
+            cbg = 0x0B291BU; cfg_col = 0x00E676U; cbrd = 0x00E676U;
+        } else if (s_rem_draft_role == REMOTE_ROLE_LOCAL) {
+            ctxt = "AUDIO ON";
+            cbg = 0x0B291BU; cfg_col = 0x00E676U; cbrd = 0x00E676U;
         } else if (s_rem_draft_prof == REMOTE_PROF_WAN) {
             ctxt = "WAN (OPUS)";
             cbg = 0x0D2B4DU; cfg_col = 0xFFFFFFU; cbrd = 0x42A5F5U;
@@ -5448,16 +5454,16 @@ static void refresh_rem_modal_draft(void)
         else               lv_obj_add_flag(s_rem_btn_wifi_cfg, LV_OBJ_FLAG_HIDDEN);
     }
     if (s_rem_lbl_target) {
-        uint16_t tmo = (s_rem_draft_prof == REMOTE_PROF_WAN)
-                           ? cfg->remote.wan_timeout_sec
-                           : cfg->remote.lan_timeout_sec;
+        uint16_t lan_tmo = cfg->remote.lan_timeout_sec ? cfg->remote.lan_timeout_sec : REMOTE_DEFAULT_LAN_TMO_SEC;
+        uint16_t wan_tmo = cfg->remote.wan_timeout_sec ? cfg->remote.wan_timeout_sec : REMOTE_DEFAULT_WAN_TMO_SEC;
+        uint16_t tmo = (s_rem_draft_prof == REMOTE_PROF_WAN) ? wan_tmo : lan_tmo;
         unsigned port = (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT);
         const char *host = (s_rem_ta_ip && lv_textarea_get_text(s_rem_ta_ip)[0])
                                ? lv_textarea_get_text(s_rem_ta_ip)
                                : (cfg->remote.server_ip[0] ? cfg->remote.server_ip : "127.0.0.1");
         if (s_rem_draft_role == REMOTE_ROLE_SERVER) {
-            lv_label_set_text_fmt(s_rem_lbl_target, "Listen: 0.0.0.0:%u  |  Timeout: %us%s",
-                                  port, (unsigned)(tmo ? tmo : 2U),
+            lv_label_set_text_fmt(s_rem_lbl_target, "Listen: 0.0.0.0:%u  |  Tmo: %us/%us%s",
+                                  port, (unsigned)lan_tmo, (unsigned)wan_tmo,
                                   s_rem_draft_no_audio ? "  |  Control Only" : "");
         } else if (s_rem_draft_role == REMOTE_ROLE_CLIENT) {
             lv_label_set_text_fmt(s_rem_lbl_target, "Host: %s:%u  |  Timeout: %us%s",
@@ -5576,7 +5582,9 @@ static void rem_mode_cycle_cb(lv_event_t *e)
 static void rem_cap_cycle_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_rem_draft_no_audio) {
+    if (s_rem_draft_role != REMOTE_ROLE_CLIENT) {
+        s_rem_draft_no_audio = !s_rem_draft_no_audio;
+    } else if (s_rem_draft_no_audio) {
         s_rem_draft_no_audio = false;
         s_rem_draft_prof     = REMOTE_PROF_LAN;
     } else if (s_rem_draft_prof == REMOTE_PROF_LAN) {

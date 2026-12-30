@@ -19,6 +19,8 @@
 #define NTP_VALID_EPOCH      1700000000L
 #define SWR_TRIP_STREAK_REQ  3U      /* Minimum 3 consecutive high-SWR polls */
 #define SWR_TRIP_MIN_MS      240U    /* Sustained high-SWR window (~240-360 ms) */
+#define CAT_VOX_POLL_MS      3000U   /* Periodic VX; poll in RX for TX audio gating */
+#define CAT_RM0_EXT_Q_SZ     16U     /* Collision-free external CAT queue during RM0; ping-pong */
 
 typedef enum {
     DVS_PHASE_IDLE = 0,
@@ -75,6 +77,12 @@ static struct {
     uint32_t        rm0_last_by_ms;
     uint32_t        rm0_last_if_ms;
     uint32_t        rm0_poll_count;
+    bool            rm0_in_flight;
+    bool            rm0_ext_inflight;
+    char            rm0_ext_q[CAT_RM0_EXT_Q_SZ][96];
+    uint8_t         rm0_ext_head;
+    uint8_t         rm0_ext_tail;
+    uint32_t        last_vox_poll_ms;
     uint32_t        scope_last_if_ms;
     uint32_t        scope_last_tx_ms;
     uint32_t        scope_last_by_ms;
@@ -156,6 +164,32 @@ static void notify_state(void)
     }
 }
 
+static int send_raw_direct(const char *buf, size_t len)
+{
+    if (s_cat.tx_fn) {
+        return s_cat.tx_fn(buf, len, s_cat.tx_ctx);
+    }
+    return 0;
+}
+
+static bool cat_cmd_is_urgent(const char *cmd)
+{
+    if (!cmd) return false;
+    return (strstr(cmd, "TX0") != NULL || strstr(cmd, "TX1") != NULL ||
+            strstr(cmd, "TX2") != NULL || strstr(cmd, "MX0") != NULL ||
+            strstr(cmd, "MX1") != NULL || strstr(cmd, "PB0") != NULL);
+}
+
+static void rm0_ext_q_push(const char *cmd)
+{
+    uint8_t next = (uint8_t)((s_cat.rm0_ext_tail + 1U) % CAT_RM0_EXT_Q_SZ);
+    if (next == s_cat.rm0_ext_head) {
+        s_cat.rm0_ext_head = (uint8_t)((s_cat.rm0_ext_head + 1U) % CAT_RM0_EXT_Q_SZ);
+    }
+    snprintf(s_cat.rm0_ext_q[s_cat.rm0_ext_tail], sizeof(s_cat.rm0_ext_q[0]), "%s", cmd);
+    s_cat.rm0_ext_tail = next;
+}
+
 static int send_raw_internal(const char *cmd, bool pace_polls)
 {
     if (!cmd || !cmd[0]) return -1;
@@ -171,15 +205,37 @@ static int send_raw_internal(const char *cmd, bool pace_polls)
     buf[len] = '\0';
 
     if (pace_polls) {
+        /* Optimistic VOX sync on explicit VX0;/VX1; set commands (no CAT reply) */
+        if (strstr(buf, "VX1;") != NULL) {
+            s_cat.state.vox_on = true;
+            s_cat.last_vox_poll_ms = 0U;
+        } else if (strstr(buf, "VX0;") != NULL) {
+            s_cat.state.vox_on = false;
+            s_cat.last_vox_poll_ms = 0U;
+        }
+
         /* Pace next automated poll after a user/macro/amp CAT write */
         s_cat.last_poll_ms    = s_cat.last_now_ms;
         s_cat.tx_poll_last_ms = s_cat.last_now_ms;
+
+        /* Serialize external CAT queries/commands cleanly between RM0; ping-pong replies */
+        if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn) {
+            if (cat_cmd_is_urgent(buf)) {
+                s_cat.rm0_last_tx_ms = s_cat.last_now_ms;
+                return send_raw_direct(buf, len);
+            }
+            if (s_cat.rm0_in_flight || s_cat.rm0_ext_inflight ||
+                s_cat.rm0_ext_head != s_cat.rm0_ext_tail) {
+                rm0_ext_q_push(buf);
+                return 0;
+            }
+            s_cat.rm0_ext_inflight = true;
+            s_cat.rm0_last_tx_ms   = s_cat.last_now_ms;
+            return send_raw_direct(buf, len);
+        }
     }
 
-    if (s_cat.tx_fn) {
-        return s_cat.tx_fn(buf, len, s_cat.tx_ctx);
-    }
-    return 0;
+    return send_raw_direct(buf, len);
 }
 
 static uint8_t rev_menu_for_freq(uint32_t hz)
@@ -541,6 +597,72 @@ static const char *analog_meter_active_rm_cmd(void)
     }
 }
 
+static void analog_meter_send_next(uint32_t now_ms, bool count_rm_poll)
+{
+    if (!s_cat.state.analog_meter_mode || !s_cat.poll_enabled || !s_cat.tx_fn) return;
+
+    s_cat.rm0_last_tx_ms = now_ms;
+
+    /* 1. Drain queued client/user CAT commands & multi-state button polls collision-free */
+    if (s_cat.rm0_ext_head != s_cat.rm0_ext_tail) {
+        const char *qcmd = s_cat.rm0_ext_q[s_cat.rm0_ext_head];
+        s_cat.rm0_ext_head = (uint8_t)((s_cat.rm0_ext_head + 1U) % CAT_RM0_EXT_Q_SZ);
+        s_cat.rm0_in_flight    = false;
+        s_cat.rm0_ext_inflight = true;
+        (void)send_raw_direct(qcmd, strlen(qcmd));
+        return;
+    }
+
+    /* 2. One-shot MT<ch>; memory tag lookup in RX whenever channel changed */
+    if (!s_cat.state.is_tx && s_cat.mt_query_pending) {
+        s_cat.mt_query_pending = false;
+        s_cat.rm0_in_flight    = true;
+        s_cat.rm0_ext_inflight = false;
+        char q[12];
+        int n = snprintf(q, sizeof(q), "MT%03u;", (unsigned)s_cat.state.mem_ch);
+        if (n > 0) (void)send_raw_direct(q, (size_t)n);
+        return;
+    }
+
+    s_cat.rm0_in_flight    = true;
+    s_cat.rm0_ext_inflight = false;
+
+    if (count_rm_poll) {
+        char active_ch = analog_meter_active_rm_ch();
+        s_cat.rm0_poll_count++;
+        const panel_cfg_t *cfg = btn_store_get_cfg();
+        if ((s_cat.rm0_poll_count % 15U) == 0U) {
+            (void)send_raw_direct("TX;", 3U);
+            return;
+        }
+        if (s_cat.state.is_tx && active_ch != '6' &&
+            cfg->swr_prot_enabled && !s_cat.state.swr_tripped &&
+            (s_cat.rm0_poll_count % 8U) == 4U) {
+            (void)send_raw_direct("RM6;", 4U);
+            return;
+        }
+        if (!s_cat.state.is_tx && (now_ms - s_cat.rm0_last_by_ms) >= 500U) {
+            s_cat.rm0_last_by_ms = now_ms;
+            (void)send_raw_direct("BY;", 3U);
+            return;
+        }
+        if (!s_cat.state.is_tx && (now_ms - s_cat.rm0_last_if_ms) >= 1000U) {
+            s_cat.rm0_last_if_ms = now_ms;
+            (void)send_raw_direct("IF;", 3U);
+            return;
+        }
+        if (!s_cat.state.is_tx &&
+            (s_cat.last_vox_poll_ms == 0U || (now_ms - s_cat.last_vox_poll_ms) >= CAT_VOX_POLL_MS)) {
+            s_cat.last_vox_poll_ms = (now_ms == 0U) ? 1U : now_ms;
+            (void)send_raw_direct("VX;", 3U);
+            return;
+        }
+    }
+
+    const char *rm = analog_meter_active_rm_cmd();
+    (void)send_raw_direct(rm, strlen(rm));
+}
+
 void cat_engine_set_analog_meter_mode(bool enable)
 {
     if (s_cat.state.analog_meter_mode == enable) return;
@@ -552,12 +674,21 @@ void cat_engine_set_analog_meter_mode(bool enable)
     s_cat.rm0_last_tx_ms = s_cat.last_now_ms;
     s_cat.rm0_last_by_ms = s_cat.last_now_ms;
     s_cat.rm0_last_if_ms = s_cat.last_now_ms;
+    s_cat.rm0_in_flight = false;
+    s_cat.rm0_ext_inflight = false;
 
     if (s_cat.remote_client_mode && s_cat.remote_ctrl_cb) {
         s_cat.remote_ctrl_cb(REMOTE_CTRL_ANALOG_METER, enable ? 1U : 0U, 0, s_cat.remote_ctrl_ctx);
     } else if (enable && s_cat.poll_enabled && s_cat.tx_fn) {
-        /* Sync current TX meter selection & TX status, then kick off ping-pong */
-        send_raw_internal("MS;TX;", false);
+        rm0_ext_q_push("TX;");
+        s_cat.rm0_in_flight = true;
+        (void)send_raw_direct("MS;", 3U);
+    } else if (!enable && s_cat.tx_fn) {
+        while (s_cat.rm0_ext_head != s_cat.rm0_ext_tail) {
+            const char *qcmd = s_cat.rm0_ext_q[s_cat.rm0_ext_head];
+            s_cat.rm0_ext_head = (uint8_t)((s_cat.rm0_ext_head + 1U) % CAT_RM0_EXT_Q_SZ);
+            (void)send_raw_direct(qcmd, strlen(qcmd));
+        }
     }
     notify_state();
 }
@@ -737,10 +868,22 @@ static void tx_bargraph_send_next(uint32_t now_ms)
 
 static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
 {
+    if (len == 1U && frame[0] == '?') {
+        s_cat.state.last_rx_ms = now_ms;
+        if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn &&
+            (s_cat.rm0_in_flight || s_cat.rm0_ext_inflight)) {
+            s_cat.rm0_in_flight = false;
+            s_cat.rm0_ext_inflight = false;
+            analog_meter_send_next(now_ms, false);
+        }
+        return;
+    }
     if (len < 2) return;
 
     bool tx_pingpong_kick = false;
     bool swr_just_tripped = false;
+    bool am_kick          = false;
+    bool am_count_rm      = false;
 
     s_cat.state.last_rx_ms = now_ms;
     s_cat.state.dsp_rx_mask = 0;
@@ -752,6 +895,8 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         btn_store_invalidate_active_polls();
         invalidate_tx_button_polls();
         invalidate_scope_button_polls();
+        s_cat.last_mt_ch       = 0xFFFFU;
+        s_cat.last_vox_poll_ms = 0U;
         /* Schedule initial radio clock sync at the next :00 second */
         s_cat.ntp_sync_due = true;
     }
@@ -824,35 +969,9 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
                 }
             }
 
-            if (s_cat.poll_enabled && s_cat.tx_fn) {
-                s_cat.rm0_last_tx_ms = now_ms;
-                if (!swr_just_tripped) {
-                    if (ch == active_ch) {
-                        s_cat.rm0_poll_count++;
-                        const panel_cfg_t *cfg = btn_store_get_cfg();
-                        if ((s_cat.rm0_poll_count % 15U) == 0U) {
-                            send_raw_internal("TX;", false);
-                        } else if (s_cat.state.is_tx && active_ch != '6' &&
-                                   cfg->swr_prot_enabled && !s_cat.state.swr_tripped &&
-                                   (s_cat.rm0_poll_count % 8U) == 4U) {
-                            /* Interleave RM6; safety check while watching PO or ALC */
-                            send_raw_internal("RM6;", false);
-                        } else if (!s_cat.state.is_tx && (now_ms - s_cat.rm0_last_by_ms) >= 500U) {
-                            /* Conservative RX squelch/timer update (2 Hz) */
-                            s_cat.rm0_last_by_ms = now_ms;
-                            send_raw_internal("BY;", false);
-                        } else if (!s_cat.state.is_tx && (now_ms - s_cat.rm0_last_if_ms) >= 1000U) {
-                            /* Conservative RX VFO/Mode update (1 Hz) */
-                            s_cat.rm0_last_if_ms = now_ms;
-                            send_raw_internal("IF;", false);
-                        } else {
-                            send_raw_internal(analog_meter_active_rm_cmd(), false);
-                        }
-                    } else {
-                        /* Interleaved RM6; or stale channel reply: immediately resume active meter */
-                        send_raw_internal(analog_meter_active_rm_cmd(), false);
-                    }
-                }
+            if (s_cat.poll_enabled && s_cat.tx_fn && !swr_just_tripped) {
+                am_kick     = true;
+                am_count_rm = (ch == active_ch);
             }
         }
     } else if (strncmp(frame, "FA", 2) == 0 && len >= 11) {
@@ -887,8 +1006,7 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             s_cat.mt_query_pending = true;
         }
         if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn) {
-            s_cat.rm0_last_tx_ms = now_ms;
-            send_raw_internal(analog_meter_active_rm_cmd(), false);
+            am_kick = true;
         }
     } else if (strncmp(frame, "MT", 2) == 0 && len >= 29) {
         uint16_t ch = (uint16_t)parse_n_digits(frame + 2, 3);
@@ -916,16 +1034,14 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
         }
         s_cat.state.is_tx = next_tx;
         if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn) {
-            s_cat.rm0_last_tx_ms = now_ms;
-            send_raw_internal(analog_meter_active_rm_cmd(), false);
+            am_kick = true;
         } else if (next_tx) {
             tx_pingpong_kick = true;
         }
     } else if (strncmp(frame, "BY", 2) == 0 && len >= 4) {
         s_cat.state.is_busy = (frame[2] == '1');
         if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn) {
-            s_cat.rm0_last_tx_ms = now_ms;
-            send_raw_internal(analog_meter_active_rm_cmd(), false);
+            am_kick = true;
         }
     } else {
         if (s_cat.rev_pending && strncmp(frame, "EX08", 4) == 0 && len >= 9) {
@@ -998,6 +1114,8 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
             s_cat.state.dsp_rx_mask |= CAT_DSP_BIT_CONTOUR_W;
         } else if (strncmp(frame, "RT", 2) == 0 && len >= 3) {
             s_cat.state.clar_rx_on = (frame[2] == '1');
+        } else if (strncmp(frame, "VX", 2) == 0 && len >= 3 && (frame[2] == '0' || frame[2] == '1')) {
+            s_cat.state.vox_on = (frame[2] == '1');
         }
         sync_active_bank_buttons(frame);
         if (s_cat.tx_btn_poll_inflight) {
@@ -1010,10 +1128,15 @@ static void handle_cat_frame(const char *frame, size_t len, uint32_t now_ms)
     }
 
     update_trx_state_machine(now_ms);
-    if (tx_pingpong_kick && !swr_just_tripped &&
-        !s_cat.state.analog_meter_mode &&
-        s_cat.state.trx_state == CAT_TRX_TX &&
-        s_cat.poll_enabled && s_cat.tx_fn) {
+    if (s_cat.state.analog_meter_mode && s_cat.poll_enabled && s_cat.tx_fn &&
+        !swr_just_tripped && (am_kick || s_cat.rm0_in_flight || s_cat.rm0_ext_inflight)) {
+        s_cat.rm0_in_flight    = false;
+        s_cat.rm0_ext_inflight = false;
+        analog_meter_send_next(now_ms, am_count_rm);
+    } else if (tx_pingpong_kick && !swr_just_tripped &&
+               !s_cat.state.analog_meter_mode &&
+               s_cat.state.trx_state == CAT_TRX_TX &&
+               s_cat.poll_enabled && s_cat.tx_fn) {
         tx_bargraph_send_next(now_ms);
     }
     update_dvs_tick(now_ms);
@@ -1269,6 +1392,7 @@ void cat_engine_tick(uint32_t now_ms)
         s_cat.state.online = false;
         s_cat.state.is_tx = false;
         s_cat.state.is_busy = false;
+        s_cat.state.vox_on = false;
         update_trx_state_machine(now_ms);
         need_ui_push = true;
     } else if (s_cat.state.trx_state != CAT_TRX_OFFLINE) {
@@ -1362,11 +1486,12 @@ void cat_engine_tick(uint32_t now_ms)
     /* Headless/shack SERVER suppresses all local UI button polls (CLIENT drives its own) */
     const bool is_server = (btn_store_get_cfg()->remote.role == REMOTE_ROLE_SERVER);
 
-    /* 4.0 Dedicated Analog Meter ping-pong fallback watchdog (suspends all other polls) */
+    /* 4.0 Dedicated Analog Meter ping-pong fallback watchdog */
     if (s_cat.state.analog_meter_mode) {
         if ((now_ms - s_cat.rm0_last_tx_ms) >= 60U) {
-            s_cat.rm0_last_tx_ms = now_ms;
-            send_raw_internal(analog_meter_active_rm_cmd(), false);
+            s_cat.rm0_in_flight    = false;
+            s_cat.rm0_ext_inflight = false;
+            analog_meter_send_next(now_ms, false);
         }
         return;
     }
@@ -1394,6 +1519,16 @@ void cat_engine_tick(uint32_t now_ms)
         char q[12];
         snprintf(q, sizeof(q), "MT%03u;", (unsigned)s_cat.state.mem_ch);
         send_raw_internal(q, false);
+        return;
+    }
+
+    /* 4A-2b. Periodic VX; (VOX) poll in RX/SQ so remote clients gate idle TX audio accurately */
+    if (s_cat.state.online && !s_cat.state.is_tx && !s_cat.state.macro_busy &&
+        (s_cat.last_vox_poll_ms == 0U || (now_ms - s_cat.last_vox_poll_ms) >= CAT_VOX_POLL_MS) &&
+        (now_ms - s_cat.last_poll_ms) >= 60U) {
+        s_cat.last_vox_poll_ms = (now_ms == 0U) ? 1U : now_ms;
+        s_cat.last_poll_ms = now_ms;
+        send_raw_internal("VX;", false);
         return;
     }
 
@@ -1555,6 +1690,7 @@ void cat_engine_apply_remote_state(const cat_rig_state_t *remote_st, uint32_t no
     s_cat.state.is_busy        = remote_st->is_busy;
     s_cat.state.online         = remote_st->online;
     s_cat.state.macro_busy     = remote_st->macro_busy;
+    s_cat.state.vox_on         = remote_st->vox_on;
     s_cat.state.last_rx_ms     = now_ms;
 
     s_cat.state.dvs_active     = remote_st->dvs_active;

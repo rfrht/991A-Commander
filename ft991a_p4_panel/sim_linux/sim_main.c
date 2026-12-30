@@ -419,8 +419,6 @@ static void print_cli_usage(const char *prog)
         "\n"
         "Options:\n"
         "  --server              Run headless CLI shack server (no SDL/LVGL GUI, role=SERVER)\n"
-        "  --lan                 Override remote profile to LAN (PCM16 audio, 20 ms fast meters)\n"
-        "  --wan                 Override remote profile to WAN (Opus/ADPCM audio, 80 ms meters)\n"
         "  --amp-serial <DEV>    Use SmartLinear amp via USB serial @ 115200 8N1 (e.g. /dev/ttyAMP0)\n"
         "  --amp-ws <IP>         Use SmartLinear amp via WebSocket (ws://<IP>/ws, safe timings)\n"
         "  -h, --help, -?        Show this help message and exit\n"
@@ -437,7 +435,7 @@ static void print_cli_usage(const char *prog)
         "\n"
         "Examples:\n"
         "  %s --server /dev/ttyRADIO0 --amp-serial /dev/ttyAMP0\n"
-        "  %s --server --wan /dev/ttyRADIO0 --amp-ws 172.16.6.182\n"
+        "  %s --server /dev/ttyRADIO0 --amp-ws 172.16.6.182\n"
         "  %s /dev/ttyRADIO0\n",
         prog, SIM_JSON_PATH, (unsigned)SIM_HTTP_PORT, SIM_JSON_PATH,
         prog, prog, prog);
@@ -448,7 +446,6 @@ int main(int argc, char **argv)
     const char *serial_dev = NULL;
     const char *cli_amp_serial = NULL;
     const char *cli_amp_ws = NULL;
-    int cli_prof_override = -1; /* -1 = use buttons.json, 0 = LAN, 1 = WAN */
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 ||
@@ -458,10 +455,6 @@ int main(int argc, char **argv)
             return 0;
         } else if (strcmp(argv[i], "--server") == 0) {
             s_headless = true;
-        } else if (strcmp(argv[i], "--wan") == 0) {
-            cli_prof_override = (int)REMOTE_PROF_WAN;
-        } else if (strcmp(argv[i], "--lan") == 0) {
-            cli_prof_override = (int)REMOTE_PROF_LAN;
         } else if (strcmp(argv[i], "--amp-serial") == 0) {
             if ((i + 1) >= argc || argv[i + 1][0] == '\0') {
                 fprintf(stderr, "Error: --amp-serial requires a device path (try --help)\n");
@@ -507,9 +500,6 @@ int main(int argc, char **argv)
 
     {
         panel_cfg_t *cfg = btn_store_get_cfg();
-        if (cli_prof_override >= 0) {
-            cfg->remote.profile = (remote_profile_t)cli_prof_override;
-        }
         if (cli_amp_serial) {
             cfg->amp.enabled = true;
             cfg->amp.transport = AMP_TRANSPORT_SERIAL;
@@ -524,8 +514,7 @@ int main(int argc, char **argv)
     if (s_headless) {
         panel_cfg_t *cfg = btn_store_get_cfg();
         cfg->remote.role = REMOTE_ROLE_SERVER;
-        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, profile=%s, port=%u, amp=%s:%s)\n",
-               remote_link_profile_str(cfg->remote.profile),
+        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, port=%u, amp=%s:%s)\n",
                (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT),
                !cfg->amp.enabled ? "off" :
                (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? "serial" : "ws"),

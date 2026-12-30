@@ -248,86 +248,6 @@ static bool ct_streq(const char *a, const char *b, size_t len)
     return (diff == 0U);
 }
 
-/* --- Exact IMA-ADPCM codec matching remote_link.c (used for PCM16<->WAN fallback) --- */
-static const int8_t k_ima_idx_tbl[16] = {
-    -1, -1, -1, -1, 2, 4, 6, 8,
-    -1, -1, -1, -1, 2, 4, 6, 8
-};
-static const int16_t k_ima_step_tbl[89] = {
-    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
-    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
-    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
-    598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
-    2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
-    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
-    18500, 20350, 22385, 24623, 27086, 29794, 32767
-};
-
-typedef struct {
-    int16_t pred;
-    int8_t  idx;
-} ima_state_t;
-
-static size_t ima_encode_block(ima_state_t *st, const int16_t *pcm, size_t n_smps, uint8_t *out)
-{
-    wire_wr_u16(out, (uint16_t)st->pred);
-    out[2] = (uint8_t)st->idx;
-    out[3] = 0U;
-    int pred = st->pred;
-    int idx  = st->idx;
-    size_t pos = 4U;
-    for (size_t i = 0; i < n_smps; i++) {
-        int step = k_ima_step_tbl[idx];
-        int diff = (int)pcm[i] - pred;
-        int code = 0;
-        if (diff < 0) { code = 8; diff = -diff; }
-        int vpdiff = step >> 3;
-        if (diff >= step)        { code |= 4; diff -= step;        vpdiff += step; }
-        if (diff >= (step >> 1)) { code |= 2; diff -= (step >> 1); vpdiff += (step >> 1); }
-        if (diff >= (step >> 2)) { code |= 1;                      vpdiff += (step >> 2); }
-        pred += (code & 8) ? -vpdiff : vpdiff;
-        if (pred > 32767) pred = 32767;
-        else if (pred < -32768) pred = -32768;
-        idx += k_ima_idx_tbl[code];
-        if (idx < 0) idx = 0;
-        else if (idx > 88) idx = 88;
-        if ((i & 1U) == 0U) out[pos] = (uint8_t)(code & 0x0FU);
-        else                out[pos++] |= (uint8_t)((code & 0x0FU) << 4);
-    }
-    if (n_smps & 1U) pos++;
-    st->pred = (int16_t)pred;
-    st->idx  = (int8_t)idx;
-    return pos;
-}
-
-static size_t ima_decode_block(const uint8_t *in, size_t in_len, int16_t *pcm_out, size_t max_smps)
-{
-    if (in_len < 4U) return 0U;
-    int pred = wire_rd_i16(in);
-    int idx  = (int)in[2];
-    if (idx < 0) idx = 0;
-    if (idx > 88) idx = 88;
-    size_t n_smps = (in_len - 4U) * 2U;
-    if (n_smps > max_smps) n_smps = max_smps;
-    for (size_t i = 0; i < n_smps; i++) {
-        uint8_t b = in[4U + (i >> 1)];
-        int code = (i & 1U) ? ((b >> 4) & 0x0FU) : (b & 0x0FU);
-        int step = k_ima_step_tbl[idx];
-        int vpdiff = step >> 3;
-        if (code & 4) vpdiff += step;
-        if (code & 2) vpdiff += (step >> 1);
-        if (code & 1) vpdiff += (step >> 2);
-        pred += (code & 8) ? -vpdiff : vpdiff;
-        if (pred > 32767) pred = 32767;
-        else if (pred < -32768) pred = -32768;
-        idx += k_ima_idx_tbl[code];
-        if (idx < 0) idx = 0;
-        else if (idx > 88) idx = 88;
-        pcm_out[i] = (int16_t)pred;
-    }
-    return n_smps;
-}
-
 /* --- Calibrated FT-991A meter LUTs matching cat_engine.c --- */
 typedef struct { uint8_t raw; uint16_t val; } lut_pt_t;
 
@@ -411,7 +331,7 @@ typedef struct {
 
 typedef struct {
     uint32_t vfo_hz;
-    bool     online, is_tx, is_busy, macro_busy;
+    bool     online, is_tx, is_busy, macro_busy, vox_on;
     bool     dvs_active, dvs_in_tx, swr_tripped, is_mem_mode, rev_active, clar_rx_on;
     uint8_t  po_raw, swr_raw, alc_raw, po_peak_raw, alc_peak_raw, rm0_raw, rm0_peak_raw;
     uint8_t  rpt_shift, dvs_ch;
@@ -462,6 +382,7 @@ static struct {
     uint32_t   ws_last_rx_ms;
     uint32_t   ws_last_ping_ms;
     bool       ws_tx_keyed;
+    bool       ws_mic_keyed;
 
     /* Audio & S-meter session preferences */
     bool       want_audio;
@@ -507,7 +428,6 @@ static struct {
     uint8_t     tx_poll_cur;
     uint32_t    last_btn_poll_ms;
 
-    ima_state_t tx_ima_enc;
     rig_mir_t   rig;
     amp_mir_t   amp;
 } s_wb;
@@ -725,10 +645,16 @@ static void rl_send_cat(const char *cmd)
     (void)rl_send_tcp(RL_TCP_CAT_CMD, (const uint8_t *)cmd, (uint16_t)len);
 }
 
+static bool cat_cmd_keys_mic_tx(const char *cmd)
+{
+    if (!cmd) return false;
+    return (strstr(cmd, "TX1") != NULL || strstr(cmd, "TX2") != NULL || strstr(cmd, "MX1") != NULL);
+}
+
 static bool cat_cmd_keys_tx(const char *cmd)
 {
     if (!cmd) return false;
-    if (strstr(cmd, "TX1") || strstr(cmd, "TX2") || strstr(cmd, "MX1")) return true;
+    if (cat_cmd_keys_mic_tx(cmd)) return true;
     const char *p = strstr(cmd, "PB0");
     return (p && p[3] >= '1' && p[3] <= '5');
 }
@@ -764,8 +690,6 @@ static void rl_close_sockets(bool polite_disc)
     s_wb.rig_fast_udp_ms = 0U;
     s_wb.amp_fast_udp_ms = 0U;
     s_wb.amp_tcp_zero_pending = false;
-    s_wb.tx_ima_enc.pred = 0;
-    s_wb.tx_ima_enc.idx = 0;
     memset(&s_wb.rig, 0, sizeof(s_wb.rig));
     snprintf(s_wb.rig.mode_str, sizeof(s_wb.rig.mode_str), "---");
     snprintf(s_wb.rig.op_mode_str, sizeof(s_wb.rig.op_mode_str), "VFO");
@@ -896,6 +820,7 @@ static void rig_update_trx_sm(uint32_t now_ms)
             s_wb.rig.tx_hold = true;
             s_wb.rig.tx_hold_until_ms = now_ms + TX_HOLD_MS;
             s_wb.ws_tx_keyed = false;
+            s_wb.ws_mic_keyed = false;
         }
         s_wb.rig.trx_state = next;
         s_wb.rig.state_since_ms = now_ms;
@@ -942,12 +867,16 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         s_wb.st_dirty = true;
     } else if (type == RL_TCP_RIG_STATE && plen >= RL_RIG_WIRE_SZ) {
         uint16_t flags = wire_rd_u16(pl + 4);
+        bool prev_on = s_wb.rig.online;
         bool new_on = (flags & (1U << 0)) != 0U;
         bool new_tx = (flags & (1U << 1)) != 0U;
         bool fast_fresh = new_on && (new_tx == s_wb.rig.is_tx) &&
                           (s_wb.rig_fast_udp_ms != 0U) &&
                           ((now_ms - s_wb.rig_fast_udp_ms) < 250U);
         if (!new_on) s_wb.rig_fast_udp_ms = 0U;
+        if (!prev_on && new_on) {
+            for (int i = 0; i < s_wb.rx_poll_cnt; i++) s_wb.rx_polls[i].last_ms = 0U;
+        }
 
         s_wb.rig.vfo_hz      = wire_rd_u32(pl + 0);
         s_wb.rig.online      = new_on;
@@ -982,6 +911,7 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         memcpy(s_wb.rig.mode_str, pl + 36, 11);    s_wb.rig.mode_str[11] = '\0';
         memcpy(s_wb.rig.op_mode_str, pl + 48, 11); s_wb.rig.op_mode_str[11] = '\0';
         memcpy(s_wb.rig.mem_name, pl + 60, 15);    s_wb.rig.mem_name[15] = '\0';
+        s_wb.rig.vox_on = (pl[78] & 1U) != 0U;
 
         rig_update_trx_sm(now_ms);
         s_wb.st_dirty = true;
@@ -1164,21 +1094,10 @@ static void rl_poll_udp(uint32_t now_ms)
             memcpy(out + 1, pl, plen);
             (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
         } else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U && s_wb.want_audio && s_wb.ws_fd >= 0) {
-            if (s_wb.want_aud_mode != WB_AUD_PCM16) {
-                uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
-                out[0] = 0x01U;
-                memcpy(out + 1, pl, plen);
-                (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
-            } else {
-                int16_t pcm[320];
-                size_t ns = ima_decode_block(pl, plen, pcm, 320U);
-                if (ns > 0U) {
-                    uint8_t out[1 + 640];
-                    out[0] = 0x02U;
-                    for (size_t i = 0; i < ns; i++) wire_wr_u16(out + 1U + i * 2U, (uint16_t)pcm[i]);
-                    (void)ws_queue_frame(0x02U, out, 1U + ns * 2U, now_ms);
-                }
-            }
+            uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
+            out[0] = 0x01U;
+            memcpy(out + 1, pl, plen);
+            (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
         } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && s_wb.want_audio && s_wb.ws_fd >= 0) {
             uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
             out[0] = 0x02U;
@@ -1321,7 +1240,7 @@ static void push_state_json(uint32_t now_ms)
     int n = snprintf(msg, sizeof(msg),
         "{\"t\":\"st\",\"rl\":%u,\"on\":%u,\"hz\":%lu,\"md\":\"%s\",\"op\":\"%s\","
         "\"mm\":%u,\"mc\":%u,\"mn\":\"%s\",\"sh\":%u,\"rv\":%u,\"cl\":%u,\"co\":%d,"
-        "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
+        "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"vx\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
         "\"da\":%u,\"db\":%d,\"di\":%d,\"dc\":%u,\"dt\":%u,\"dr\":%u,"
         "\"sw\":%u,\"sv\":%u,\"au\":%u,\"ab\":%u,\"am\":\"%s\",\"rtt\":%u,\"sm\":%u,"
         "\"a\":{\"s\":%u,\"w\":%u,\"fl\":%u,\"df\":%u,\"p\":%u,\"t\":%d,\"f\":%u,"
@@ -1332,7 +1251,7 @@ static void push_state_json(uint32_t now_ms)
         s_wb.rig.is_mem_mode ? 1U : 0U, (unsigned)s_wb.rig.mem_ch, mn_esc,
         (unsigned)s_wb.rig.rpt_shift, s_wb.rig.rev_active ? 1U : 0U,
         s_wb.rig.clar_rx_on ? 1U : 0U, (int)s_wb.rig.clar_offset_hz,
-        s_wb.rig.is_tx ? 1U : 0U, s_wb.rig.is_busy ? 1U : 0U, s_wb.rig.macro_busy ? 1U : 0U,
+        s_wb.rig.is_tx ? 1U : 0U, s_wb.rig.is_busy ? 1U : 0U, s_wb.rig.macro_busy ? 1U : 0U, s_wb.rig.vox_on ? 1U : 0U,
         (unsigned)s_wb.rig.trx_state, (unsigned long)s_wb.rig.elapsed_sec,
         s_wb.rig.tx_hold ? 1U : 0U,
         s_wb.rig.dvs_active ? 1U : 0U, (int)s_wb.rig.dvs_bank, (int)s_wb.rig.dvs_btn,
@@ -1392,6 +1311,7 @@ static void emergency_stop_tx(void)
         rl_send_ctrl(RL_CTRL_DVS_STOP, 0U, 0U);
     }
     s_wb.ws_tx_keyed = false;
+    s_wb.ws_mic_keyed = false;
 }
 
 static void ws_drop_session(uint32_t now_ms, bool disarm)
@@ -1409,6 +1329,7 @@ static void ws_drop_session(uint32_t now_ms, bool disarm)
     s_wb.ws_rx_len = 0U;
     s_wb.ws_tx_len = 0U;
     s_wb.ws_tx_keyed = false;
+    s_wb.ws_mic_keyed = false;
     s_wb.want_audio = false;
     s_wb.want_aud_mode = WB_AUD_ADPCM;
     s_wb.audio_busy = false;
@@ -1461,12 +1382,14 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
         if (json_get_str(txt, "c", cmd, sizeof(cmd)) && cmd[0]) {
             if (cat_cmd_keys_tx(cmd)) {
                 s_wb.ws_tx_keyed = true;
+                if (cat_cmd_keys_mic_tx(cmd)) s_wb.ws_mic_keyed = true;
                 if (s_wb.smeter_sent_on) {
                     s_wb.smeter_sent_on = false;
                     rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
                 }
             } else if (strstr(cmd, "TX0") || strstr(cmd, "MX0")) {
                 s_wb.ws_tx_keyed = false;
+                s_wb.ws_mic_keyed = false;
             }
             rl_send_cat(cmd);
         }
@@ -1532,6 +1455,11 @@ static void ws_handle_binary(const uint8_t *pl, size_t plen)
     if (!s_wb.rl_connected || !s_wb.want_audio || s_wb.rl_codec == RL_CODEC_NONE || plen < 2U) {
         return;
     }
+    bool tx_allowed = s_wb.ws_mic_keyed || s_wb.rig.vox_on ||
+                      (s_wb.rig.is_tx && !s_wb.rig.dvs_in_tx);
+    if (!tx_allowed) {
+        return;
+    }
     uint8_t tag = pl[0];
     const uint8_t *data = pl + 1U;
     size_t dlen = plen - 1U;
@@ -1539,25 +1467,10 @@ static void ws_handle_binary(const uint8_t *pl, size_t plen)
     if (tag == 0x01U && dlen >= 4U && dlen <= RL_MAX_UDP_PAYLOAD) {
         if (s_wb.rl_codec == RL_CODEC_ADPCM) {
             rl_send_udp(RL_UDP_AUDIO_ADPCM, data, (uint16_t)dlen);
-        } else if (s_wb.rl_codec == RL_CODEC_PCM16) {
-            int16_t pcm[320];
-            size_t ns = ima_decode_block(data, dlen, pcm, 320U);
-            if (ns > 0U) {
-                uint8_t out[640];
-                for (size_t i = 0; i < ns; i++) wire_wr_u16(out + i * 2U, (uint16_t)pcm[i]);
-                rl_send_udp(RL_UDP_AUDIO_PCM16, out, (uint16_t)(ns * 2U));
-            }
         }
     } else if (tag == 0x02U && dlen >= 4U && (dlen & 1U) == 0U && dlen <= 640U) {
         if (s_wb.rl_codec == RL_CODEC_PCM16) {
             rl_send_udp(RL_UDP_AUDIO_PCM16, data, (uint16_t)dlen);
-        } else if (s_wb.rl_codec == RL_CODEC_ADPCM) {
-            size_t ns = dlen / 2U;
-            int16_t pcm[320];
-            for (size_t i = 0; i < ns; i++) pcm[i] = wire_rd_i16(data + i * 2U);
-            uint8_t enc[4 + 160];
-            size_t elen = ima_encode_block(&s_wb.tx_ima_enc, pcm, ns, enc);
-            rl_send_udp(RL_UDP_AUDIO_ADPCM, enc, (uint16_t)elen);
         }
     } else if (tag == 0x03U && dlen >= 1U && dlen <= RL_MAX_UDP_PAYLOAD) {
         if (s_wb.rl_codec == RL_CODEC_OPUS) {
@@ -1824,6 +1737,7 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     s_wb.ws_last_rx_ms = now_ms;
     s_wb.ws_last_ping_ms = now_ms;
     s_wb.ws_tx_keyed = false;
+    s_wb.ws_mic_keyed = false;
     s_wb.want_audio = false;
     s_wb.want_aud_mode = WB_AUD_ADPCM;
     s_wb.audio_busy = false;
@@ -1928,8 +1842,8 @@ static void tick_deck_polls(uint32_t now_ms)
     }
 
     if (s_wb.rx_poll_cnt <= 0) return;
-    uint32_t prio_ms = s_wb.smeter_sent_on ? 150U : 120U;
-    uint32_t per_ms  = s_wb.smeter_sent_on ? 1000U : 350U;
+    uint32_t prio_ms = 80U;
+    uint32_t per_ms  = s_wb.smeter_sent_on ? 750U : 350U;
     if ((now_ms - s_wb.last_btn_poll_ms) >= prio_ms) {
         for (int i = 0; i < s_wb.rx_poll_cnt; i++) {
             if (s_wb.rx_polls[i].last_ms == 0U) {
