@@ -1,10 +1,14 @@
 # Build, Installation & Deployment Guide
 
-> **NOTE 1 -- Valid HTTPS Required for Two-Way Mobile Audio (TX & RX):**
+> **NOTE 1 - Valid HTTPS Required for Two-Way Mobile Audio (TX & RX):**
 > Modern mobile browsers strictly block both `AudioWorklet` (RX speaker playback) and `getUserMedia()` (TX microphone capture) on plain HTTP or untrusted self-signed certificates. To get working two-way audio on a smartphone, you **must** serve the Mobile Web UI over a **valid, trusted HTTPS session**. You can deploy this either behind a local **`nginx` TLS reverse proxy** (Let's Encrypt via HTTP-01 on `:443` or DNS-01 on a custom port) or using the **Cloudflare Free Tier** (Cloudflare Tunnel `cloudflared` or Cloudflare proxied DNS on supported HTTPS ports, gated with Cloudflare Access or local `nginx` Basic Auth).
 
-> **NOTE 2 -- Validated Mobile Platform:**
+> **NOTE 2 - How to get a fixed IP address and unfiltered access:** Licensed amateur radio operators can also deploy the station over **ARDC's AMPRNet (44Net)** via a WireGuard tunnel to obtain a static, globally routable, and unfiltered IPv4 address directly to your shack host. This makes straightforward to serve the Mobile HTTPS Web UI on standard TCP `:443` (ideal for restrictive remote Wi-Fi networks and automated TLS certificate management) while optionally keeping a direct residential link for lowest peer-to-peer latency. Because a 44Net interface terminates directly on the host without upstream NAT, **always apply a strict ingress firewall on the tunnel interface** (ensure to  only allow incoming TCP port `:443` while blocking `:8080`, `:9911`, and SSH from unsolicited public access).
+
+> **NOTE 3 - Validated Mobile Platform:**
 > The Mobile Web UI (`ft991a_web`) was developed and validated on **Apple iPhone / iOS Safari** (iOS 27.2). Android Chrome / Chromium implements the same standard Web APIs (`AudioWorklet`, WebCodecs Opus with automatic ADPCM fallback, `getUserMedia`, Wake Lock, and `MediaSession`) and should be largely compatible, but has **not** been hardware-validated on Android devices.
+
+---
 
 This guide covers building and deploying **FT-991A Commander** across all supported platforms:
 1. **Headless Raspberry Pi Shack Server** (`HEADLESS_ONLY=ON` with native ALSA, `ft991a_web`, HTTPS reverse proxy / Cloudflare, and `systemd` services)
