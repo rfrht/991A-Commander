@@ -794,8 +794,11 @@ static lv_obj_t *ui_make_modal_card(lv_obj_t *parent, int w, int h,
 /* RTL-SDR IF Panadapter & Waterfall Overlay */
 #define SCOPE_SPEC_W       960
 #define SCOPE_SPEC_H       80
+#define SCOPE_SPEC_Y       38
+#define SCOPE_AXIS_Y       119
 #define SCOPE_WF_W         960
 #define SCOPE_WF_H         256
+#define SCOPE_WF_Y         137
 #define SCOPE_AXIS_MAX_LBLS 32
 
 static lv_obj_t *s_btn_scope = NULL;
@@ -4380,7 +4383,7 @@ static void scope_wf_sync_slices(bool invalidate_now)
     d_top->header.stride = SCOPE_WF_W * 2U;
     d_top->data_size     = (uint32_t)((size_t)SCOPE_WF_W * top_h * 2U);
     d_top->data          = (const uint8_t *)(s_scope_wf_buf + (size_t)head * SCOPE_WF_W);
-    lv_obj_set_pos(s_scope_wf_img, 12, 126);
+    lv_obj_set_pos(s_scope_wf_img, 12, SCOPE_WF_Y);
     lv_obj_set_size(s_scope_wf_img, SCOPE_WF_W, (int32_t)top_h);
     lv_image_set_src(s_scope_wf_img, d_top);
     if (invalidate_now) {
@@ -4398,7 +4401,7 @@ static void scope_wf_sync_slices(bool invalidate_now)
             d_bot->header.stride = SCOPE_WF_W * 2U;
             d_bot->data_size     = (uint32_t)((size_t)SCOPE_WF_W * bot_h * 2U);
             d_bot->data          = (const uint8_t *)s_scope_wf_buf;
-            lv_obj_set_pos(s_scope_wf_img_bot, 12, 126 + (int32_t)top_h);
+            lv_obj_set_pos(s_scope_wf_img_bot, 12, SCOPE_WF_Y + (int32_t)top_h);
             lv_obj_set_size(s_scope_wf_img_bot, SCOPE_WF_W, (int32_t)bot_h);
             lv_obj_remove_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_HIDDEN);
             lv_image_set_src(s_scope_wf_img_bot, d_bot);
@@ -4537,7 +4540,7 @@ static void scope_update_window_and_rate(bool force_notify)
             if (!lb) continue;
             uint32_t khz = (f_hz / 1000U) % 1000U;
             lv_label_set_text_fmt(lb, ".%03u", (unsigned)khz);
-            lv_obj_set_pos(lb, lx, 106);
+            lv_obj_set_pos(lb, lx, SCOPE_AXIS_Y);
             lv_obj_remove_flag(lb, LV_OBJ_FLAG_HIDDEN);
             prev_right = lx + 40;
         }
@@ -5126,10 +5129,10 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_obj_remove_flag(s_scope_cont, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_scope_cont, LV_OBJ_FLAG_HIDDEN);
 
-    /* Main Scope Frame (988 x 396) */
+    /* Main Scope Frame (988 x 400) */
     lv_obj_t *frame = lv_obj_create(s_scope_cont);
-    lv_obj_set_size(frame, 988, 396);
-    lv_obj_set_pos(frame, 8, 2);
+    lv_obj_set_size(frame, 988, 400);
+    lv_obj_set_pos(frame, 8, 0);
     lv_obj_set_style_bg_color(frame, lv_color_hex(0x070B12), 0);
     lv_obj_set_style_border_width(frame, 2, 0);
     lv_obj_set_style_border_color(frame, lv_color_hex(0x232E40), 0);
@@ -5141,56 +5144,56 @@ static void build_scope_overlay(lv_obj_t *scr)
     lv_label_set_text(s_scope_lbl_hdr, "SCOPE  FIXED");
     lv_obj_set_style_text_color(s_scope_lbl_hdr, lv_color_hex(0x90CAF9), 0);
     lv_obj_set_style_text_font(s_scope_lbl_hdr, UI_FONT_14, 0);
-    lv_obj_set_pos(s_scope_lbl_hdr, 14, 5);
+    lv_obj_set_pos(s_scope_lbl_hdr, 14, 11);
 
-    s_scope_btn_scissor = scissor_create_pill(frame, 1, &s_scope_lbl_scissor);
+    s_scope_btn_scissor = scissor_create_pill(frame, 8, &s_scope_lbl_scissor);
 
     s_scope_lbl_src = lv_label_create(frame);
     lv_label_set_text(s_scope_lbl_src, "SIM RF");
     lv_obj_set_style_text_color(s_scope_lbl_src, lv_color_hex(0xFFB300), 0);
     lv_obj_set_style_text_font(s_scope_lbl_src, UI_FONT_14, 0);
-    lv_obj_align(s_scope_lbl_src, LV_ALIGN_TOP_RIGHT, -96, 5);
+    lv_obj_align(s_scope_lbl_src, LV_ALIGN_TOP_RIGHT, -112, 11);
 
     /* Remote Scope Resolution Toggle (LV_SYMBOL_CHARGE: HI 960px@15fps vs ECO 480px@10fps) */
     s_scope_btn_hires = lv_button_create(frame);
-    lv_obj_set_size(s_scope_btn_hires, 32, 22);
-    lv_obj_align(s_scope_btn_hires, LV_ALIGN_TOP_RIGHT, -54, 1);
+    lv_obj_set_size(s_scope_btn_hires, 40, 34);
+    lv_obj_align(s_scope_btn_hires, LV_ALIGN_TOP_RIGHT, -62, 2);
     lv_obj_set_style_bg_color(s_scope_btn_hires, lv_color_hex(0x0B291B), 0);
     lv_obj_set_style_border_width(s_scope_btn_hires, 1, 0);
     lv_obj_set_style_border_color(s_scope_btn_hires, lv_color_hex(0x00E676), 0);
     lv_obj_set_style_radius(s_scope_btn_hires, 6, 0);
     lv_obj_set_style_pad_all(s_scope_btn_hires, 0, 0);
-    lv_obj_set_ext_click_area(s_scope_btn_hires, 6);
+    lv_obj_set_ext_click_area(s_scope_btn_hires, 7);
     lv_obj_add_event_cb(s_scope_btn_hires, scope_hires_btn_cb, LV_EVENT_CLICKED, NULL);
     lv_obj_add_flag(s_scope_btn_hires, LV_OBJ_FLAG_HIDDEN);
 
     s_scope_lbl_hires = lv_label_create(s_scope_btn_hires);
     lv_label_set_text(s_scope_lbl_hires, LV_SYMBOL_CHARGE);
     lv_obj_set_style_text_color(s_scope_lbl_hires, lv_color_hex(0x00E676), 0);
-    lv_obj_set_style_text_font(s_scope_lbl_hires, UI_FONT_14, 0);
+    lv_obj_set_style_text_font(s_scope_lbl_hires, UI_FONT_18, 0);
     lv_obj_center(s_scope_lbl_hires);
 
     lv_obj_t *btn_sc_gear = lv_button_create(frame);
-    lv_obj_set_size(btn_sc_gear, 32, 22);
-    lv_obj_align(btn_sc_gear, LV_ALIGN_TOP_RIGHT, -6, 1);
+    lv_obj_set_size(btn_sc_gear, 40, 34);
+    lv_obj_align(btn_sc_gear, LV_ALIGN_TOP_RIGHT, -6, 2);
     lv_obj_set_style_bg_opa(btn_sc_gear, LV_OPA_TRANSP, 0);
     lv_obj_set_style_bg_color(btn_sc_gear, lv_color_hex(0x232E40), LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(btn_sc_gear, LV_OPA_COVER, LV_STATE_PRESSED);
     lv_obj_set_style_border_width(btn_sc_gear, 0, 0);
     lv_obj_set_style_radius(btn_sc_gear, 6, 0);
     lv_obj_set_style_pad_all(btn_sc_gear, 0, 0);
-    lv_obj_set_ext_click_area(btn_sc_gear, 8);
+    lv_obj_set_ext_click_area(btn_sc_gear, 7);
     lv_obj_add_event_cb(btn_sc_gear, scope_cfg_open_cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *lbl_sc_gear = lv_label_create(btn_sc_gear);
     lv_label_set_text(lbl_sc_gear, LV_SYMBOL_SETTINGS);
     lv_obj_set_style_text_color(lbl_sc_gear, lv_color_hex(0x90CAF9), 0);
-    lv_obj_set_style_text_font(lbl_sc_gear, UI_FONT_18, 0);
+    lv_obj_set_style_text_font(lbl_sc_gear, UI_FONT_24, 0);
     lv_obj_center(lbl_sc_gear);
 
     s_scope_spec_img = lv_image_create(frame);
     lv_obj_set_size(s_scope_spec_img, SCOPE_SPEC_W, SCOPE_SPEC_H);
-    lv_obj_set_pos(s_scope_spec_img, 12, 24);
+    lv_obj_set_pos(s_scope_spec_img, 12, SCOPE_SPEC_Y);
     lv_obj_add_flag(s_scope_spec_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_scope_spec_img, scope_tap_tune_cb, LV_EVENT_CLICKED, NULL);
 
@@ -5207,16 +5210,21 @@ static void build_scope_overlay(lv_obj_t *scr)
 
     s_scope_wf_img = lv_image_create(frame);
     lv_obj_set_size(s_scope_wf_img, SCOPE_WF_W, SCOPE_WF_H);
-    lv_obj_set_pos(s_scope_wf_img, 12, 126);
+    lv_obj_set_pos(s_scope_wf_img, 12, SCOPE_WF_Y);
     lv_obj_add_flag(s_scope_wf_img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_scope_wf_img, scope_tap_tune_cb, LV_EVENT_CLICKED, NULL);
 
     s_scope_wf_img_bot = lv_image_create(frame);
     lv_obj_set_size(s_scope_wf_img_bot, SCOPE_WF_W, 1);
-    lv_obj_set_pos(s_scope_wf_img_bot, 12, 126 + SCOPE_WF_H - 1);
+    lv_obj_set_pos(s_scope_wf_img_bot, 12, SCOPE_WF_Y + SCOPE_WF_H - 1);
     lv_obj_add_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_scope_wf_img_bot, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(s_scope_wf_img_bot, scope_tap_tune_cb, LV_EVENT_CLICKED, NULL);
+
+    /* Keep header controls above s_scope_spec_img so downward ext_click_area wins */
+    lv_obj_move_foreground(s_scope_btn_scissor);
+    lv_obj_move_foreground(s_scope_btn_hires);
+    lv_obj_move_foreground(btn_sc_gear);
 
     /* Bottom Row (unboxed): Far-left Mini RX S-Meter (270x62) + 4 Illuminated Pills (154x62) */
     lv_obj_t *bar = lv_obj_create(s_scope_cont);
