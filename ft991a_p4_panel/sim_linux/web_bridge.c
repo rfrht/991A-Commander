@@ -1375,8 +1375,17 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
     if (!json_get_str(txt, "t", typ, sizeof(typ))) return;
 
     if (strcmp(typ, "ping") == 0) {
-        const char *pong = "{\"t\":\"pong\"}";
-        ws_send_text(pong, strlen(pong), now_ms);
+        uint32_t seq = 0;
+        if (json_get_u32(txt, "s", &seq) && seq > 0U) {
+            char pong[48];
+            int n = snprintf(pong, sizeof(pong), "{\"t\":\"pong\",\"s\":%lu}", (unsigned long)seq);
+            if (n > 0 && (size_t)n < sizeof(pong)) {
+                ws_send_text(pong, (size_t)n, now_ms);
+            }
+        } else {
+            const char *pong = "{\"t\":\"pong\"}";
+            ws_send_text(pong, strlen(pong), now_ms);
+        }
     } else if (strcmp(typ, "cat") == 0) {
         char cmd[128];
         if (json_get_str(txt, "c", cmd, sizeof(cmd)) && cmd[0]) {
