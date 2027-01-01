@@ -104,6 +104,7 @@ void remote_link_on_local_amp_state(const amp_status_t *st, uint32_t now_ms);
 void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames);
 
 int  remote_link_get_poll_fds(int *out_fds, int max_fds);
+bool remote_link_is_other_tx_active(void);
 
 const remote_status_t *remote_link_get_status(void);
 const char *remote_link_role_str(remote_role_t role);

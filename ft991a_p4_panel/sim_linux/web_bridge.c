@@ -345,6 +345,7 @@ typedef struct {
     bool     tx_hold;
     uint32_t tx_hold_until_ms;
     uint32_t tx_owner_sid;
+    uint32_t tx_ctrl_owner_sid;
 } rig_mir_t;
 
 typedef struct {
@@ -914,6 +915,8 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         memcpy(s_wb.rig.mem_name, pl + 60, 15);    s_wb.rig.mem_name[15] = '\0';
         s_wb.rig.vox_on = (pl[78] & 1U) != 0U;
         s_wb.rig.tx_owner_sid = new_on ? wire_rd_u32(pl + 80) : 0U;
+        uint32_t ctrl_sid = new_on ? wire_rd_u32(pl + 84) : 0U;
+        s_wb.rig.tx_ctrl_owner_sid = ctrl_sid ? ctrl_sid : s_wb.rig.tx_owner_sid;
 
         rig_update_trx_sm(now_ms);
         s_wb.st_dirty = true;
@@ -1229,14 +1232,14 @@ static void send_cfg_to_ws(uint32_t now_ms)
 /* --- Push JSON snapshots to browser --- */
 static bool wb_other_owns_tx(void)
 {
-    return (s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid != s_wb.rl_sid);
+    return (s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid != s_wb.rl_sid);
 }
 
 static bool wb_browser_owns_tx(void)
 {
     if (wb_other_owns_tx()) return false;
     return s_wb.ws_tx_keyed ||
-           (s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid == s_wb.rl_sid);
+           (s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid == s_wb.rl_sid);
 }
 
 static void push_state_json(uint32_t now_ms)
@@ -1250,7 +1253,7 @@ static void push_state_json(uint32_t now_ms)
     bool amp_stby_ok = s_wb.amp.ws_conn && (s_wb.amp.fault_type == 0U) &&
                        (s_wb.amp.state == RL_AMP_STANDBY || s_wb.amp.state == RL_AMP_QUIESCENT);
     uint8_t tx_own = wb_other_owns_tx() ? 2U
-                   : ((s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid == s_wb.rl_sid) ? 1U : 0U);
+                   : ((s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid == s_wb.rl_sid) ? 1U : 0U);
 
     char msg[768];
     int n = snprintf(msg, sizeof(msg),
@@ -1405,16 +1408,18 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
     } else if (strcmp(typ, "cat") == 0) {
         char cmd[128];
         if (json_get_str(txt, "c", cmd, sizeof(cmd)) && cmd[0]) {
-            if (cat_cmd_keys_tx(cmd)) {
-                s_wb.ws_tx_keyed = true;
-                if (cat_cmd_keys_mic_tx(cmd)) s_wb.ws_mic_keyed = true;
-                if (s_wb.smeter_sent_on) {
-                    s_wb.smeter_sent_on = false;
-                    rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
+            if (!wb_other_owns_tx()) {
+                if (cat_cmd_keys_tx(cmd)) {
+                    s_wb.ws_tx_keyed = true;
+                    if (cat_cmd_keys_mic_tx(cmd)) s_wb.ws_mic_keyed = true;
+                    if (s_wb.smeter_sent_on) {
+                        s_wb.smeter_sent_on = false;
+                        rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
+                    }
+                } else if (strstr(cmd, "TX0") || strstr(cmd, "MX0")) {
+                    s_wb.ws_tx_keyed = false;
+                    s_wb.ws_mic_keyed = false;
                 }
-            } else if (strstr(cmd, "TX0") || strstr(cmd, "MX0")) {
-                s_wb.ws_tx_keyed = false;
-                s_wb.ws_mic_keyed = false;
             }
             rl_send_cat(cmd);
         }
@@ -1423,6 +1428,12 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
         if (json_get_u32(txt, "id", &id)) {
             (void)json_get_u32(txt, "a0", &a0);
             (void)json_get_u32(txt, "a1", &a1);
+            if (wb_other_owns_tx() &&
+                (id == RL_CTRL_DVS_TOGGLE || id == RL_CTRL_DVS_STOP ||
+                 id == RL_CTRL_AMP_BYPASS || id == RL_CTRL_AMP_PWR_LVL ||
+                 id == RL_CTRL_AMP_POWER_OFF)) {
+                return;
+            }
             if (id == RL_CTRL_DVS_TOGGLE) {
                 s_wb.ws_tx_keyed = true;
                 if (s_wb.smeter_sent_on) {
@@ -1435,6 +1446,7 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
             rl_send_ctrl((uint8_t)id, a0, a1);
         }
     } else if (strcmp(typ, "stop_tx") == 0) {
+        if (wb_other_owns_tx()) return;
         emergency_stop_tx();
     } else if (strcmp(typ, "smeter") == 0) {
         uint32_t en = 0;

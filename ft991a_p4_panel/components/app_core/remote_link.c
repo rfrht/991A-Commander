@@ -345,6 +345,7 @@ static struct {
     uint32_t           last_tick_ms;
     uint32_t           cli_tx_intent_until_ms;
     uint32_t           cli_tx_owner_sid;
+    uint32_t           cli_tx_ctrl_owner_sid;
     volatile bool      cli_tx_gate_open;
 
     uint8_t            tcp_rx_buf[RL_TCP_HDR_SZ + RL_MAX_TCP_PAYLOAD];
@@ -486,6 +487,7 @@ static void update_rig_online(bool online)
     if (!online) {
         s_rl.cli_tx_intent_until_ms = 0U;
         s_rl.cli_tx_owner_sid = 0U;
+        s_rl.cli_tx_ctrl_owner_sid = 0U;
         s_rl.cli_tx_gate_open = false;
         s_rl.tx_audio_owner_slot = -1;
         s_rl.tx_audio_owner_by_cat = false;
@@ -1046,7 +1048,7 @@ static void drop_server_client(int slot, bool allow_disarm)
     if (allow_disarm && was_welcomed && (was_tx_owner || was_tx_audio_owner || rem == 0)) {
         server_safety_disarm_if_tx();
     }
-    if (was_tx_audio_owner && rem > 0) {
+    if ((was_tx_owner || was_tx_audio_owner) && rem > 0) {
         srv_broadcast_rig_state_now(s_rl.last_tick_ms);
     }
 
@@ -1102,6 +1104,7 @@ static void drop_client_session(void)
     s_rl.rig_online = false;
     s_rl.cli_tx_intent_until_ms = 0U;
     s_rl.cli_tx_owner_sid = 0U;
+    s_rl.cli_tx_ctrl_owner_sid = 0U;
     s_rl.cli_tx_gate_open = false;
     s_rl.st.remote_sdr_present = false;
     s_rl.st.peer_ip[0] = '\0';
@@ -1207,14 +1210,24 @@ static void pack_rig_state(const cat_rig_state_t *st, uint8_t out[RL_RIG_WIRE_SZ
                   ? st->dsp_contour_width : 10U;
     out[78] = st->vox_on ? 1U : 0U;
     uint32_t tx_own_sid = 0U;
-    if (s_rl.cfg.role == REMOTE_ROLE_SERVER &&
-        s_rl.tx_audio_owner_slot >= 0 && s_rl.tx_audio_owner_slot < RL_MAX_SRV_CLIENTS) {
-        const rl_srv_client_t *oc = &s_rl.srv[s_rl.tx_audio_owner_slot];
-        if (oc->tcp_fd >= 0 && oc->welcomed) {
-            tx_own_sid = oc->session_id;
+    uint32_t tx_ctrl_sid = 0U;
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        if (s_rl.tx_audio_owner_slot >= 0 && s_rl.tx_audio_owner_slot < RL_MAX_SRV_CLIENTS) {
+            const rl_srv_client_t *oc = &s_rl.srv[s_rl.tx_audio_owner_slot];
+            if (oc->tcp_fd >= 0 && oc->welcomed) {
+                tx_own_sid = oc->session_id;
+            }
+        }
+        int cslot = (s_rl.tx_owner_slot >= 0) ? s_rl.tx_owner_slot : s_rl.tx_audio_owner_slot;
+        if (cslot >= 0 && cslot < RL_MAX_SRV_CLIENTS) {
+            const rl_srv_client_t *cc = &s_rl.srv[cslot];
+            if (cc->tcp_fd >= 0 && cc->welcomed) {
+                tx_ctrl_sid = cc->session_id;
+            }
         }
     }
     wire_wr_u32(out + 80, tx_own_sid);
+    wire_wr_u32(out + 84, tx_ctrl_sid);
 }
 
 static void srv_broadcast_rig_state_now(uint32_t now_ms)
@@ -1675,13 +1688,62 @@ static void pump_outgoing_audio(void)
 static bool cat_cmd_keys_tx(const char *cmd)
 {
     if (!cmd) return false;
-    if (strstr(cmd, "TX1") || strstr(cmd, "TX2") || strstr(cmd, "MX1")) {
+    if (strstr(cmd, "TX1") || strstr(cmd, "TX2") || strstr(cmd, "MX1") || strstr(cmd, "AC002")) {
         return true;
     }
     const char *p = strstr(cmd, "PB0");
     if (p && p[3] >= '1' && p[3] <= '5') {
         return true;
     }
+    return false;
+}
+
+static bool cat_cmd_is_tx_disruptive(const char *cmd)
+{
+    if (!cmd) return false;
+    const char *p = cmd;
+    while (*p) {
+        while (*p == ' ' || *p == ';') p++;
+        if (!*p) break;
+        const char *end = strchr(p, ';');
+        size_t tlen = end ? (size_t)(end - p) : strlen(p);
+        while (tlen > 0U && p[tlen - 1U] == ' ') tlen--;
+        if (tlen >= 2U) {
+            if ((strncmp(p, "TX", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "MX", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "PB0", 3) == 0 && tlen >= 4U) ||
+                (strncmp(p, "PC", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "PS", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "FA", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "FB", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "MD", 2) == 0 && tlen >= 4U) ||
+                (strncmp(p, "BS", 2) == 0 && tlen >= 4U) ||
+                (strncmp(p, "AC", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "MC", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "VX", 2) == 0 && tlen >= 3U) ||
+                (strncmp(p, "EX", 2) == 0 && tlen >= 6U) ||
+                (tlen == 2U && (strncmp(p, "SV", 2) == 0 ||
+                                strncmp(p, "AB", 2) == 0 ||
+                                strncmp(p, "VM", 2) == 0))) {
+                return true;
+            }
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return false;
+}
+
+static bool srv_other_owns_tx_ctrl(int slot, uint32_t now_ms)
+{
+    int owner = (s_rl.tx_owner_slot >= 0) ? s_rl.tx_owner_slot : s_rl.tx_audio_owner_slot;
+    if (owner < 0 || owner == slot) return false;
+    if (owner >= RL_MAX_SRV_CLIENTS || s_rl.srv[owner].tcp_fd < 0 || !s_rl.srv[owner].welcomed) {
+        return false;
+    }
+    const cat_rig_state_t *rig = cat_engine_get_state();
+    if (rig && (rig->is_tx || rig->dvs_active)) return true;
+    if (s_rl.tx_owner_slot >= 0 && (now_ms - s_rl.tx_owner_set_ms) < 2000U) return true;
     return false;
 }
 
@@ -1799,7 +1861,15 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
         char cmd[128];
         memcpy(cmd, pl, plen);
         cmd[plen] = '\0';
+        if (srv_other_owns_tx_ctrl(slot, now_ms) && cat_cmd_is_tx_disruptive(cmd)) {
+            printf("[REMOTE] Blocked CAT '%s' from client #%d (another client owns TX)\n",
+                   cmd, slot + 1);
+            fflush(stdout);
+            return;
+        }
+        bool owner_changed = false;
         if (cat_cmd_keys_tx(cmd)) {
+            if (s_rl.tx_owner_slot != slot) owner_changed = true;
             s_rl.tx_owner_slot   = slot;
             s_rl.tx_owner_set_ms = now_ms;
             if (cat_cmd_keys_mic_tx(cmd, plen) && c->has_audio) {
@@ -1808,28 +1878,32 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
                                    s_rl.tx_audio_owner_slot != slot &&
                                    rig_now && rig_now->is_tx);
                 if (!busy_other) {
-                    bool changed = (s_rl.tx_audio_owner_slot != slot);
+                    if (s_rl.tx_audio_owner_slot != slot) owner_changed = true;
                     s_rl.tx_audio_owner_slot   = slot;
                     s_rl.tx_audio_owner_set_ms = now_ms;
                     s_rl.tx_audio_last_udp_ms  = now_ms;
                     s_rl.tx_audio_owner_by_cat = true;
-                    if (changed) srv_broadcast_rig_state_now(now_ms);
                 }
             } else if (!cat_cmd_keys_mic_tx(cmd, plen) && s_rl.tx_audio_owner_slot >= 0) {
-                /* PB01..5 DVS playback: clear client mic lock */
+                /* PB01..5 DVS / AC002 tune: clear client mic lock */
                 s_rl.tx_audio_owner_slot   = -1;
                 s_rl.tx_audio_owner_by_cat = false;
-                srv_broadcast_rig_state_now(now_ms);
+                owner_changed = true;
             }
         } else if (cat_cmd_unkeys_tx(cmd)) {
             if (s_rl.tx_owner_slot == slot) {
                 s_rl.tx_owner_slot = -1;
+                owner_changed = true;
             }
             if (s_rl.tx_audio_owner_slot == slot) {
                 s_rl.tx_audio_owner_slot   = -1;
                 s_rl.tx_audio_owner_by_cat = false;
-                srv_broadcast_rig_state_now(now_ms);
+                owner_changed = true;
             }
+        }
+        if (owner_changed) {
+            srv_broadcast_rig_state_now(now_ms);
+            if (c->tcp_fd < 0) return;
         }
         if (s_rl.cat_rx_cb) {
             s_rl.cat_rx_cb(cmd, s_rl.cat_ctx);
@@ -1859,12 +1933,18 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
         } else if (ctype == REMOTE_CTRL_SWR_RESET) {
             cat_engine_reset_swr_trip();
         } else if (ctype == REMOTE_CTRL_DVS_TOGGLE) {
+            if (srv_other_owns_tx_ctrl(slot, now_ms)) return;
+            bool changed = (s_rl.tx_owner_slot != slot);
             s_rl.tx_owner_slot   = slot;
             s_rl.tx_owner_set_ms = now_ms;
             if (s_rl.tx_audio_owner_slot >= 0) {
                 s_rl.tx_audio_owner_slot   = -1;
                 s_rl.tx_audio_owner_by_cat = false;
+                changed = true;
+            }
+            if (changed) {
                 srv_broadcast_rig_state_now(now_ms);
+                if (c->tcp_fd < 0) return;
             }
             bool mute_tx = ((a0 >> 24) & 0x01U) != 0U;
             int bnk = (int)((a0 >> 16) & 0xFFU);
@@ -1872,13 +1952,21 @@ static void handle_server_tcp_frame(int slot, uint8_t type, const uint8_t *pl, u
             uint8_t ch = (uint8_t)(a0 & 0xFFU);
             cat_engine_dvs_toggle(bnk, btn, ch, (uint16_t)a1, mute_tx);
         } else if (ctype == REMOTE_CTRL_DVS_STOP) {
-            if (s_rl.tx_owner_slot == slot) s_rl.tx_owner_slot = -1;
+            if (srv_other_owns_tx_ctrl(slot, now_ms)) return;
+            if (s_rl.tx_owner_slot == slot) {
+                s_rl.tx_owner_slot = -1;
+                srv_broadcast_rig_state_now(now_ms);
+                if (c->tcp_fd < 0) return;
+            }
             cat_engine_dvs_stop();
         } else if (ctype == REMOTE_CTRL_AMP_BYPASS) {
+            if (srv_other_owns_tx_ctrl(slot, now_ms)) return;
             (void)amp_client_toggle_bypass();
         } else if (ctype == REMOTE_CTRL_AMP_PWR_LVL) {
+            if (srv_other_owns_tx_ctrl(slot, now_ms)) return;
             (void)amp_client_toggle_power_level();
         } else if (ctype == REMOTE_CTRL_AMP_POWER_OFF) {
+            if (srv_other_owns_tx_ctrl(slot, now_ms)) return;
             (void)amp_client_power_off();
         }
     } else if (type == RL_TCP_SCOPE_CFG && plen >= RL_SCOPE_CFG_WIRE_SZ) {
@@ -1954,7 +2042,9 @@ static void handle_client_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t pl
     } else if (type == RL_TCP_RIG_STATE && plen >= RL_RIG_WIRE_SZ) {
         cat_rig_state_t st;
         unpack_rig_state(pl, &st);
-        s_rl.cli_tx_owner_sid = wire_rd_u32(pl + 80);
+        s_rl.cli_tx_owner_sid = st.online ? wire_rd_u32(pl + 80) : 0U;
+        uint32_t csid = st.online ? wire_rd_u32(pl + 84) : 0U;
+        s_rl.cli_tx_ctrl_owner_sid = csid ? csid : s_rl.cli_tx_owner_sid;
         update_rig_online(st.online);
         cat_engine_apply_remote_state(&st, now_ms);
         update_cli_tx_gate(now_ms);
@@ -2550,7 +2640,10 @@ void remote_link_tick(uint32_t now_ms)
         bool now_tx = (rig_now->is_tx || rig_now->dvs_active);
         bool aud_owner_cleared = false;
         if (s_rl.srv_prev_tx && !now_tx) {
-            s_rl.tx_owner_slot = -1;
+            if (s_rl.tx_owner_slot >= 0) {
+                s_rl.tx_owner_slot = -1;
+                aud_owner_cleared = true;
+            }
             if (s_rl.tx_audio_owner_slot >= 0) {
                 s_rl.tx_audio_owner_slot   = -1;
                 s_rl.tx_audio_owner_by_cat = false;
@@ -2559,6 +2652,7 @@ void remote_link_tick(uint32_t now_ms)
         } else if (!now_tx) {
             if (s_rl.tx_owner_slot >= 0 && (now_ms - s_rl.tx_owner_set_ms) >= 2000U) {
                 s_rl.tx_owner_slot = -1;
+                aud_owner_cleared = true;
             }
             if (s_rl.tx_audio_owner_slot >= 0) {
                 uint32_t limit = s_rl.tx_audio_owner_by_cat ? 2000U : RL_TX_AUD_IDLE_MS;
@@ -3014,6 +3108,15 @@ int remote_link_get_poll_fds(int *out_fds, int max_fds)
         }
     }
     return cnt;
+}
+
+bool remote_link_is_other_tx_active(void)
+{
+    if (!s_rl.inited || s_rl.cfg.role != REMOTE_ROLE_CLIENT || !s_rl.st.connected) {
+        return false;
+    }
+    return (s_rl.cli_tx_ctrl_owner_sid != 0U &&
+            s_rl.cli_tx_ctrl_owner_sid != s_rl.session_id);
 }
 
 const remote_status_t *remote_link_get_status(void)

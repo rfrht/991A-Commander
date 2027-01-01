@@ -350,6 +350,11 @@ static void on_sc60_phone_toggle(void)
     const panel_cfg_t *cfg = btn_store_get_cfg();
     const cat_rig_state_t *st = cat_engine_get_state();
     if (!cfg->headset.enabled || (st && st->swr_tripped)) return;
+    if (cfg->remote.role == REMOTE_ROLE_CLIENT && remote_link_is_other_tx_active()) {
+        printf("[SC60] Ignored headset button (another station is transmitting)\n");
+        fflush(stdout);
+        return;
+    }
 
     const char *cmd = (st && st->is_tx) ? cfg->headset.cmd_mox_off : cfg->headset.cmd_mox_on;
     if (cmd && cmd[0] != '\0') {

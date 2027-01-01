@@ -205,6 +205,7 @@ static bool      s_vfo_offline_shown = false;
 /* TX Telemetry Dashboard + 5 TX Buttons */
 static lv_obj_t *s_tx_cont = NULL;
 static lv_obj_t *s_tx_btn_row = NULL;
+static lv_obj_t *s_tx_other_box = NULL;
 static lv_obj_t *s_r_po_leds[RAD_PO_LEDS];
 static uint8_t   s_r_po_led_st[RAD_PO_LEDS];
 static lv_obj_t *s_r_swr_leds[RAD_SWR_LEDS];
@@ -299,6 +300,8 @@ static bool      s_amp_fault_flash_on = false;
 static uint32_t  s_amp_fault_flash_ms = 0;
 
 static bool    s_in_tx_view = false;
+static bool    s_tx_was_other = false;
+static bool    s_other_tx_locked = false;
 
 static lv_obj_t *s_btn_objs[MAX_PANEL_BUTTONS];
 static lv_obj_t *s_btn_state_lbls[MAX_PANEL_BUTTONS];
@@ -1403,6 +1406,7 @@ static void deck_btn_event_cb(lv_event_t *e)
 
     const deck_spec_t *d = &k_ui_decks[deck_id];
     if (d->lock_offline && s_rig_locked_offline) return;
+    if (s_other_tx_locked && (deck_id == UI_DECK_TX || deck_id == UI_DECK_MAIN)) return;
 
     ui_state_lock();
     const cat_rig_state_t *st = cat_engine_get_state();
@@ -1551,7 +1555,7 @@ static void pwr_btn_press_cb(lv_event_t *e)
 static void pwr_btn_event_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_pwr_long_press_consumed) return;
+    if (s_pwr_long_press_consumed || s_other_tx_locked) return;
     const panel_cfg_t *cfg = btn_store_get_cfg();
     const cat_rig_state_t *st = cat_engine_get_state();
     if (!cfg->pwr.enabled) return;
@@ -7061,6 +7065,30 @@ static void build_tx_dashboard(lv_obj_t *scr)
     lv_obj_set_flex_flow(s_tx_btn_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(s_tx_btn_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(s_tx_btn_row, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* Read-only banner shown in place of TX buttons when another station owns TX */
+    s_tx_other_box = lv_obj_create(s_tx_cont);
+    lv_obj_set_size(s_tx_other_box, 1004, 124);
+    lv_obj_set_pos(s_tx_other_box, 0, 344);
+    lv_obj_set_style_bg_color(s_tx_other_box, lv_color_hex(0x141A24), 0);
+    lv_obj_set_style_border_width(s_tx_other_box, 2, 0);
+    lv_obj_set_style_border_color(s_tx_other_box, lv_color_hex(0x4E342E), 0);
+    lv_obj_set_style_radius(s_tx_other_box, 12, 0);
+    lv_obj_set_style_pad_all(s_tx_other_box, 0, 0);
+    lv_obj_remove_flag(s_tx_other_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_tx_other_box, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *lbl_otx_t = lv_label_create(s_tx_other_box);
+    lv_label_set_text(lbl_otx_t, "REMOTE TX ACTIVE  -  MONITORING");
+    lv_obj_set_style_text_color(lbl_otx_t, lv_color_hex(0xFFD54F), 0);
+    lv_obj_set_style_text_font(lbl_otx_t, UI_FONT_28, 0);
+    lv_obj_align(lbl_otx_t, LV_ALIGN_CENTER, 0, -14);
+
+    lv_obj_t *lbl_otx_s = lv_label_create(s_tx_other_box);
+    lv_label_set_text(lbl_otx_s, "TX controls locked while another station is transmitting");
+    lv_obj_set_style_text_color(lbl_otx_s, lv_color_hex(0x90A4AE), 0);
+    lv_obj_set_style_text_font(lbl_otx_s, UI_FONT_18, 0);
+    lv_obj_align(lbl_otx_s, LV_ALIGN_CENTER, 0, 20);
 }
 
 /* Logarithmic 0-120W Radio-Only RF Power (48 LEDs; Green <80W [L1-39], Amber 80-99W [L40-44], Red >=100W [L45-48]) */
@@ -7225,7 +7253,7 @@ static void amp_render_fault_pill(uint8_t ftype, bool flash_on)
 static void amp_btn_event_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_amp_long_press_consumed) return;
+    if (s_amp_long_press_consumed || s_other_tx_locked) return;
     if (s_amp_wake_block_active) {
         if ((int32_t)(lv_tick_get() - s_amp_wake_block_until_ms) < 0) {
             return;
@@ -7252,6 +7280,7 @@ static void amp_btn_long_press_cb(lv_event_t *e)
     if (indev) {
         lv_indev_wait_release(indev);
     }
+    if (s_other_tx_locked) return;
     ui_state_lock();
     bool ok = amp_client_power_off();
     ui_state_unlock();
@@ -7276,7 +7305,7 @@ static void amp_pwr_btn_press_cb(lv_event_t *e)
 static void amp_pwr_btn_short_click_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_amp_pwr_long_press_consumed) return;
+    if (s_amp_pwr_long_press_consumed || s_other_tx_locked) return;
     ui_state_lock();
     const amp_status_t *st = amp_client_get_status();
     if (st && st->ws_connected && st->state != AMP_STATE_OFFLINE && st->state != AMP_STATE_QUIESCENT) {
@@ -8415,6 +8444,24 @@ static void apply_rig_offline_lock(bool locked)
     refresh_button_visuals();
 }
 
+static void apply_other_tx_lock(bool locked)
+{
+    s_other_tx_locked = locked;
+    if (s_tx_btn_row && s_tx_other_box) {
+        if (locked) {
+            lv_obj_add_flag(s_tx_btn_row, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_tx_other_box, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(s_tx_other_box, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_tx_btn_row, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (!s_rig_locked_offline) {
+        set_obj_offline_dim(s_btn_pwr, locked);
+        set_obj_offline_dim(s_btn_amp, locked);
+    }
+}
+
 void ui_panel_reload_all(void)
 {
     const panel_cfg_t *cfg = btn_store_get_cfg();
@@ -9169,6 +9216,16 @@ void ui_panel_update_rig_state(const cat_rig_state_t *st)
     /* Show TX Dashboard during TX AND for 2s after unkeying (unless in Analog Meter or Amp Monitor view) */
     bool show_tx = !s_in_ameter_view && !s_in_amp_mon_view &&
                    ((st->trx_state == CAT_TRX_TX) || st->tx_screen_hold);
+    bool other_tx_now = st->online && remote_link_is_other_tx_active();
+    if (st->trx_state == CAT_TRX_TX) {
+        s_tx_was_other = other_tx_now;
+    } else if (!show_tx) {
+        s_tx_was_other = false;
+    }
+    bool want_other_lock = other_tx_now || (show_tx && s_tx_was_other);
+    if (want_other_lock != s_other_tx_locked) {
+        apply_other_tx_lock(want_other_lock);
+    }
     if (show_tx != s_in_tx_view) {
         if (show_tx) {
             if (s_in_mode_view) {
