@@ -704,6 +704,21 @@ int main(int argc, char **argv)
 #endif
     }
 
+    bool     sel_have = false;
+    int      sel_rc = 0;
+    fd_set   sel_rfds, sel_wfds;
+    int      sel_serial_fd = -1;
+    int      sel_amp_fd = -1;
+    int      sel_aws_fd = -1;
+    int      sel_wake_fd = -1;
+    int      sel_rl_fds[16];
+    int      sel_rl_n = 0;
+    int      sel_http_fds[4];
+    int      sel_http_n = 0;
+    uint32_t last_aws_poll_ms = 0;
+    FD_ZERO(&sel_rfds);
+    FD_ZERO(&sel_wfds);
+
     while (!s_quit) {
 #ifndef HEADLESS_ONLY
         if (!s_headless && s_sim_quiesced) {
@@ -715,11 +730,34 @@ int main(int argc, char **argv)
 #endif
 
         uint32_t now_ms = sim_now_ms();
+        bool gated = (s_headless && sel_have);
+        bool rdy   = (gated && sel_rc > 0);
 
-        poll_radio_serial(now_ms);
+        if (rdy && sel_wake_fd >= 0 && FD_ISSET(sel_wake_fd, &sel_rfds)) {
+            sim_audio_drain_wake();
+        }
 
-        sim_amp_ws_poll(now_ms);
-        sim_amp_serial_poll(now_ms);
+        if (!gated || s_serial_fd < 0 || s_serial_tx_fault ||
+            (rdy && sel_serial_fd >= 0 && sel_serial_fd == s_serial_fd &&
+             FD_ISSET(sel_serial_fd, &sel_rfds))) {
+            poll_radio_serial(now_ms);
+        }
+
+        int cur_aws_fd = sim_amp_ws_get_fd();
+        if (!gated || cur_aws_fd < 0 ||
+            (rdy && sel_aws_fd >= 0 && sel_aws_fd == cur_aws_fd &&
+             (FD_ISSET(sel_aws_fd, &sel_rfds) || FD_ISSET(sel_aws_fd, &sel_wfds))) ||
+            (now_ms - last_aws_poll_ms) >= 500U) {
+            last_aws_poll_ms = now_ms;
+            sim_amp_ws_poll(now_ms);
+        }
+
+        int cur_amp_fd = sim_amp_serial_get_fd();
+        if (!gated || cur_amp_fd < 0 ||
+            (rdy && sel_amp_fd >= 0 && sel_amp_fd == cur_amp_fd &&
+             FD_ISSET(sel_amp_fd, &sel_rfds))) {
+            sim_amp_serial_poll(now_ms);
+        }
 #ifndef HEADLESS_ONLY
         if (!s_headless) {
             sim_hid_sc60_poll(now_ms);
@@ -739,7 +777,21 @@ int main(int argc, char **argv)
             }
         }
         sim_rtlsdr_poll(now_ms, cat_engine_get_state()->vfo_a_hz);
-        remote_link_tick(now_ms);
+
+        if (gated) {
+            int ready_rl[16];
+            int ready_rl_n = 0;
+            if (rdy) {
+                for (int i = 0; i < sel_rl_n; i++) {
+                    if (sel_rl_fds[i] >= 0 && FD_ISSET(sel_rl_fds[i], &sel_rfds)) {
+                        ready_rl[ready_rl_n++] = sel_rl_fds[i];
+                    }
+                }
+            }
+            remote_link_tick_ex(now_ms, ready_rl, ready_rl_n);
+        } else {
+            remote_link_tick(now_ms);
+        }
         amp_client_tick(now_ms);
         cat_engine_tick(now_ms);
         if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_SERVER &&
@@ -753,7 +805,16 @@ int main(int argc, char **argv)
         }
 #endif
 
-        if (sim_http_poll()) {
+        bool http_rdy = !gated;
+        if (gated && rdy) {
+            for (int i = 0; i < sel_http_n; i++) {
+                if (sel_http_fds[i] >= 0 && FD_ISSET(sel_http_fds[i], &sel_rfds)) {
+                    http_rdy = true;
+                    break;
+                }
+            }
+        }
+        if (http_rdy && sim_http_poll()) {
             panel_cfg_t *cfg = btn_store_get_cfg();
             if (s_headless) {
                 /* Headless CLI stays strictly in SERVER mode */
@@ -772,63 +833,75 @@ int main(int argc, char **argv)
         }
 
         if (s_headless) {
-            fd_set rfds, wfds;
-            FD_ZERO(&rfds);
-            FD_ZERO(&wfds);
+            FD_ZERO(&sel_rfds);
+            FD_ZERO(&sel_wfds);
             int max_fd = -1;
             bool has_wfds = false;
 
-            if (s_serial_fd >= 0) {
-                FD_SET(s_serial_fd, &rfds);
-                if (s_serial_fd > max_fd) max_fd = s_serial_fd;
+            sel_serial_fd = s_serial_fd;
+            if (sel_serial_fd >= 0) {
+                FD_SET(sel_serial_fd, &sel_rfds);
+                if (sel_serial_fd > max_fd) max_fd = sel_serial_fd;
             }
-            int amp_fd = sim_amp_serial_get_fd();
-            if (amp_fd >= 0) {
-                FD_SET(amp_fd, &rfds);
-                if (amp_fd > max_fd) max_fd = amp_fd;
+            sel_amp_fd = sim_amp_serial_get_fd();
+            if (sel_amp_fd >= 0) {
+                FD_SET(sel_amp_fd, &sel_rfds);
+                if (sel_amp_fd > max_fd) max_fd = sel_amp_fd;
             }
-            int aws_fd = sim_amp_ws_get_fd();
-            if (aws_fd >= 0) {
-                FD_SET(aws_fd, &rfds);
+            sel_aws_fd = sim_amp_ws_get_fd();
+            if (sel_aws_fd >= 0) {
+                FD_SET(sel_aws_fd, &sel_rfds);
                 if (sim_amp_ws_is_connecting()) {
-                    FD_SET(aws_fd, &wfds);
+                    FD_SET(sel_aws_fd, &sel_wfds);
                     has_wfds = true;
                 }
-                if (aws_fd > max_fd) max_fd = aws_fd;
+                if (sel_aws_fd > max_fd) max_fd = sel_aws_fd;
             }
-            int rl_fds[16];
-            int rl_n = remote_link_get_poll_fds(rl_fds, 16);
-            for (int i = 0; i < rl_n; i++) {
-                if (rl_fds[i] >= 0) {
-                    FD_SET(rl_fds[i], &rfds);
-                    if (rl_fds[i] > max_fd) max_fd = rl_fds[i];
+            sel_wake_fd = sim_audio_get_wake_fd();
+            if (sel_wake_fd >= 0) {
+                FD_SET(sel_wake_fd, &sel_rfds);
+                if (sel_wake_fd > max_fd) max_fd = sel_wake_fd;
+            }
+            sel_rl_n = remote_link_get_poll_fds(sel_rl_fds, 16);
+            for (int i = 0; i < sel_rl_n; i++) {
+                if (sel_rl_fds[i] >= 0) {
+                    FD_SET(sel_rl_fds[i], &sel_rfds);
+                    if (sel_rl_fds[i] > max_fd) max_fd = sel_rl_fds[i];
                 }
             }
-            int http_fds[4];
-            int http_n = sim_http_get_poll_fds(http_fds, 4);
-            for (int i = 0; i < http_n; i++) {
-                if (http_fds[i] >= 0) {
-                    FD_SET(http_fds[i], &rfds);
-                    if (http_fds[i] > max_fd) max_fd = http_fds[i];
+            sel_http_n = sim_http_get_poll_fds(sel_http_fds, 4);
+            for (int i = 0; i < sel_http_n; i++) {
+                if (sel_http_fds[i] >= 0) {
+                    FD_SET(sel_http_fds[i], &sel_rfds);
+                    if (sel_http_fds[i] > max_fd) max_fd = sel_http_fds[i];
                 }
             }
 
             const cat_rig_state_t *rig_now = cat_engine_get_state();
             const remote_status_t *rs_now  = remote_link_get_status();
-            long tmo_us = 25000L; /* Idle, no clients: 40 Hz max timer tick */
-            if ((rig_now && (rig_now->is_tx || rig_now->analog_meter_mode || rig_now->scope_mode)) ||
-                sim_audio_is_active()) {
-                tmo_us = 5000L;  /* Active TX / fast meters / Scope / Audio: 5 ms cap */
-            } else if (rs_now && rs_now->connected) {
-                tmo_us = 15000L; /* Connected idle RX/SQ (e.g. NO AUDIO client): 15 ms cap */
+            uint32_t tmo_ms = remote_link_next_timeout_ms(sim_now_ms());
+            if (sim_audio_is_active() && sel_wake_fd < 0 && tmo_ms > 5U) {
+                tmo_ms = 5U; /* SDL2 fallback has no ALSA capture wake pipe */
+            } else if (rig_now && rig_now->scope_mode && tmo_ms > 10U) {
+                tmo_ms = 10U;
+            } else if (rs_now && rs_now->connected && tmo_ms > 15U) {
+                tmo_ms = 15U;
+            } else if (tmo_ms > 25U) {
+                tmo_ms = 25U;
+            }
+            if (s_serial_tx_fault && tmo_ms > 1U) {
+                tmo_ms = 1U;
             }
 
+            long tmo_us = (long)tmo_ms * 1000L;
             if (max_fd >= 0) {
                 struct timeval tv = { 0, tmo_us };
-                (void)select(max_fd + 1, &rfds, has_wfds ? &wfds : NULL, NULL, &tv);
+                sel_rc = select(max_fd + 1, &sel_rfds, has_wfds ? &sel_wfds : NULL, NULL, &tv);
             } else {
                 usleep((useconds_t)tmo_us);
+                sel_rc = 0;
             }
+            sel_have = true;
         }
 #ifndef HEADLESS_ONLY
         else {

@@ -35,6 +35,7 @@ static uint16_t desired_period_frames(void)
 #if defined(HEADLESS_ONLY) && defined(HAVE_ALSA)
 
 #include <alsa/asoundlib.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -51,6 +52,29 @@ static volatile bool     s_stop = false;
 static volatile bool     s_hw_fault = false;
 static snd_pcm_uframes_t s_cap_period = 960U;
 static snd_pcm_uframes_t s_play_period = 960U;
+static int               s_wake_pipe[2] = { -1, -1 };
+
+static void alsa_wake_pipe_open(void)
+{
+    if (s_wake_pipe[0] >= 0) return;
+    if (pipe(s_wake_pipe) != 0) {
+        s_wake_pipe[0] = -1;
+        s_wake_pipe[1] = -1;
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(s_wake_pipe[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(s_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(s_wake_pipe[i], F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(s_wake_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+}
+
+static void alsa_wake_pipe_close(void)
+{
+    if (s_wake_pipe[0] >= 0) { close(s_wake_pipe[0]); s_wake_pipe[0] = -1; }
+    if (s_wake_pipe[1] >= 0) { close(s_wake_pipe[1]); s_wake_pipe[1] = -1; }
+}
 
 static uint32_t alsa_now_ms(void)
 {
@@ -228,6 +252,11 @@ static void *alsa_cap_thread(void *arg)
         snd_pcm_sframes_t n = snd_pcm_readi(s_cap_pcm, buf, period);
         if (n > 0) {
             audio_bridge_rx_push(buf, (size_t)n);
+            if (s_wake_pipe[1] >= 0) {
+                uint8_t b = 1U;
+                ssize_t wr = write(s_wake_pipe[1], &b, 1U);
+                (void)wr;
+            }
         } else if (n == -EPIPE || n == -ESTRPIPE || n == -EINTR) {
             if (n == -EPIPE) {
                 xrun_cnt++;
@@ -338,6 +367,7 @@ void sim_audio_shutdown(void)
         (void)snd_pcm_close(s_play_pcm);
         s_play_pcm = NULL;
     }
+    alsa_wake_pipe_close();
     s_active   = false;
     s_hw_fault = false;
 }
@@ -367,6 +397,7 @@ static bool try_start_bridge_once(remote_role_t role)
         return false;
     }
 
+    alsa_wake_pipe_open();
     s_stop     = false;
     s_hw_fault = false;
     if (pthread_create(&s_cap_thr, NULL, alsa_cap_thread, NULL) == 0) {
@@ -394,6 +425,19 @@ bool sim_audio_is_active(void)
         sim_audio_shutdown();
     }
     return s_active;
+}
+
+int sim_audio_get_wake_fd(void)
+{
+    return s_active ? s_wake_pipe[0] : -1;
+}
+
+void sim_audio_drain_wake(void)
+{
+    if (s_wake_pipe[0] < 0) return;
+    uint8_t tmp[64];
+    while (read(s_wake_pipe[0], tmp, sizeof(tmp)) > 0) {
+    }
 }
 
 #else /* SDL2 audio backend (Fedora GUI + non-ALSA fallback) */
@@ -612,6 +656,15 @@ static bool try_start_bridge_once(remote_role_t role)
 bool sim_audio_is_active(void)
 {
     return s_active;
+}
+
+int sim_audio_get_wake_fd(void)
+{
+    return -1;
+}
+
+void sim_audio_drain_wake(void)
+{
 }
 
 #endif /* HEADLESS_ONLY && HAVE_ALSA */

@@ -91,6 +91,8 @@ void remote_link_set_local_sdr_present(bool present);
 void remote_link_apply_config(const panel_remote_cfg_t *cfg, uint32_t now_ms);
 void remote_link_force_reconnect(uint32_t now_ms);
 void remote_link_tick(uint32_t now_ms);
+void remote_link_tick_ex(uint32_t now_ms, const int *ready_fds, int ready_cnt);
+uint32_t remote_link_next_timeout_ms(uint32_t now_ms);
 void remote_link_shutdown(void);
 
 int  remote_link_send_cat(const char *cmd, size_t len);

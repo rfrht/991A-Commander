@@ -88,6 +88,7 @@
 #define WS_RX_MAX              8192U
 #define WS_TX_INIT_CAP         32768U
 #define WS_TX_MAX_CAP          393216U
+#define WS_TX_FLUSH_HWM        8192U
 #define CFG_JSON_MAX           262144U
 #define WS_TX_HB_TIMEOUT_MS    3000U
 #define WS_RX_HB_TIMEOUT_MS    10000U
@@ -568,7 +569,9 @@ static bool ws_queue_frame(wb_sess_t *s, uint8_t opcode, const uint8_t *pl, size
         memcpy(s->ws_tx + s->ws_tx_len, pl, plen);
         s->ws_tx_len += plen;
     }
-    ws_tx_flush(s, now_ms);
+    if (s->ws_tx_len >= WS_TX_FLUSH_HWM) {
+        ws_tx_flush(s, now_ms);
+    }
     return true;
 }
 
@@ -997,15 +1000,14 @@ static void rl_handle_tcp_frame(wb_sess_t *s, uint8_t type, const uint8_t *pl, u
     }
 }
 
-static void rl_poll_tcp(wb_sess_t *s, uint32_t now_ms)
+static void rl_poll_tcp(wb_sess_t *s, short revents, uint32_t now_ms)
 {
     if (s->rl_tcp_fd < 0) return;
     if (s->rl_connecting) {
-        struct pollfd p = { s->rl_tcp_fd, POLLOUT | POLLERR, 0 };
-        if (poll(&p, 1, 0) <= 0) return;
+        if (!(revents & (POLLOUT | POLLERR | POLLHUP))) return;
         int err = 0;
         socklen_t elen = sizeof(err);
-        if ((p.revents & POLLERR) ||
+        if ((revents & (POLLERR | POLLHUP)) ||
             getsockopt(s->rl_tcp_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
             err != 0) {
             rl_close_sockets(s, false);
@@ -1826,15 +1828,22 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     if (s->ws_fd < 0) return;
     rl_start_connect(s, now_ms);
     push_state_json(s, now_ms);
+    ws_tx_flush(s, now_ms);
 }
 
-static void poll_http_clients(uint32_t now_ms)
+static void poll_http_clients(const struct pollfd *pfds,
+                              const int pfd_http[MAX_HTTP_CLIENTS],
+                              bool poll_ok, uint32_t now_ms)
 {
     for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
         http_cli_t *hc = &s_wb.http[i];
         if (hc->fd < 0) continue;
         if ((now_ms - hc->open_ms) >= 3000U) {
             close(hc->fd); hc->fd = -1; hc->rx_len = 0U;
+            continue;
+        }
+        if (!poll_ok || pfd_http[i] < 0 ||
+            !(pfds[pfd_http[i]].revents & (POLLIN | POLLHUP | POLLERR))) {
             continue;
         }
         ssize_t n = recv(hc->fd, hc->rx + hc->rx_len, sizeof(hc->rx) - 1U - hc->rx_len, 0);
@@ -2144,59 +2153,99 @@ int main(int argc, char **argv)
 
     while (!s_quit) {
         struct pollfd pfds[MAX_HTTP_CLIENTS + 1 + MAX_WS_SESSIONS * 3];
+        int pfd_http[MAX_HTTP_CLIENTS];
+        int pfd_ws[MAX_WS_SESSIONS];
+        int pfd_tcp[MAX_WS_SESSIONS];
+        int pfd_udp[MAX_WS_SESSIONS];
         int nfds = 0;
         bool any_ws = false;
+        bool need_fast = false;
+
+        int pfd_listen = nfds;
         pfds[nfds++] = (struct pollfd){ s_wb.listen_fd, POLLIN, 0 };
         for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
-            if (s_wb.http[i].fd >= 0) pfds[nfds++] = (struct pollfd){ s_wb.http[i].fd, POLLIN, 0 };
+            if (s_wb.http[i].fd >= 0) {
+                pfd_http[i] = nfds;
+                pfds[nfds++] = (struct pollfd){ s_wb.http[i].fd, POLLIN, 0 };
+            } else {
+                pfd_http[i] = -1;
+            }
         }
         for (int i = 0; i < MAX_WS_SESSIONS; i++) {
             wb_sess_t *s = &s_wb.sess[i];
             if (s->ws_fd >= 0) {
                 any_ws = true;
+                if (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on ||
+                    s->mtr_dirty || s->st_dirty || s->ws_tx_len > 0U) {
+                    need_fast = true;
+                }
                 short ev = (short)(POLLIN | (s->ws_tx_len > 0U ? POLLOUT : 0));
+                pfd_ws[i] = nfds;
                 pfds[nfds++] = (struct pollfd){ s->ws_fd, ev, 0 };
+            } else {
+                pfd_ws[i] = -1;
             }
             if (s->rl_tcp_fd >= 0) {
                 short ev = s->rl_connecting ? POLLOUT : POLLIN;
+                pfd_tcp[i] = nfds;
                 pfds[nfds++] = (struct pollfd){ s->rl_tcp_fd, ev, 0 };
+            } else {
+                pfd_tcp[i] = -1;
             }
             if (s->rl_udp_fd >= 0) {
+                pfd_udp[i] = nfds;
                 pfds[nfds++] = (struct pollfd){ s->rl_udp_fd, POLLIN, 0 };
+            } else {
+                pfd_udp[i] = -1;
             }
         }
 
-        int tmo_ms = any_ws ? 20 : 500;
-        (void)poll(pfds, (nfds_t)nfds, tmo_ms);
+        int tmo_ms = !any_ws ? 500 : (need_fast ? 20 : 50);
+        int pr = poll(pfds, (nfds_t)nfds, tmo_ms);
+        bool poll_ok = (pr > 0);
         uint32_t now_ms = now_ms_mono();
 
-        for (;;) {
-            int cfd = accept(s_wb.listen_fd, NULL, NULL);
-            if (cfd < 0) break;
-            int slot = -1;
-            for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
-                if (s_wb.http[i].fd < 0) { slot = i; break; }
-            }
-            if (slot < 0) {
-                close(cfd);
-            } else {
-                set_nonblock(cfd);
-                s_wb.http[slot].fd = cfd;
-                s_wb.http[slot].rx_len = 0U;
-                s_wb.http[slot].rx[0] = '\0';
-                s_wb.http[slot].open_ms = now_ms;
+        if (poll_ok && (pfds[pfd_listen].revents & POLLIN)) {
+            for (;;) {
+                int cfd = accept(s_wb.listen_fd, NULL, NULL);
+                if (cfd < 0) break;
+                int slot = -1;
+                for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
+                    if (s_wb.http[i].fd < 0) { slot = i; break; }
+                }
+                if (slot < 0) {
+                    close(cfd);
+                } else {
+                    set_nonblock(cfd);
+                    s_wb.http[slot].fd = cfd;
+                    s_wb.http[slot].rx_len = 0U;
+                    s_wb.http[slot].rx[0] = '\0';
+                    s_wb.http[slot].open_ms = now_ms;
+                }
             }
         }
 
-        poll_http_clients(now_ms);
+        poll_http_clients(pfds, pfd_http, poll_ok, now_ms);
         for (int i = 0; i < MAX_WS_SESSIONS; i++) {
             wb_sess_t *s = &s_wb.sess[i];
             if (s->ws_fd < 0) continue;
-            ws_poll_rx(s, now_ms);
+            short ws_ev  = (poll_ok && pfd_ws[i] >= 0)  ? pfds[pfd_ws[i]].revents  : 0;
+            short tcp_ev = (poll_ok && pfd_tcp[i] >= 0) ? pfds[pfd_tcp[i]].revents : 0;
+            short udp_ev = (poll_ok && pfd_udp[i] >= 0) ? pfds[pfd_udp[i]].revents : 0;
+
+            if (s->ws_rx_len >= 2U || (ws_ev & (POLLIN | POLLHUP | POLLERR))) {
+                ws_poll_rx(s, now_ms);
+            }
             if (s->ws_fd < 0) continue;
-            rl_poll_tcp(s, now_ms);
+            if (s->rl_tcp_fd >= 0 &&
+                ((s->rl_connecting && (tcp_ev & (POLLOUT | POLLHUP | POLLERR))) ||
+                 (!s->rl_connecting && (tcp_ev & (POLLIN | POLLHUP | POLLERR))))) {
+                rl_poll_tcp(s, tcp_ev, now_ms);
+            }
             if (s->ws_fd < 0) continue;
-            rl_poll_udp(s, now_ms);
+            if (s->rl_udp_fd >= 0 && (udp_ev & (POLLIN | POLLERR))) {
+                rl_poll_udp(s, now_ms);
+            }
             if (s->ws_fd < 0) continue;
             bridge_tick(s, now_ms);
         }

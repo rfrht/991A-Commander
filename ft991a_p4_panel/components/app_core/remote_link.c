@@ -2126,11 +2126,22 @@ static void cli_tcp_frame_cb(int unused, uint8_t type, const uint8_t *pl, uint16
     handle_client_tcp_frame(type, pl, plen, now_ms);
 }
 
-static void poll_server_tcp_rx(uint32_t now_ms)
+static bool rl_fd_is_ready(int fd, const int *ready_fds, int ready_cnt)
+{
+    if (ready_cnt < 0) return true;
+    if (fd < 0 || !ready_fds) return false;
+    for (int i = 0; i < ready_cnt; i++) {
+        if (ready_fds[i] == fd) return true;
+    }
+    return false;
+}
+
+static void poll_server_tcp_rx(uint32_t now_ms, const int *ready_fds, int ready_cnt)
 {
     for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
         rl_srv_client_t *c = &s_rl.srv[i];
         if (c->tcp_fd < 0) continue;
+        if (!rl_fd_is_ready(c->tcp_fd, ready_fds, ready_cnt)) continue;
         rl_tcp_rx_pump(&c->tcp_fd, c->tcp_rx_buf, sizeof(c->tcp_rx_buf), &c->tcp_rx_len,
                        i, c->peer_ip, handle_server_tcp_frame, srv_tcp_drop_cb, now_ms);
     }
@@ -2586,12 +2597,13 @@ void remote_link_force_reconnect(uint32_t now_ms)
     notify_status();
 }
 
-void remote_link_tick(uint32_t now_ms)
+void remote_link_tick_ex(uint32_t now_ms, const int *ready_fds, int ready_cnt)
 {
     s_rl.last_tick_ms = now_ms;
     if (!s_rl.inited || s_rl.cfg.role == REMOTE_ROLE_LOCAL) return;
 
-    if (s_rl.cfg.role == REMOTE_ROLE_SERVER && s_rl.tcp_listen_fd >= 0) {
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER && s_rl.tcp_listen_fd >= 0 &&
+        rl_fd_is_ready(s_rl.tcp_listen_fd, ready_fds, ready_cnt)) {
         for (int a = 0; a < RL_MAX_SRV_CLIENTS; a++) {
             struct sockaddr_in cli;
             socklen_t clen = sizeof(cli);
@@ -2676,11 +2688,13 @@ void remote_link_tick(uint32_t now_ms)
     }
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
-        poll_server_tcp_rx(now_ms);
-    } else {
+        poll_server_tcp_rx(now_ms, ready_fds, ready_cnt);
+    } else if (s_rl.tcp_connecting || rl_fd_is_ready(s_rl.tcp_fd, ready_fds, ready_cnt)) {
         poll_client_tcp_rx(now_ms);
     }
-    poll_udp_rx(now_ms);
+    if (rl_fd_is_ready(s_rl.udp_fd, ready_fds, ready_cnt)) {
+        poll_udp_rx(now_ms);
+    }
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
         for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
@@ -2807,6 +2821,61 @@ void remote_link_tick(uint32_t now_ms)
             notify_status();
         }
     }
+}
+
+void remote_link_tick(uint32_t now_ms)
+{
+    remote_link_tick_ex(now_ms, NULL, -1);
+}
+
+uint32_t remote_link_next_timeout_ms(uint32_t now_ms)
+{
+    if (!s_rl.inited || s_rl.cfg.role == REMOTE_ROLE_LOCAL || !s_rl.st.connected) {
+        return 25U;
+    }
+    if (s_rl.cfg.role != REMOTE_ROLE_SERVER) {
+        return 10U;
+    }
+
+    if (s_rl.srv_audio_cnt > 0 && s_rl.rig_online && !s_rl.cfg.no_audio) {
+        RL_LOCK(s_rl.aud_lock);
+        uint32_t avail = s_rl.aud_wr - s_rl.aud_rd;
+        RL_UNLOCK(s_rl.aud_lock);
+        if (avail >= RL_LAN_FRAME_SMPS) {
+            return 1U;
+        }
+    }
+
+    uint32_t best = 25U;
+    if (s_rl.amp_state_dirty) {
+        uint32_t el = now_ms - s_rl.last_amp_state_tx_ms;
+        uint32_t rem = (el >= 250U) ? 1U : (250U - el);
+        if (rem < best) best = rem;
+    }
+
+    for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+        const rl_srv_client_t *c = &s_rl.srv[i];
+        if (c->tcp_fd < 0 || !c->welcomed || !c->peer_udp_valid) continue;
+        uint32_t min_m = (c->profile == REMOTE_PROF_WAN) ? RL_METER_WAN_MS : RL_METER_LAN_MS;
+
+        if (c->meter_acc.pending) {
+            uint32_t el = (c->last_meter_tx_ms == 0U) ? min_m : (now_ms - c->last_meter_tx_ms);
+            uint32_t rem = (el >= min_m) ? 1U : (min_m - el);
+            if (rem < best) best = rem;
+        }
+        if (c->amp_rf_acc.pending) {
+            uint32_t el = (c->last_amp_rf_tx_ms == 0U) ? min_m : (now_ms - c->last_amp_rf_tx_ms);
+            uint32_t rem = (el >= min_m) ? 1U : (min_m - el);
+            if (rem < best) best = rem;
+        }
+        if (c->scope_cfg.active) {
+            uint32_t min_s = c->scope_cfg.hi_res ? RL_SCOPE_HI_MS : RL_SCOPE_ECO_MS;
+            uint32_t el = now_ms - c->last_scope_tx_ms;
+            uint32_t rem = (el >= min_s) ? 1U : (min_s - el);
+            if (rem < best) best = rem;
+        }
+    }
+    return best;
 }
 
 void remote_link_shutdown(void)
