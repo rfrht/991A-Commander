@@ -1,5 +1,7 @@
 #pragma once
 
+#define WEB_MOBILE_UI_VER 90U
+
 static const char k_web_mobile_manifest[] =
 "{\"name\":\"FT-991A Remote\",\"short_name\":\"FT-991A\",\"start_url\":\"/\",\"display\":\"standalone\",\"orientation\":\"portrait\",\"background_color\":\"#0f131a\",\"theme_color\":\"#141a24\"}";
 
@@ -505,7 +507,7 @@ static const char k_web_mobile_html[] =
 "</div></div>\n"
 "\n"
 "<script>\n"
-"const $=id=>document.getElementById(id);\n"
+"const $=id=>document.getElementById(id),UI_VER=90;\n"
 "const MODES=[\n"
 "  {l:'LSB',a:'LSB',c:'MD01;'},{l:'USB',a:'USB',c:'MD02;'},{l:'AM',a:'AM',c:'MD05;'},\n"
 "  {l:'CW-LSB',a:'CW-L',c:'MD07;'},{l:'CW-USB',a:'CW-U',c:'MD03;'},{l:'FM',a:'FM',c:'MD04;'},\n"
@@ -1329,6 +1331,16 @@ static const char k_web_mobile_html[] =
 "      if(!cfg.banks||curBank>=cfg.banks.length)curBank=0;\n"
 "      renderTabs();renderDecks();sendDeckPolls(showTx);\n"
 "    }else if(m.t==='st'){\n"
+"      if(m.uv&&m.uv!==UI_VER){\n"
+"        try{\n"
+"          if(sessionStorage.getItem('ft991a_reloaded_uv')!==String(m.uv)){\n"
+"            sessionStorage.setItem('ft991a_reloaded_uv',String(m.uv));\n"
+"            location.reload();return;\n"
+"          }\n"
+"        }catch(e){location.reload();return;}\n"
+"      }else if(m.uv===UI_VER){\n"
+"        try{sessionStorage.removeItem('ft991a_reloaded_uv');}catch(e){}\n"
+"      }\n"
 "      const prevAb=st?st.ab:0;\n"
 "      st=m;\n"
 "      if(st.ab&&!prevAb){toast('AUDIO BUSY (held by desktop)');stopMic();wantAudio=false;rxUnlocked=false;const el=$('rxAud');if(el){try{el.pause();}catch(e){}}}\n"
@@ -1362,6 +1374,13 @@ static const char k_web_mobile_html[] =
 "      const el=$('rxAud');if(el){try{el.pause();}catch(e){}}\n"
 "      $('ovTtl').textContent='TX Active Elsewhere';\n"
 "      $('ovTxt').textContent='Another mobile session is currently transmitting. Try again once back in RX.';\n"
+"      $('ovBtn').textContent='Retry';\n"
+"      $('ovMsg').classList.add('show');\n"
+"    }else if(ev.code===4003){\n"
+"      displaced=true;stopMic();wantAudio=false;rxUnlocked=false;\n"
+"      const el=$('rxAud');if(el){try{el.pause();}catch(e){}}\n"
+"      $('ovTtl').textContent='All Sessions In Use';\n"
+"      $('ovTxt').textContent='All mobile sessions are currently in use. Try again once another device disconnects.';\n"
 "      $('ovBtn').textContent='Retry';\n"
 "      $('ovMsg').classList.add('show');\n"
 "    }else if(!displaced){\n"

@@ -83,6 +83,7 @@
 #define RL_AMP_QUIESCENT       4U
 
 #define MAX_HTTP_CLIENTS       8
+#define MAX_WS_SESSIONS        4
 #define HTTP_RX_MAX            4096U
 #define WS_RX_MAX              8192U
 #define WS_TX_INIT_CAP         32768U
@@ -358,23 +359,10 @@ typedef struct {
     uint16_t fault_val_x10;
 } amp_mir_t;
 
-static struct {
-    /* CLI options */
-    char     listen_ip[64];
-    uint16_t listen_port;
-    char     srv_host[64];
-    uint16_t srv_port;
-    char     cfg_http_host[64];
-    uint16_t cfg_http_port;
-    char     cfg_file_path[256];
-    char     mox_off_cmd[64];
-    char     ws_token[33];
+typedef struct {
+    int        id; /* 1..MAX_WS_SESSIONS */
 
-    /* Listening + HTTP pool */
-    int        listen_fd;
-    http_cli_t http[MAX_HTTP_CLIENTS];
-
-    /* Single active browser WebSocket session */
+    /* Browser WebSocket session */
     int        ws_fd;
     uint8_t    ws_rx[WS_RX_MAX];
     size_t     ws_rx_len;
@@ -432,7 +420,34 @@ static struct {
 
     rig_mir_t   rig;
     amp_mir_t   amp;
+} wb_sess_t;
+
+static struct {
+    /* CLI options */
+    char     listen_ip[64];
+    uint16_t listen_port;
+    char     srv_host[64];
+    uint16_t srv_port;
+    char     cfg_http_host[64];
+    uint16_t cfg_http_port;
+    char     cfg_file_path[256];
+    char     mox_off_cmd[64];
+    char     ws_token[33];
+
+    /* Listening + HTTP pool + multi-session browser slots */
+    int        listen_fd;
+    http_cli_t http[MAX_HTTP_CLIENTS];
+    wb_sess_t  sess[MAX_WS_SESSIONS];
 } s_wb;
+
+static int wb_active_sessions(void)
+{
+    int cnt = 0;
+    for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+        if (s_wb.sess[i].ws_fd >= 0) cnt++;
+    }
+    return cnt;
+}
 
 /* --- Minimal JSON helpers for flat incoming browser messages --- */
 static bool json_get_str(const char *json, const char *key, char *out, size_t out_sz)
@@ -485,41 +500,41 @@ static void json_escape(const char *src, char *dst, size_t dst_sz)
 }
 
 /* --- WebSocket TX queue & framing --- */
-static void ws_drop_session(uint32_t now_ms, bool disarm);
+static void ws_drop_session(wb_sess_t *s, uint32_t now_ms, bool disarm);
 
-static bool ws_tx_reserve(size_t add)
+static bool ws_tx_reserve(wb_sess_t *s, size_t add)
 {
-    size_t need = s_wb.ws_tx_len + add;
-    if (need <= s_wb.ws_tx_cap && s_wb.ws_tx) return true;
+    size_t need = s->ws_tx_len + add;
+    if (need <= s->ws_tx_cap && s->ws_tx) return true;
     if (need > WS_TX_MAX_CAP) return false;
-    size_t ncap = s_wb.ws_tx_cap ? s_wb.ws_tx_cap : WS_TX_INIT_CAP;
+    size_t ncap = s->ws_tx_cap ? s->ws_tx_cap : WS_TX_INIT_CAP;
     while (ncap < need) ncap *= 2U;
     if (ncap > WS_TX_MAX_CAP) ncap = WS_TX_MAX_CAP;
-    uint8_t *nb = (uint8_t *)realloc(s_wb.ws_tx, ncap);
+    uint8_t *nb = (uint8_t *)realloc(s->ws_tx, ncap);
     if (!nb) return false;
-    s_wb.ws_tx = nb;
-    s_wb.ws_tx_cap = ncap;
+    s->ws_tx = nb;
+    s->ws_tx_cap = ncap;
     return true;
 }
 
-static void ws_tx_flush(uint32_t now_ms)
+static void ws_tx_flush(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0 || s_wb.ws_tx_len == 0U) return;
-    ssize_t n = send(s_wb.ws_fd, s_wb.ws_tx, s_wb.ws_tx_len, MSG_NOSIGNAL);
+    if (s->ws_fd < 0 || s->ws_tx_len == 0U) return;
+    ssize_t n = send(s->ws_fd, s->ws_tx, s->ws_tx_len, MSG_NOSIGNAL);
     if (n > 0) {
         size_t sent = (size_t)n;
-        if (sent < s_wb.ws_tx_len) {
-            memmove(s_wb.ws_tx, s_wb.ws_tx + sent, s_wb.ws_tx_len - sent);
+        if (sent < s->ws_tx_len) {
+            memmove(s->ws_tx, s->ws_tx + sent, s->ws_tx_len - sent);
         }
-        s_wb.ws_tx_len -= sent;
+        s->ws_tx_len -= sent;
     } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        ws_drop_session(now_ms, true);
+        ws_drop_session(s, now_ms, true);
     }
 }
 
-static bool ws_queue_frame(uint8_t opcode, const uint8_t *pl, size_t plen, uint32_t now_ms)
+static bool ws_queue_frame(wb_sess_t *s, uint8_t opcode, const uint8_t *pl, size_t plen, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return false;
+    if (s->ws_fd < 0) return false;
     uint8_t hdr[10];
     size_t hlen = 0;
     hdr[0] = (uint8_t)(0x80U | (opcode & 0x0FU));
@@ -540,26 +555,26 @@ static bool ws_queue_frame(uint8_t opcode, const uint8_t *pl, size_t plen, uint3
         hdr[9] = (uint8_t)(plen & 0xFFU);
         hlen = 10U;
     }
-    if (!ws_tx_reserve(hlen + plen)) {
+    if (!ws_tx_reserve(s, hlen + plen)) {
         if (opcode == 0x02U) {
             return false;
         }
-        ws_drop_session(now_ms, true);
+        ws_drop_session(s, now_ms, true);
         return false;
     }
-    memcpy(s_wb.ws_tx + s_wb.ws_tx_len, hdr, hlen);
-    s_wb.ws_tx_len += hlen;
+    memcpy(s->ws_tx + s->ws_tx_len, hdr, hlen);
+    s->ws_tx_len += hlen;
     if (plen > 0U && pl) {
-        memcpy(s_wb.ws_tx + s_wb.ws_tx_len, pl, plen);
-        s_wb.ws_tx_len += plen;
+        memcpy(s->ws_tx + s->ws_tx_len, pl, plen);
+        s->ws_tx_len += plen;
     }
-    ws_tx_flush(now_ms);
+    ws_tx_flush(s, now_ms);
     return true;
 }
 
-static void ws_send_text(const char *txt, size_t len, uint32_t now_ms)
+static void ws_send_text(wb_sess_t *s, const char *txt, size_t len, uint32_t now_ms)
 {
-    (void)ws_queue_frame(0x01U, (const uint8_t *)txt, len, now_ms);
+    (void)ws_queue_frame(s, 0x01U, (const uint8_t *)txt, len, now_ms);
 }
 
 static void ws_send_close_immediate(int fd, uint16_t code, const char *reason)
@@ -578,17 +593,17 @@ static void ws_send_close_immediate(int fd, uint16_t code, const char *reason)
 }
 
 /* --- :9911 Remote-Link Client --- */
-static void rl_close_sockets(bool polite_disc);
+static void rl_close_sockets(wb_sess_t *s, bool polite_disc);
 
-static bool rl_send_tcp(uint8_t type, const uint8_t *pl, uint16_t plen)
+static bool rl_send_tcp(wb_sess_t *s, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
-    if (s_wb.rl_tcp_fd < 0 || plen > RL_MAX_TCP_PAYLOAD) return false;
+    if (s->rl_tcp_fd < 0 || plen > RL_MAX_TCP_PAYLOAD) return false;
     uint8_t buf[RL_TCP_HDR_SZ + RL_MAX_TCP_PAYLOAD];
     buf[0] = RL_MAGIC0;
     buf[1] = RL_MAGIC1;
     buf[2] = RL_PROTO_VER;
     buf[3] = type;
-    wire_wr_u16(buf + 4, ++s_wb.rl_tcp_seq);
+    wire_wr_u16(buf + 4, ++s->rl_tcp_seq);
     wire_wr_u16(buf + 6, plen);
     if (plen > 0U && pl) memcpy(buf + RL_TCP_HDR_SZ, pl, plen);
 
@@ -596,7 +611,7 @@ static bool rl_send_tcp(uint8_t type, const uint8_t *pl, uint16_t plen)
     size_t sent = 0;
     int retries = 0;
     while (sent < total) {
-        ssize_t n = send(s_wb.rl_tcp_fd, buf + sent, total - sent, MSG_NOSIGNAL);
+        ssize_t n = send(s->rl_tcp_fd, buf + sent, total - sent, MSG_NOSIGNAL);
         if (n > 0) {
             sent += (size_t)n;
             retries = 0;
@@ -604,7 +619,7 @@ static bool rl_send_tcp(uint8_t type, const uint8_t *pl, uint16_t plen)
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++retries <= 10) {
-            struct pollfd p = { s_wb.rl_tcp_fd, POLLOUT, 0 };
+            struct pollfd p = { s->rl_tcp_fd, POLLOUT, 0 };
             (void)poll(&p, 1, 2);
             continue;
         }
@@ -613,38 +628,38 @@ static bool rl_send_tcp(uint8_t type, const uint8_t *pl, uint16_t plen)
     return true;
 }
 
-static void rl_send_udp(uint8_t type, const uint8_t *pl, uint16_t plen)
+static void rl_send_udp(wb_sess_t *s, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
-    if (s_wb.rl_udp_fd < 0 || !s_wb.rl_connected || plen > RL_MAX_UDP_PAYLOAD) return;
+    if (s->rl_udp_fd < 0 || !s->rl_connected || plen > RL_MAX_UDP_PAYLOAD) return;
     uint8_t buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
     buf[0] = RL_MAGIC0;
     buf[1] = RL_MAGIC1;
     buf[2] = RL_PROTO_VER;
     buf[3] = type;
-    wire_wr_u32(buf + 4, s_wb.rl_sid);
-    wire_wr_u16(buf + 8, ++s_wb.rl_udp_seq);
+    wire_wr_u32(buf + 4, s->rl_sid);
+    wire_wr_u16(buf + 8, ++s->rl_udp_seq);
     wire_wr_u16(buf + 10, plen);
     if (plen > 0U && pl) memcpy(buf + RL_UDP_HDR_SZ, pl, plen);
-    (void)sendto(s_wb.rl_udp_fd, buf, RL_UDP_HDR_SZ + (size_t)plen, 0,
-                 (const struct sockaddr *)&s_wb.rl_udp_dst, sizeof(s_wb.rl_udp_dst));
+    (void)sendto(s->rl_udp_fd, buf, RL_UDP_HDR_SZ + (size_t)plen, 0,
+                 (const struct sockaddr *)&s->rl_udp_dst, sizeof(s->rl_udp_dst));
 }
 
-static void rl_send_ctrl(uint8_t ctype, uint32_t a0, uint32_t a1)
+static void rl_send_ctrl(wb_sess_t *s, uint8_t ctype, uint32_t a0, uint32_t a1)
 {
-    if (!s_wb.rl_connected) return;
+    if (!s->rl_connected) return;
     uint8_t pl[9];
     pl[0] = ctype;
     wire_wr_u32(pl + 1, a0);
     wire_wr_u32(pl + 5, a1);
-    (void)rl_send_tcp(RL_TCP_CTRL, pl, sizeof(pl));
+    (void)rl_send_tcp(s, RL_TCP_CTRL, pl, sizeof(pl));
 }
 
-static void rl_send_cat(const char *cmd)
+static void rl_send_cat(wb_sess_t *s, const char *cmd)
 {
-    if (!s_wb.rl_connected || !cmd || !cmd[0]) return;
+    if (!s->rl_connected || !cmd || !cmd[0]) return;
     size_t len = strlen(cmd);
     if (len > 120U) len = 120U;
-    (void)rl_send_tcp(RL_TCP_CAT_CMD, (const uint8_t *)cmd, (uint16_t)len);
+    (void)rl_send_tcp(s, RL_TCP_CAT_CMD, (const uint8_t *)cmd, (uint16_t)len);
 }
 
 static bool cat_cmd_keys_mic_tx(const char *cmd)
@@ -661,43 +676,43 @@ static bool cat_cmd_keys_tx(const char *cmd)
     return (p && p[3] >= '1' && p[3] <= '5');
 }
 
-static void sync_smeter_mode(void)
+static void sync_smeter_mode(wb_sess_t *s)
 {
-    bool want_on = s_wb.rl_connected && s_wb.rig.online &&
-                   s_wb.smeter_user_req && !s_wb.rig.is_tx && !s_wb.rig.tx_hold;
-    if (want_on != s_wb.smeter_sent_on) {
-        s_wb.smeter_sent_on = want_on;
-        rl_send_ctrl(RL_CTRL_ANALOG_METER, want_on ? 1U : 0U, 0U);
+    bool want_on = s->rl_connected && s->rig.online &&
+                   s->smeter_user_req && !s->rig.is_tx && !s->rig.tx_hold;
+    if (want_on != s->smeter_sent_on) {
+        s->smeter_sent_on = want_on;
+        rl_send_ctrl(s, RL_CTRL_ANALOG_METER, want_on ? 1U : 0U, 0U);
     }
 }
 
-static void rl_close_sockets(bool polite_disc)
+static void rl_close_sockets(wb_sess_t *s, bool polite_disc)
 {
-    if (polite_disc && s_wb.rl_connected && s_wb.rl_tcp_fd >= 0) {
-        if (s_wb.smeter_sent_on) {
-            s_wb.smeter_sent_on = false;
-            rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
+    if (polite_disc && s->rl_connected && s->rl_tcp_fd >= 0) {
+        if (s->smeter_sent_on) {
+            s->smeter_sent_on = false;
+            rl_send_ctrl(s, RL_CTRL_ANALOG_METER, 0U, 0U);
         }
-        (void)rl_send_tcp(RL_TCP_DISCONNECT, NULL, 0U);
+        (void)rl_send_tcp(s, RL_TCP_DISCONNECT, NULL, 0U);
     }
-    if (s_wb.rl_tcp_fd >= 0) { close(s_wb.rl_tcp_fd); s_wb.rl_tcp_fd = -1; }
-    if (s_wb.rl_udp_fd >= 0) { close(s_wb.rl_udp_fd); s_wb.rl_udp_fd = -1; }
-    s_wb.rl_connecting = false;
-    s_wb.rl_connected = false;
-    s_wb.rl_tcp_rx_len = 0U;
-    s_wb.rl_sid = 0U;
-    s_wb.rl_codec = RL_CODEC_NONE;
-    s_wb.rl_rtt_ms = 0U;
-    s_wb.smeter_sent_on = false;
-    s_wb.rig_fast_udp_ms = 0U;
-    s_wb.amp_fast_udp_ms = 0U;
-    s_wb.amp_tcp_zero_pending = false;
-    memset(&s_wb.rig, 0, sizeof(s_wb.rig));
-    snprintf(s_wb.rig.mode_str, sizeof(s_wb.rig.mode_str), "---");
-    snprintf(s_wb.rig.op_mode_str, sizeof(s_wb.rig.op_mode_str), "VFO");
-    memset(&s_wb.amp, 0, sizeof(s_wb.amp));
-    s_wb.amp.swr_x100 = 100U;
-    s_wb.st_dirty = true;
+    if (s->rl_tcp_fd >= 0) { close(s->rl_tcp_fd); s->rl_tcp_fd = -1; }
+    if (s->rl_udp_fd >= 0) { close(s->rl_udp_fd); s->rl_udp_fd = -1; }
+    s->rl_connecting = false;
+    s->rl_connected = false;
+    s->rl_tcp_rx_len = 0U;
+    s->rl_sid = 0U;
+    s->rl_codec = RL_CODEC_NONE;
+    s->rl_rtt_ms = 0U;
+    s->smeter_sent_on = false;
+    s->rig_fast_udp_ms = 0U;
+    s->amp_fast_udp_ms = 0U;
+    s->amp_tcp_zero_pending = false;
+    memset(&s->rig, 0, sizeof(s->rig));
+    snprintf(s->rig.mode_str, sizeof(s->rig.mode_str), "---");
+    snprintf(s->rig.op_mode_str, sizeof(s->rig.op_mode_str), "VFO");
+    memset(&s->amp, 0, sizeof(s->amp));
+    s->amp.swr_x100 = 100U;
+    s->st_dirty = true;
 }
 
 static const char *wb_aud_mode_str(uint8_t mode)
@@ -707,16 +722,16 @@ static const char *wb_aud_mode_str(uint8_t mode)
     return "adpcm";
 }
 
-static void rl_send_hello(uint32_t now_ms)
+static void rl_send_hello(wb_sess_t *s, uint32_t now_ms)
 {
     uint8_t hello[8];
-    if (!s_wb.want_audio) {
+    if (!s->want_audio) {
         hello[0] = 1U;
         hello[1] = 0U;
-    } else if (s_wb.want_aud_mode == WB_AUD_OPUS) {
+    } else if (s->want_aud_mode == WB_AUD_OPUS) {
         hello[0] = 1U;
         hello[1] = (uint8_t)(RL_CAP_OPUS | RL_CAP_ADPCM);
-    } else if (s_wb.want_aud_mode == WB_AUD_PCM16) {
+    } else if (s->want_aud_mode == WB_AUD_PCM16) {
         hello[0] = 0U;
         hello[1] = (uint8_t)(RL_CAP_PCM16 | RL_CAP_ADPCM);
     } else {
@@ -725,11 +740,11 @@ static void rl_send_hello(uint32_t now_ms)
     }
     wire_wr_u16(hello + 2, 5U);
     wire_wr_u32(hello + 4, 0U);
-    if (rl_send_tcp(RL_TCP_HELLO, hello, sizeof(hello))) {
-        s_wb.rl_last_rx_ms = now_ms;
+    if (rl_send_tcp(s, RL_TCP_HELLO, hello, sizeof(hello))) {
+        s->rl_last_rx_ms = now_ms;
     } else {
-        rl_close_sockets(false);
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        rl_close_sockets(s, false);
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
     }
 }
 
@@ -746,23 +761,23 @@ static bool resolve_ipv4(const char *host, struct in_addr *out)
     return true;
 }
 
-static void rl_start_connect(uint32_t now_ms)
+static void rl_start_connect(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.rl_tcp_fd >= 0 || s_wb.ws_fd < 0) return;
+    if (s->rl_tcp_fd >= 0 || s->ws_fd < 0) return;
 
     struct sockaddr_in dst;
     memset(&dst, 0, sizeof(dst));
     dst.sin_family = AF_INET;
     dst.sin_port = htons(s_wb.srv_port);
     if (!resolve_ipv4(s_wb.srv_host, &dst.sin_addr)) {
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
         return;
     }
-    s_wb.rl_udp_dst = dst;
+    s->rl_udp_dst = dst;
 
     int ufd = socket(AF_INET, SOCK_DGRAM, 0);
     if (ufd < 0) {
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
         return;
     }
     set_nonblock(ufd);
@@ -770,7 +785,7 @@ static void rl_start_connect(uint32_t now_ms)
     int tfd = socket(AF_INET, SOCK_STREAM, 0);
     if (tfd < 0) {
         close(ufd);
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
         return;
     }
     set_nonblock(tfd);
@@ -779,154 +794,154 @@ static void rl_start_connect(uint32_t now_ms)
     if (rc < 0 && errno != EINPROGRESS) {
         close(tfd);
         close(ufd);
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
         return;
     }
 
-    s_wb.rl_tcp_fd = tfd;
-    s_wb.rl_udp_fd = ufd;
-    s_wb.rl_connecting = (rc != 0);
-    s_wb.rl_connected = false;
-    s_wb.rl_tcp_rx_len = 0U;
-    s_wb.rl_last_rx_ms = now_ms;
-    s_wb.rl_last_hb_ms = 0U;
+    s->rl_tcp_fd = tfd;
+    s->rl_udp_fd = ufd;
+    s->rl_connecting = (rc != 0);
+    s->rl_connected = false;
+    s->rl_tcp_rx_len = 0U;
+    s->rl_last_rx_ms = now_ms;
+    s->rl_last_hb_ms = 0U;
 
-    if (!s_wb.rl_connecting) {
+    if (!s->rl_connecting) {
         set_tcp_opts(tfd);
-        rl_send_hello(now_ms);
+        rl_send_hello(s, now_ms);
     }
 }
 
-static void rl_reconnect_now(uint32_t now_ms)
+static void rl_reconnect_now(wb_sess_t *s, uint32_t now_ms)
 {
-    rl_close_sockets(true);
-    s_wb.rl_next_reconn_ms = now_ms;
-    rl_start_connect(now_ms);
+    rl_close_sockets(s, true);
+    s->rl_next_reconn_ms = now_ms;
+    rl_start_connect(s, now_ms);
 }
 
-static void rig_update_trx_sm(uint32_t now_ms)
+static void rig_update_trx_sm(wb_sess_t *s, uint32_t now_ms)
 {
     uint8_t next = 0U;
-    if (s_wb.rig.online) {
-        if (s_wb.rig.is_tx) next = 3U;
-        else if (s_wb.rig.is_busy) next = 2U;
+    if (s->rig.online) {
+        if (s->rig.is_tx) next = 3U;
+        else if (s->rig.is_busy) next = 2U;
         else next = 1U;
     }
-    if (next != s_wb.rig.trx_state) {
+    if (next != s->rig.trx_state) {
         if (next == 3U) {
-            s_wb.rig.tx_hold = false;
-            s_wb.rig.po_raw = 0; s_wb.rig.swr_raw = 0; s_wb.rig.alc_raw = 0;
-            s_wb.rig.po_peak_raw = 0; s_wb.rig.alc_peak_raw = 0;
-            for (int i = 0; i < s_wb.tx_poll_cnt; i++) s_wb.tx_polls[i].last_ms = 0U;
-        } else if (s_wb.rig.trx_state == 3U) {
-            s_wb.rig.tx_hold = true;
-            s_wb.rig.tx_hold_until_ms = now_ms + TX_HOLD_MS;
-            s_wb.ws_tx_keyed = false;
-            s_wb.ws_mic_keyed = false;
+            s->rig.tx_hold = false;
+            s->rig.po_raw = 0; s->rig.swr_raw = 0; s->rig.alc_raw = 0;
+            s->rig.po_peak_raw = 0; s->rig.alc_peak_raw = 0;
+            for (int i = 0; i < s->tx_poll_cnt; i++) s->tx_polls[i].last_ms = 0U;
+        } else if (s->rig.trx_state == 3U) {
+            s->rig.tx_hold = true;
+            s->rig.tx_hold_until_ms = now_ms + TX_HOLD_MS;
+            s->ws_tx_keyed = false;
+            s->ws_mic_keyed = false;
         }
-        s_wb.rig.trx_state = next;
-        s_wb.rig.state_since_ms = now_ms;
-        s_wb.rig.elapsed_sec = 0U;
-        s_wb.st_dirty = true;
+        s->rig.trx_state = next;
+        s->rig.state_since_ms = now_ms;
+        s->rig.elapsed_sec = 0U;
+        s->st_dirty = true;
     } else if (next != 0U) {
-        uint32_t el = (now_ms - s_wb.rig.state_since_ms) / 1000U;
-        if (el != s_wb.rig.elapsed_sec) {
-            s_wb.rig.elapsed_sec = el;
-            s_wb.st_dirty = true;
+        uint32_t el = (now_ms - s->rig.state_since_ms) / 1000U;
+        if (el != s->rig.elapsed_sec) {
+            s->rig.elapsed_sec = el;
+            s->st_dirty = true;
         }
     }
-    sync_smeter_mode();
+    sync_smeter_mode(s);
 }
 
-static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, uint32_t now_ms)
+static void rl_handle_tcp_frame(wb_sess_t *s, uint8_t type, const uint8_t *pl, uint16_t plen, uint32_t now_ms)
 {
-    s_wb.rl_last_rx_ms = now_ms;
+    s->rl_last_rx_ms = now_ms;
 
     if (type == RL_TCP_WELCOME && plen >= 10U) {
         if (pl[0] == 0U) {
-            rl_close_sockets(false);
-            s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+            rl_close_sockets(s, false);
+            s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
             return;
         }
-        s_wb.rl_profile = pl[1];
-        s_wb.rl_codec   = pl[2];
-        s_wb.rl_sid     = wire_rd_u32(pl + 6);
-        s_wb.rl_connected = true;
-        s_wb.rl_last_hb_ms = 0U;
-        if (s_wb.want_audio && s_wb.rl_codec == RL_CODEC_NONE) {
-            s_wb.audio_busy = true;
-            s_wb.want_audio = false;
+        s->rl_profile = pl[1];
+        s->rl_codec   = pl[2];
+        s->rl_sid     = wire_rd_u32(pl + 6);
+        s->rl_connected = true;
+        s->rl_last_hb_ms = 0U;
+        if (s->want_audio && s->rl_codec == RL_CODEC_NONE) {
+            s->audio_busy = true;
+            s->want_audio = false;
         } else {
-            s_wb.audio_busy = false;
+            s->audio_busy = false;
         }
         uint8_t ping[8];
         wire_wr_u32(ping, now_ms);
         wire_wr_u16(ping + 4, 0U);
         wire_wr_u16(ping + 6, 0U);
-        rl_send_udp(RL_UDP_HB_PING, ping, sizeof(ping));
-        s_wb.rl_last_hb_ms = now_ms;
-        for (int i = 0; i < s_wb.rx_poll_cnt; i++) s_wb.rx_polls[i].last_ms = 0U;
-        s_wb.st_dirty = true;
+        rl_send_udp(s, RL_UDP_HB_PING, ping, sizeof(ping));
+        s->rl_last_hb_ms = now_ms;
+        for (int i = 0; i < s->rx_poll_cnt; i++) s->rx_polls[i].last_ms = 0U;
+        s->st_dirty = true;
     } else if (type == RL_TCP_RIG_STATE && plen >= RL_RIG_WIRE_SZ) {
         uint16_t flags = wire_rd_u16(pl + 4);
-        bool prev_on = s_wb.rig.online;
+        bool prev_on = s->rig.online;
         bool new_on = (flags & (1U << 0)) != 0U;
         bool new_tx = (flags & (1U << 1)) != 0U;
-        bool fast_fresh = new_on && (new_tx == s_wb.rig.is_tx) &&
-                          (s_wb.rig_fast_udp_ms != 0U) &&
-                          ((now_ms - s_wb.rig_fast_udp_ms) < 250U);
-        if (!new_on) s_wb.rig_fast_udp_ms = 0U;
+        bool fast_fresh = new_on && (new_tx == s->rig.is_tx) &&
+                          (s->rig_fast_udp_ms != 0U) &&
+                          ((now_ms - s->rig_fast_udp_ms) < 250U);
+        if (!new_on) s->rig_fast_udp_ms = 0U;
         if (!prev_on && new_on) {
-            for (int i = 0; i < s_wb.rx_poll_cnt; i++) s_wb.rx_polls[i].last_ms = 0U;
+            for (int i = 0; i < s->rx_poll_cnt; i++) s->rx_polls[i].last_ms = 0U;
         }
 
-        s_wb.rig.vfo_hz      = wire_rd_u32(pl + 0);
-        s_wb.rig.online      = new_on;
-        s_wb.rig.is_tx       = new_tx;
-        s_wb.rig.is_busy     = (flags & (1U << 2)) != 0U;
-        s_wb.rig.macro_busy  = (flags & (1U << 3)) != 0U;
-        s_wb.rig.dvs_active  = (flags & (1U << 4)) != 0U;
-        s_wb.rig.dvs_in_tx   = (flags & (1U << 5)) != 0U;
-        s_wb.rig.swr_tripped = (flags & (1U << 6)) != 0U;
-        s_wb.rig.is_mem_mode = (flags & (1U << 8)) != 0U;
-        s_wb.rig.rev_active  = (flags & (1U << 9)) != 0U;
-        s_wb.rig.clar_rx_on  = (flags & (1U << 14)) != 0U;
+        s->rig.vfo_hz      = wire_rd_u32(pl + 0);
+        s->rig.online      = new_on;
+        s->rig.is_tx       = new_tx;
+        s->rig.is_busy     = (flags & (1U << 2)) != 0U;
+        s->rig.macro_busy  = (flags & (1U << 3)) != 0U;
+        s->rig.dvs_active  = (flags & (1U << 4)) != 0U;
+        s->rig.dvs_in_tx   = (flags & (1U << 5)) != 0U;
+        s->rig.swr_tripped = (flags & (1U << 6)) != 0U;
+        s->rig.is_mem_mode = (flags & (1U << 8)) != 0U;
+        s->rig.rev_active  = (flags & (1U << 9)) != 0U;
+        s->rig.clar_rx_on  = (flags & (1U << 14)) != 0U;
 
         if (!fast_fresh) {
-            s_wb.rig.po_raw       = pl[6];
-            s_wb.rig.swr_raw      = pl[7];
-            s_wb.rig.alc_raw      = pl[8];
-            s_wb.rig.po_peak_raw  = pl[9];
-            s_wb.rig.alc_peak_raw = pl[10];
-            s_wb.rig.rm0_raw      = pl[11];
-            s_wb.rig.rm0_peak_raw = pl[12];
-            s_wb.mtr_dirty = true;
+            s->rig.po_raw       = pl[6];
+            s->rig.swr_raw      = pl[7];
+            s->rig.alc_raw      = pl[8];
+            s->rig.po_peak_raw  = pl[9];
+            s->rig.alc_peak_raw = pl[10];
+            s->rig.rm0_raw      = pl[11];
+            s->rig.rm0_peak_raw = pl[12];
+            s->mtr_dirty = true;
         }
-        s_wb.rig.rpt_shift      = pl[14];
-        s_wb.rig.dvs_ch         = pl[15];
-        s_wb.rig.dvs_bank       = (int8_t)pl[16];
-        s_wb.rig.dvs_btn        = (int8_t)pl[17];
-        s_wb.rig.dvs_rem_sec    = wire_rd_u16(pl + 18);
-        s_wb.rig.swr_trip_x10   = wire_rd_u16(pl + 20);
-        s_wb.rig.mem_ch         = wire_rd_u16(pl + 22);
-        s_wb.rig.clar_offset_hz = wire_rd_i16(pl + 34);
-        memcpy(s_wb.rig.mode_str, pl + 36, 11);    s_wb.rig.mode_str[11] = '\0';
-        memcpy(s_wb.rig.op_mode_str, pl + 48, 11); s_wb.rig.op_mode_str[11] = '\0';
-        memcpy(s_wb.rig.mem_name, pl + 60, 15);    s_wb.rig.mem_name[15] = '\0';
-        s_wb.rig.vox_on = (pl[78] & 1U) != 0U;
-        s_wb.rig.tx_owner_sid = new_on ? wire_rd_u32(pl + 80) : 0U;
+        s->rig.rpt_shift      = pl[14];
+        s->rig.dvs_ch         = pl[15];
+        s->rig.dvs_bank       = (int8_t)pl[16];
+        s->rig.dvs_btn        = (int8_t)pl[17];
+        s->rig.dvs_rem_sec    = wire_rd_u16(pl + 18);
+        s->rig.swr_trip_x10   = wire_rd_u16(pl + 20);
+        s->rig.mem_ch         = wire_rd_u16(pl + 22);
+        s->rig.clar_offset_hz = wire_rd_i16(pl + 34);
+        memcpy(s->rig.mode_str, pl + 36, 11);    s->rig.mode_str[11] = '\0';
+        memcpy(s->rig.op_mode_str, pl + 48, 11); s->rig.op_mode_str[11] = '\0';
+        memcpy(s->rig.mem_name, pl + 60, 15);    s->rig.mem_name[15] = '\0';
+        s->rig.vox_on = (pl[78] & 1U) != 0U;
+        s->rig.tx_owner_sid = new_on ? wire_rd_u32(pl + 80) : 0U;
         uint32_t ctrl_sid = new_on ? wire_rd_u32(pl + 84) : 0U;
-        s_wb.rig.tx_ctrl_owner_sid = ctrl_sid ? ctrl_sid : s_wb.rig.tx_owner_sid;
+        s->rig.tx_ctrl_owner_sid = ctrl_sid ? ctrl_sid : s->rig.tx_owner_sid;
 
-        rig_update_trx_sm(now_ms);
-        s_wb.st_dirty = true;
+        rig_update_trx_sm(s, now_ms);
+        s->st_dirty = true;
     } else if (type == RL_TCP_AMP_STATE && plen >= RL_AMP_WIRE_SZ) {
         uint8_t  new_st   = pl[0];
         bool     new_fast = (pl[1] & 8U) != 0U;
-        uint32_t fresh_ms = (new_fast || s_wb.amp.fast_link) ? 250U : 350U;
-        bool     rf_fresh = (new_st == RL_AMP_OPERATE) && (s_wb.amp.state == RL_AMP_OPERATE) &&
-                            (s_wb.amp_fast_udp_ms != 0U) &&
-                            ((now_ms - s_wb.amp_fast_udp_ms) < fresh_ms);
+        uint32_t fresh_ms = (new_fast || s->amp.fast_link) ? 250U : 350U;
+        bool     rf_fresh = (new_st == RL_AMP_OPERATE) && (s->amp.state == RL_AMP_OPERATE) &&
+                            (s->amp_fast_udp_ms != 0U) &&
+                            ((now_ms - s->amp_fast_udp_ms) < fresh_ms);
 
         uint16_t inc_in  = wire_rd_u16(pl + 10);
         uint16_t inc_fwd = wire_rd_u16(pl + 12);
@@ -934,35 +949,35 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         uint16_t inc_pk  = wire_rd_u16(pl + 16);
         uint16_t inc_swr = wire_rd_u16(pl + 18);
 
-        s_wb.amp.state         = new_st;
-        s_wb.amp.ws_conn       = (pl[1] & 1U) != 0U;
-        s_wb.amp.disc_flash    = (pl[1] & 2U) != 0U;
-        s_wb.amp.fast_link     = new_fast;
-        s_wb.amp.pwr_lvl       = pl[2];
-        s_wb.amp.fan_pct       = pl[3];
-        s_wb.amp.temp_c_x10    = wire_rd_i16(pl + 4);
-        s_wb.amp.volts_x10     = wire_rd_u16(pl + 6);
-        s_wb.amp.amps_x10      = wire_rd_u16(pl + 8);
-        s_wb.amp.fault_type    = pl[20];
-        s_wb.amp.block_reason  = pl[21];
-        s_wb.amp.fault_val_x10 = wire_rd_u16(pl + 22);
+        s->amp.state         = new_st;
+        s->amp.ws_conn       = (pl[1] & 1U) != 0U;
+        s->amp.disc_flash    = (pl[1] & 2U) != 0U;
+        s->amp.fast_link     = new_fast;
+        s->amp.pwr_lvl       = pl[2];
+        s->amp.fan_pct       = pl[3];
+        s->amp.temp_c_x10    = wire_rd_i16(pl + 4);
+        s->amp.volts_x10     = wire_rd_u16(pl + 6);
+        s->amp.amps_x10      = wire_rd_u16(pl + 8);
+        s->amp.fault_type    = pl[20];
+        s->amp.block_reason  = pl[21];
+        s->amp.fault_val_x10 = wire_rd_u16(pl + 22);
 
         if (rf_fresh) {
             bool inc_zero = (inc_in == 0U && inc_fwd == 0U && inc_rev == 0U);
-            bool has_live = (s_wb.amp.in_fwd_x10 != 0U || s_wb.amp.out_fwd_x10 != 0U || s_wb.amp.out_rev_x10 != 0U);
-            s_wb.amp_tcp_zero_pending = (inc_zero && has_live);
+            bool has_live = (s->amp.in_fwd_x10 != 0U || s->amp.out_fwd_x10 != 0U || s->amp.out_rev_x10 != 0U);
+            s->amp_tcp_zero_pending = (inc_zero && has_live);
         } else {
-            if (new_st != RL_AMP_OPERATE) s_wb.amp_fast_udp_ms = 0U;
-            s_wb.amp_tcp_zero_pending = false;
-            s_wb.amp.in_fwd_x10       = inc_in;
-            s_wb.amp.out_fwd_x10      = inc_fwd;
-            s_wb.amp.out_rev_x10      = inc_rev;
-            s_wb.amp.out_fwd_peak_x10 = inc_pk;
-            s_wb.amp.swr_x100         = inc_swr ? inc_swr : 100U;
-            if (inc_in || inc_fwd || inc_rev) s_wb.amp_last_rf_ms = now_ms;
-            s_wb.mtr_dirty = true;
+            if (new_st != RL_AMP_OPERATE) s->amp_fast_udp_ms = 0U;
+            s->amp_tcp_zero_pending = false;
+            s->amp.in_fwd_x10       = inc_in;
+            s->amp.out_fwd_x10      = inc_fwd;
+            s->amp.out_rev_x10      = inc_rev;
+            s->amp.out_fwd_peak_x10 = inc_pk;
+            s->amp.swr_x100         = inc_swr ? inc_swr : 100U;
+            if (inc_in || inc_fwd || inc_rev) s->amp_last_rf_ms = now_ms;
+            s->mtr_dirty = true;
         }
-        s_wb.st_dirty = true;
+        s->st_dirty = true;
     } else if (type == RL_TCP_CAT_RX && plen >= 2U && plen < 120U) {
         char raw[128], esc[256], msg[300];
         memcpy(raw, pl, plen);
@@ -971,143 +986,143 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         while (flen > 0U && (raw[flen - 1U] == ';' || raw[flen - 1U] == '\r' || raw[flen - 1U] == '\n')) {
             raw[--flen] = '\0';
         }
-        if (flen >= 2U && s_wb.ws_fd >= 0) {
+        if (flen >= 2U && s->ws_fd >= 0) {
             json_escape(raw, esc, sizeof(esc));
             int n = snprintf(msg, sizeof(msg), "{\"t\":\"rx\",\"f\":\"%s\"}", esc);
-            if (n > 0) ws_send_text(msg, (size_t)n, now_ms);
+            if (n > 0) ws_send_text(s, msg, (size_t)n, now_ms);
         }
     } else if (type == RL_TCP_DISCONNECT) {
-        rl_close_sockets(false);
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        rl_close_sockets(s, false);
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
     }
 }
 
-static void rl_poll_tcp(uint32_t now_ms)
+static void rl_poll_tcp(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.rl_tcp_fd < 0) return;
-    if (s_wb.rl_connecting) {
-        struct pollfd p = { s_wb.rl_tcp_fd, POLLOUT | POLLERR, 0 };
+    if (s->rl_tcp_fd < 0) return;
+    if (s->rl_connecting) {
+        struct pollfd p = { s->rl_tcp_fd, POLLOUT | POLLERR, 0 };
         if (poll(&p, 1, 0) <= 0) return;
         int err = 0;
         socklen_t elen = sizeof(err);
         if ((p.revents & POLLERR) ||
-            getsockopt(s_wb.rl_tcp_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
+            getsockopt(s->rl_tcp_fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 ||
             err != 0) {
-            rl_close_sockets(false);
-            s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+            rl_close_sockets(s, false);
+            s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
             return;
         }
-        s_wb.rl_connecting = false;
-        set_tcp_opts(s_wb.rl_tcp_fd);
-        rl_send_hello(now_ms);
+        s->rl_connecting = false;
+        set_tcp_opts(s->rl_tcp_fd);
+        rl_send_hello(s, now_ms);
         return;
     }
 
-    for (int iter = 0; iter < 8 && s_wb.rl_tcp_fd >= 0; iter++) {
-        size_t sp = sizeof(s_wb.rl_tcp_rx) - s_wb.rl_tcp_rx_len;
-        if (sp == 0U) { s_wb.rl_tcp_rx_len = 0U; sp = sizeof(s_wb.rl_tcp_rx); }
-        ssize_t n = recv(s_wb.rl_tcp_fd, s_wb.rl_tcp_rx + s_wb.rl_tcp_rx_len, sp, 0);
+    for (int iter = 0; iter < 8 && s->rl_tcp_fd >= 0; iter++) {
+        size_t sp = sizeof(s->rl_tcp_rx) - s->rl_tcp_rx_len;
+        if (sp == 0U) { s->rl_tcp_rx_len = 0U; sp = sizeof(s->rl_tcp_rx); }
+        ssize_t n = recv(s->rl_tcp_fd, s->rl_tcp_rx + s->rl_tcp_rx_len, sp, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-            rl_close_sockets(false);
-            s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+            rl_close_sockets(s, false);
+            s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
             return;
         }
         if (n == 0) {
-            rl_close_sockets(false);
-            s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+            rl_close_sockets(s, false);
+            s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
             return;
         }
-        s_wb.rl_tcp_rx_len += (size_t)n;
-        while (s_wb.rl_tcp_fd >= 0 && s_wb.rl_tcp_rx_len >= RL_TCP_HDR_SZ) {
-            if (s_wb.rl_tcp_rx[0] != RL_MAGIC0 || s_wb.rl_tcp_rx[1] != RL_MAGIC1 ||
-                s_wb.rl_tcp_rx[2] != RL_PROTO_VER) {
-                rl_close_sockets(false);
-                s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        s->rl_tcp_rx_len += (size_t)n;
+        while (s->rl_tcp_fd >= 0 && s->rl_tcp_rx_len >= RL_TCP_HDR_SZ) {
+            if (s->rl_tcp_rx[0] != RL_MAGIC0 || s->rl_tcp_rx[1] != RL_MAGIC1 ||
+                s->rl_tcp_rx[2] != RL_PROTO_VER) {
+                rl_close_sockets(s, false);
+                s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
                 return;
             }
-            uint8_t  type = s_wb.rl_tcp_rx[3];
-            uint16_t plen = wire_rd_u16(s_wb.rl_tcp_rx + 6);
+            uint8_t  type = s->rl_tcp_rx[3];
+            uint16_t plen = wire_rd_u16(s->rl_tcp_rx + 6);
             if (plen > RL_MAX_TCP_PAYLOAD) {
-                rl_close_sockets(false);
-                s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+                rl_close_sockets(s, false);
+                s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
                 return;
             }
             size_t tot = RL_TCP_HDR_SZ + (size_t)plen;
-            if (s_wb.rl_tcp_rx_len < tot) break;
-            rl_handle_tcp_frame(type, s_wb.rl_tcp_rx + RL_TCP_HDR_SZ, plen, now_ms);
-            if (s_wb.rl_tcp_fd < 0) break;
-            size_t rem = s_wb.rl_tcp_rx_len - tot;
-            if (rem > 0U) memmove(s_wb.rl_tcp_rx, s_wb.rl_tcp_rx + tot, rem);
-            s_wb.rl_tcp_rx_len = rem;
+            if (s->rl_tcp_rx_len < tot) break;
+            rl_handle_tcp_frame(s, type, s->rl_tcp_rx + RL_TCP_HDR_SZ, plen, now_ms);
+            if (s->rl_tcp_fd < 0) break;
+            size_t rem = s->rl_tcp_rx_len - tot;
+            if (rem > 0U) memmove(s->rl_tcp_rx, s->rl_tcp_rx + tot, rem);
+            s->rl_tcp_rx_len = rem;
         }
     }
 }
 
-static void rl_poll_udp(uint32_t now_ms)
+static void rl_poll_udp(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.rl_udp_fd < 0 || !s_wb.rl_connected) return;
+    if (s->rl_udp_fd < 0 || !s->rl_connected) return;
     uint8_t buf[RL_UDP_HDR_SZ + RL_MAX_UDP_PAYLOAD];
-    for (int iter = 0; iter < 32 && s_wb.rl_udp_fd >= 0; iter++) {
-        ssize_t n = recvfrom(s_wb.rl_udp_fd, buf, sizeof(buf), 0, NULL, NULL);
+    for (int iter = 0; iter < 32 && s->rl_udp_fd >= 0; iter++) {
+        ssize_t n = recvfrom(s->rl_udp_fd, buf, sizeof(buf), 0, NULL, NULL);
         if (n < 0) break;
         if (n < (ssize_t)RL_UDP_HDR_SZ) continue;
         if (buf[0] != RL_MAGIC0 || buf[1] != RL_MAGIC1 || buf[2] != RL_PROTO_VER) continue;
         uint8_t  type = buf[3];
         uint32_t sid  = wire_rd_u32(buf + 4);
         uint16_t plen = wire_rd_u16(buf + 10);
-        if (sid != s_wb.rl_sid || plen > RL_MAX_UDP_PAYLOAD ||
+        if (sid != s->rl_sid || plen > RL_MAX_UDP_PAYLOAD ||
             (size_t)n < RL_UDP_HDR_SZ + (size_t)plen) continue;
 
-        s_wb.rl_last_rx_ms = now_ms;
+        s->rl_last_rx_ms = now_ms;
         const uint8_t *pl = buf + RL_UDP_HDR_SZ;
 
         if (type == RL_UDP_HB_PONG && plen >= 10U) {
             uint32_t sent = wire_rd_u32(pl);
             uint32_t rtt = now_ms - sent;
             if (rtt < 5000U) {
-                s_wb.rl_rtt_ms = (uint16_t)rtt;
+                s->rl_rtt_ms = (uint16_t)rtt;
             }
         } else if (type == RL_UDP_FAST_METER && plen >= 8U) {
-            s_wb.rig_fast_udp_ms  = (now_ms == 0U) ? 1U : now_ms;
-            s_wb.rig.rm0_raw      = pl[0];
-            s_wb.rig.rm0_peak_raw = pl[1];
-            s_wb.rig.po_raw       = pl[2];
-            s_wb.rig.swr_raw      = pl[3];
-            s_wb.rig.alc_raw      = pl[4];
-            s_wb.rig.po_peak_raw  = pl[5];
-            s_wb.rig.alc_peak_raw = pl[6];
+            s->rig_fast_udp_ms  = (now_ms == 0U) ? 1U : now_ms;
+            s->rig.rm0_raw      = pl[0];
+            s->rig.rm0_peak_raw = pl[1];
+            s->rig.po_raw       = pl[2];
+            s->rig.swr_raw      = pl[3];
+            s->rig.alc_raw      = pl[4];
+            s->rig.po_peak_raw  = pl[5];
+            s->rig.alc_peak_raw = pl[6];
             uint8_t fl = pl[7];
-            s_wb.rig.is_tx   = (fl & 1U) != 0U;
-            s_wb.rig.is_busy = (fl & 2U) != 0U;
-            s_wb.rig.online  = (fl & 4U) != 0U;
-            rig_update_trx_sm(now_ms);
-            s_wb.mtr_dirty = true;
+            s->rig.is_tx   = (fl & 1U) != 0U;
+            s->rig.is_busy = (fl & 2U) != 0U;
+            s->rig.online  = (fl & 4U) != 0U;
+            rig_update_trx_sm(s, now_ms);
+            s->mtr_dirty = true;
         } else if (type == RL_UDP_AMP_RF && plen >= 10U) {
-            s_wb.amp_fast_udp_ms      = (now_ms == 0U) ? 1U : now_ms;
-            s_wb.amp_last_rf_ms       = now_ms;
-            s_wb.amp_tcp_zero_pending = false;
-            s_wb.amp.in_fwd_x10       = wire_rd_u16(pl + 0);
-            s_wb.amp.out_fwd_x10      = wire_rd_u16(pl + 2);
-            s_wb.amp.out_rev_x10      = wire_rd_u16(pl + 4);
-            s_wb.amp.out_fwd_peak_x10 = wire_rd_u16(pl + 6);
-            s_wb.amp.swr_x100         = wire_rd_u16(pl + 8);
-            s_wb.mtr_dirty = true;
-        } else if (type == RL_UDP_AUDIO_OPUS && plen >= 1U && s_wb.want_audio && s_wb.ws_fd >= 0) {
+            s->amp_fast_udp_ms      = (now_ms == 0U) ? 1U : now_ms;
+            s->amp_last_rf_ms       = now_ms;
+            s->amp_tcp_zero_pending = false;
+            s->amp.in_fwd_x10       = wire_rd_u16(pl + 0);
+            s->amp.out_fwd_x10      = wire_rd_u16(pl + 2);
+            s->amp.out_rev_x10      = wire_rd_u16(pl + 4);
+            s->amp.out_fwd_peak_x10 = wire_rd_u16(pl + 6);
+            s->amp.swr_x100         = wire_rd_u16(pl + 8);
+            s->mtr_dirty = true;
+        } else if (type == RL_UDP_AUDIO_OPUS && plen >= 1U && s->want_audio && s->ws_fd >= 0) {
             uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
             out[0] = 0x03U;
             memcpy(out + 1, pl, plen);
-            (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
-        } else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U && s_wb.want_audio && s_wb.ws_fd >= 0) {
+            (void)ws_queue_frame(s, 0x02U, out, 1U + (size_t)plen, now_ms);
+        } else if (type == RL_UDP_AUDIO_ADPCM && plen >= 4U && s->want_audio && s->ws_fd >= 0) {
             uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
             out[0] = 0x01U;
             memcpy(out + 1, pl, plen);
-            (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
-        } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && s_wb.want_audio && s_wb.ws_fd >= 0) {
+            (void)ws_queue_frame(s, 0x02U, out, 1U + (size_t)plen, now_ms);
+        } else if (type == RL_UDP_AUDIO_PCM16 && plen >= 4U && s->want_audio && s->ws_fd >= 0) {
             uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
             out[0] = 0x02U;
             memcpy(out + 1, pl, plen);
-            (void)ws_queue_frame(0x02U, out, 1U + (size_t)plen, now_ms);
+            (void)ws_queue_frame(s, 0x02U, out, 1U + (size_t)plen, now_ms);
         }
     }
 }
@@ -1129,7 +1144,7 @@ static char *load_cfg_from_http(size_t *out_len)
     if (rc < 0 && errno != EINPROGRESS) { close(fd); return NULL; }
     if (rc != 0) {
         struct pollfd p = { fd, POLLOUT, 0 };
-        if (poll(&p, 1, 250) <= 0) { close(fd); return NULL; }
+        if (poll(&p, 1, 100) <= 0) { close(fd); return NULL; }
         int err = 0; socklen_t elen = sizeof(err);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
             close(fd); return NULL;
@@ -1147,9 +1162,9 @@ static char *load_cfg_from_http(size_t *out_len)
     if (!buf) { close(fd); return NULL; }
 
     uint32_t start = now_ms_mono();
-    while ((now_ms_mono() - start) < 400U) {
+    while ((now_ms_mono() - start) < 150U) {
         struct pollfd p = { fd, POLLIN, 0 };
-        int pr = poll(&p, 1, 100);
+        int pr = poll(&p, 1, 50);
         if (pr <= 0) break;
         if (len + 4096U >= cap) {
             if (cap >= CFG_JSON_MAX + 4096U) break;
@@ -1202,15 +1217,15 @@ static char *load_cfg_from_file(size_t *out_len)
     return buf;
 }
 
-static void send_cfg_to_ws(uint32_t now_ms)
+static void send_cfg_to_ws(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return;
+    if (s->ws_fd < 0) return;
     size_t jlen = 0;
     char *cfg = load_cfg_from_http(&jlen);
     if (!cfg) cfg = load_cfg_from_file(&jlen);
     if (!cfg) {
         const char *empty = "{\"t\":\"cfg\",\"data\":{\"banks\":[],\"tx_buttons\":[]}}";
-        ws_send_text(empty, strlen(empty), now_ms);
+        ws_send_text(s, empty, strlen(empty), now_ms);
         return;
     }
 
@@ -1223,141 +1238,151 @@ static void send_cfg_to_ws(uint32_t now_ms)
     char *msg = (char *)malloc(wrap_sz);
     if (msg) {
         int n = snprintf(msg, wrap_sz, "{\"t\":\"cfg\",\"data\":%s}", cfg);
-        if (n > 0) ws_send_text(msg, (size_t)n, now_ms);
+        if (n > 0) ws_send_text(s, msg, (size_t)n, now_ms);
         free(msg);
     }
     free(cfg);
 }
 
 /* --- Push JSON snapshots to browser --- */
-static bool wb_other_owns_tx(void)
+static bool wb_other_owns_tx(const wb_sess_t *s)
 {
-    return (s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid != s_wb.rl_sid);
+    return (s->rig.tx_ctrl_owner_sid != 0U && s->rig.tx_ctrl_owner_sid != s->rl_sid);
 }
 
-static bool wb_browser_owns_tx(void)
+static bool wb_browser_owns_tx(const wb_sess_t *s)
 {
-    if (wb_other_owns_tx()) return false;
-    return s_wb.ws_tx_keyed ||
-           (s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid == s_wb.rl_sid);
+    if (wb_other_owns_tx(s)) return false;
+    return s->ws_tx_keyed ||
+           (s->rig.tx_ctrl_owner_sid != 0U && s->rig.tx_ctrl_owner_sid == s->rl_sid);
 }
 
-static void push_state_json(uint32_t now_ms)
+static void push_state_json(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return;
+    if (s->ws_fd < 0) return;
     char m_esc[32], op_esc[32], mn_esc[40];
-    json_escape(s_wb.rig.mode_str, m_esc, sizeof(m_esc));
-    json_escape(s_wb.rig.op_mode_str, op_esc, sizeof(op_esc));
-    json_escape(s_wb.rig.mem_name, mn_esc, sizeof(mn_esc));
+    json_escape(s->rig.mode_str, m_esc, sizeof(m_esc));
+    json_escape(s->rig.op_mode_str, op_esc, sizeof(op_esc));
+    json_escape(s->rig.mem_name, mn_esc, sizeof(mn_esc));
 
-    bool amp_stby_ok = s_wb.amp.ws_conn && (s_wb.amp.fault_type == 0U) &&
-                       (s_wb.amp.state == RL_AMP_STANDBY || s_wb.amp.state == RL_AMP_QUIESCENT);
-    uint8_t tx_own = wb_other_owns_tx() ? 2U
-                   : ((s_wb.rig.tx_ctrl_owner_sid != 0U && s_wb.rig.tx_ctrl_owner_sid == s_wb.rl_sid) ? 1U : 0U);
+    bool amp_stby_ok = s->amp.ws_conn && (s->amp.fault_type == 0U) &&
+                       (s->amp.state == RL_AMP_STANDBY || s->amp.state == RL_AMP_QUIESCENT);
+    uint8_t tx_own = wb_other_owns_tx(s) ? 2U
+                   : ((s->rig.tx_ctrl_owner_sid != 0U && s->rig.tx_ctrl_owner_sid == s->rl_sid) ? 1U : 0U);
 
     char msg[768];
     int n = snprintf(msg, sizeof(msg),
-        "{\"t\":\"st\",\"rl\":%u,\"on\":%u,\"hz\":%lu,\"md\":\"%s\",\"op\":\"%s\","
+        "{\"t\":\"st\",\"uv\":%u,\"rl\":%u,\"on\":%u,\"hz\":%lu,\"md\":\"%s\",\"op\":\"%s\","
         "\"mm\":%u,\"mc\":%u,\"mn\":\"%s\",\"sh\":%u,\"rv\":%u,\"cl\":%u,\"co\":%d,"
         "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"vx\":%u,\"to\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
         "\"da\":%u,\"db\":%d,\"di\":%d,\"dc\":%u,\"dt\":%u,\"dr\":%u,"
         "\"sw\":%u,\"sv\":%u,\"au\":%u,\"ab\":%u,\"am\":\"%s\",\"rtt\":%u,\"sm\":%u,"
         "\"a\":{\"s\":%u,\"w\":%u,\"fl\":%u,\"df\":%u,\"p\":%u,\"t\":%d,\"f\":%u,"
         "\"v\":%u,\"i\":%u,\"ft\":%u,\"br\":%u,\"fv\":%u,\"sa\":%u}}",
-        s_wb.rl_connected ? 1U : 0U,
-        s_wb.rig.online ? 1U : 0U,
-        (unsigned long)s_wb.rig.vfo_hz, m_esc, op_esc,
-        s_wb.rig.is_mem_mode ? 1U : 0U, (unsigned)s_wb.rig.mem_ch, mn_esc,
-        (unsigned)s_wb.rig.rpt_shift, s_wb.rig.rev_active ? 1U : 0U,
-        s_wb.rig.clar_rx_on ? 1U : 0U, (int)s_wb.rig.clar_offset_hz,
-        s_wb.rig.is_tx ? 1U : 0U, s_wb.rig.is_busy ? 1U : 0U, s_wb.rig.macro_busy ? 1U : 0U, s_wb.rig.vox_on ? 1U : 0U, (unsigned)tx_own,
-        (unsigned)s_wb.rig.trx_state, (unsigned long)s_wb.rig.elapsed_sec,
-        s_wb.rig.tx_hold ? 1U : 0U,
-        s_wb.rig.dvs_active ? 1U : 0U, (int)s_wb.rig.dvs_bank, (int)s_wb.rig.dvs_btn,
-        (unsigned)s_wb.rig.dvs_ch, s_wb.rig.dvs_in_tx ? 1U : 0U, (unsigned)s_wb.rig.dvs_rem_sec,
-        s_wb.rig.swr_tripped ? 1U : 0U, (unsigned)s_wb.rig.swr_trip_x10,
-        (unsigned)s_wb.rl_codec, s_wb.audio_busy ? 1U : 0U,
-        wb_aud_mode_str(s_wb.want_aud_mode), (unsigned)s_wb.rl_rtt_ms,
-        s_wb.smeter_user_req ? 1U : 0U,
-        (unsigned)s_wb.amp.state, s_wb.amp.ws_conn ? 1U : 0U, s_wb.amp.fast_link ? 1U : 0U,
-        s_wb.amp.disc_flash ? 1U : 0U, (unsigned)s_wb.amp.pwr_lvl,
-        (int)s_wb.amp.temp_c_x10, (unsigned)s_wb.amp.fan_pct,
-        (unsigned)s_wb.amp.volts_x10, (unsigned)s_wb.amp.amps_x10,
-        (unsigned)s_wb.amp.fault_type, (unsigned)s_wb.amp.block_reason,
-        (unsigned)s_wb.amp.fault_val_x10, amp_stby_ok ? 1U : 0U);
+        (unsigned)WEB_MOBILE_UI_VER,
+        s->rl_connected ? 1U : 0U,
+        s->rig.online ? 1U : 0U,
+        (unsigned long)s->rig.vfo_hz, m_esc, op_esc,
+        s->rig.is_mem_mode ? 1U : 0U, (unsigned)s->rig.mem_ch, mn_esc,
+        (unsigned)s->rig.rpt_shift, s->rig.rev_active ? 1U : 0U,
+        s->rig.clar_rx_on ? 1U : 0U, (int)s->rig.clar_offset_hz,
+        s->rig.is_tx ? 1U : 0U, s->rig.is_busy ? 1U : 0U, s->rig.macro_busy ? 1U : 0U, s->rig.vox_on ? 1U : 0U, (unsigned)tx_own,
+        (unsigned)s->rig.trx_state, (unsigned long)s->rig.elapsed_sec,
+        s->rig.tx_hold ? 1U : 0U,
+        s->rig.dvs_active ? 1U : 0U, (int)s->rig.dvs_bank, (int)s->rig.dvs_btn,
+        (unsigned)s->rig.dvs_ch, s->rig.dvs_in_tx ? 1U : 0U, (unsigned)s->rig.dvs_rem_sec,
+        s->rig.swr_tripped ? 1U : 0U, (unsigned)s->rig.swr_trip_x10,
+        (unsigned)s->rl_codec, s->audio_busy ? 1U : 0U,
+        wb_aud_mode_str(s->want_aud_mode), (unsigned)s->rl_rtt_ms,
+        s->smeter_user_req ? 1U : 0U,
+        (unsigned)s->amp.state, s->amp.ws_conn ? 1U : 0U, s->amp.fast_link ? 1U : 0U,
+        s->amp.disc_flash ? 1U : 0U, (unsigned)s->amp.pwr_lvl,
+        (int)s->amp.temp_c_x10, (unsigned)s->amp.fan_pct,
+        (unsigned)s->amp.volts_x10, (unsigned)s->amp.amps_x10,
+        (unsigned)s->amp.fault_type, (unsigned)s->amp.block_reason,
+        (unsigned)s->amp.fault_val_x10, amp_stby_ok ? 1U : 0U);
     if (n > 0 && (size_t)n < sizeof(msg)) {
-        ws_send_text(msg, (size_t)n, now_ms);
+        ws_send_text(s, msg, (size_t)n, now_ms);
     }
-    s_wb.st_dirty = false;
-    s_wb.last_st_push_ms = now_ms;
+    s->st_dirty = false;
+    s->last_st_push_ms = now_ms;
 }
 
-static void push_meter_json(uint32_t now_ms)
+static void push_meter_json(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return;
+    if (s->ws_fd < 0) return;
     char stxt[12];
-    format_smeter(s_wb.rig.rm0_raw, stxt, sizeof(stxt));
-    uint16_t po_w = meter_po_watts(s_wb.rig.po_raw);
-    uint16_t pp_w = meter_po_watts(s_wb.rig.po_peak_raw);
-    uint16_t sr10 = meter_swr_x10(s_wb.rig.swr_raw);
-    uint8_t  apct = meter_alc_pct(s_wb.rig.alc_raw);
-    uint8_t  aovr = (s_wb.rig.alc_raw > 70U) ? 1U : 0U;
+    format_smeter(s->rig.rm0_raw, stxt, sizeof(stxt));
+    uint16_t po_w = meter_po_watts(s->rig.po_raw);
+    uint16_t pp_w = meter_po_watts(s->rig.po_peak_raw);
+    uint16_t sr10 = meter_swr_x10(s->rig.swr_raw);
+    uint8_t  apct = meter_alc_pct(s->rig.alc_raw);
+    uint8_t  aovr = (s->rig.alc_raw > 70U) ? 1U : 0U;
 
     char msg[256];
     int n = snprintf(msg, sizeof(msg),
         "{\"t\":\"mtr\",\"r0\":%u,\"r0p\":%u,\"stx\":\"%s\","
         "\"pw\":%u,\"ppw\":%u,\"sr\":%u,\"al\":%u,\"ao\":%u,"
         "\"ai\":%u,\"af\":%u,\"ar\":%u,\"ap\":%u,\"as\":%u}",
-        (unsigned)s_wb.rig.rm0_raw, (unsigned)s_wb.rig.rm0_peak_raw, stxt,
+        (unsigned)s->rig.rm0_raw, (unsigned)s->rig.rm0_peak_raw, stxt,
         (unsigned)po_w, (unsigned)pp_w, (unsigned)sr10, (unsigned)apct, (unsigned)aovr,
-        (unsigned)s_wb.amp.in_fwd_x10, (unsigned)s_wb.amp.out_fwd_x10,
-        (unsigned)s_wb.amp.out_rev_x10, (unsigned)s_wb.amp.out_fwd_peak_x10,
-        (unsigned)s_wb.amp.swr_x100);
+        (unsigned)s->amp.in_fwd_x10, (unsigned)s->amp.out_fwd_x10,
+        (unsigned)s->amp.out_rev_x10, (unsigned)s->amp.out_fwd_peak_x10,
+        (unsigned)s->amp.swr_x100);
     if (n > 0 && (size_t)n < sizeof(msg)) {
-        ws_send_text(msg, (size_t)n, now_ms);
+        ws_send_text(s, msg, (size_t)n, now_ms);
     }
-    s_wb.mtr_dirty = false;
-    s_wb.last_mtr_push_ms = now_ms;
+    s->mtr_dirty = false;
+    s->last_mtr_push_ms = now_ms;
 }
 
-static void emergency_stop_tx(void)
+static void emergency_stop_tx(wb_sess_t *s)
 {
-    if (s_wb.rl_connected) {
+    if (s->rl_connected) {
         if (s_wb.mox_off_cmd[0]) {
-            rl_send_cat(s_wb.mox_off_cmd);
+            rl_send_cat(s, s_wb.mox_off_cmd);
         }
-        rl_send_cat("TX0;MX0;PB00;");
-        rl_send_ctrl(RL_CTRL_DVS_STOP, 0U, 0U);
+        rl_send_cat(s, "TX0;MX0;PB00;");
+        rl_send_ctrl(s, RL_CTRL_DVS_STOP, 0U, 0U);
     }
-    s_wb.ws_tx_keyed = false;
-    s_wb.ws_mic_keyed = false;
+    s->ws_tx_keyed = false;
+    s->ws_mic_keyed = false;
 }
 
-static void ws_drop_session(uint32_t now_ms, bool disarm)
+static void ws_drop_session(wb_sess_t *s, uint32_t now_ms, bool disarm)
 {
     (void)now_ms;
-    if (disarm && wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
-        printf("[WEB] Browser dropped during TX -> disarming rig\n");
+    if (!s) return;
+    bool was_open = (s->ws_fd >= 0);
+    if (disarm && wb_browser_owns_tx(s) &&
+        (s->rig.is_tx || s->rig.dvs_active || s->ws_tx_keyed)) {
+        printf("[WEB] Session #%d dropped during TX -> disarming rig\n", s->id);
         fflush(stdout);
-        emergency_stop_tx();
+        emergency_stop_tx(s);
     }
-    if (s_wb.ws_fd >= 0) {
-        close(s_wb.ws_fd);
-        s_wb.ws_fd = -1;
+    if (s->ws_fd >= 0) {
+        close(s->ws_fd);
+        s->ws_fd = -1;
     }
-    s_wb.ws_rx_len = 0U;
-    s_wb.ws_tx_len = 0U;
-    s_wb.ws_tx_keyed = false;
-    s_wb.ws_mic_keyed = false;
-    s_wb.want_audio = false;
-    s_wb.want_aud_mode = WB_AUD_ADPCM;
-    s_wb.audio_busy = false;
-    s_wb.smeter_user_req = false;
-    s_wb.rx_poll_cnt = 0;
-    s_wb.tx_poll_cnt = 0;
-    rl_close_sockets(true);
-    printf("[WEB] Browser session closed (:9911 released)\n");
-    fflush(stdout);
+    free(s->ws_tx);
+    s->ws_tx = NULL;
+    s->ws_tx_cap = 0U;
+    s->ws_tx_len = 0U;
+    s->ws_rx_len = 0U;
+    s->ws_tx_keyed = false;
+    s->ws_mic_keyed = false;
+    s->want_audio = false;
+    s->want_aud_mode = WB_AUD_ADPCM;
+    s->audio_busy = false;
+    s->smeter_user_req = false;
+    s->rx_poll_cnt = 0;
+    s->tx_poll_cnt = 0;
+    rl_close_sockets(s, true);
+    if (was_open) {
+        printf("[WEB] Session #%d closed (:9911 released) [%d/%d active]\n",
+               s->id, wb_active_sessions(), MAX_WS_SESSIONS);
+        fflush(stdout);
+    }
 }
 
 static void parse_poll_list(const char *csv, poll_item_t *dst, int *dst_cnt)
@@ -1388,7 +1413,7 @@ static void parse_poll_list(const char *csv, poll_item_t *dst, int *dst_cnt)
     }
 }
 
-static void ws_handle_text(const char *txt, uint32_t now_ms)
+static void ws_handle_text(wb_sess_t *s, const char *txt, uint32_t now_ms)
 {
     char typ[24];
     if (!json_get_str(txt, "t", typ, sizeof(typ))) return;
@@ -1399,61 +1424,61 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
             char pong[48];
             int n = snprintf(pong, sizeof(pong), "{\"t\":\"pong\",\"s\":%lu}", (unsigned long)seq);
             if (n > 0 && (size_t)n < sizeof(pong)) {
-                ws_send_text(pong, (size_t)n, now_ms);
+                ws_send_text(s, pong, (size_t)n, now_ms);
             }
         } else {
             const char *pong = "{\"t\":\"pong\"}";
-            ws_send_text(pong, strlen(pong), now_ms);
+            ws_send_text(s, pong, strlen(pong), now_ms);
         }
     } else if (strcmp(typ, "cat") == 0) {
         char cmd[128];
         if (json_get_str(txt, "c", cmd, sizeof(cmd)) && cmd[0]) {
-            if (!wb_other_owns_tx()) {
+            if (!wb_other_owns_tx(s)) {
                 if (cat_cmd_keys_tx(cmd)) {
-                    s_wb.ws_tx_keyed = true;
-                    if (cat_cmd_keys_mic_tx(cmd)) s_wb.ws_mic_keyed = true;
-                    if (s_wb.smeter_sent_on) {
-                        s_wb.smeter_sent_on = false;
-                        rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
+                    s->ws_tx_keyed = true;
+                    if (cat_cmd_keys_mic_tx(cmd)) s->ws_mic_keyed = true;
+                    if (s->smeter_sent_on) {
+                        s->smeter_sent_on = false;
+                        rl_send_ctrl(s, RL_CTRL_ANALOG_METER, 0U, 0U);
                     }
                 } else if (strstr(cmd, "TX0") || strstr(cmd, "MX0")) {
-                    s_wb.ws_tx_keyed = false;
-                    s_wb.ws_mic_keyed = false;
+                    s->ws_tx_keyed = false;
+                    s->ws_mic_keyed = false;
                 }
             }
-            rl_send_cat(cmd);
+            rl_send_cat(s, cmd);
         }
     } else if (strcmp(typ, "ctrl") == 0) {
         uint32_t id = 0, a0 = 0, a1 = 0;
         if (json_get_u32(txt, "id", &id)) {
             (void)json_get_u32(txt, "a0", &a0);
             (void)json_get_u32(txt, "a1", &a1);
-            if (wb_other_owns_tx() &&
+            if (wb_other_owns_tx(s) &&
                 (id == RL_CTRL_DVS_TOGGLE || id == RL_CTRL_DVS_STOP ||
                  id == RL_CTRL_AMP_BYPASS || id == RL_CTRL_AMP_PWR_LVL ||
                  id == RL_CTRL_AMP_POWER_OFF)) {
                 return;
             }
             if (id == RL_CTRL_DVS_TOGGLE) {
-                s_wb.ws_tx_keyed = true;
-                if (s_wb.smeter_sent_on) {
-                    s_wb.smeter_sent_on = false;
-                    rl_send_ctrl(RL_CTRL_ANALOG_METER, 0U, 0U);
+                s->ws_tx_keyed = true;
+                if (s->smeter_sent_on) {
+                    s->smeter_sent_on = false;
+                    rl_send_ctrl(s, RL_CTRL_ANALOG_METER, 0U, 0U);
                 }
             } else if (id == RL_CTRL_DVS_STOP) {
-                s_wb.ws_tx_keyed = false;
+                s->ws_tx_keyed = false;
             }
-            rl_send_ctrl((uint8_t)id, a0, a1);
+            rl_send_ctrl(s, (uint8_t)id, a0, a1);
         }
     } else if (strcmp(typ, "stop_tx") == 0) {
-        if (wb_other_owns_tx()) return;
-        emergency_stop_tx();
+        if (wb_other_owns_tx(s)) return;
+        emergency_stop_tx(s);
     } else if (strcmp(typ, "smeter") == 0) {
         uint32_t en = 0;
         if (json_get_u32(txt, "en", &en)) {
-            s_wb.smeter_user_req = (en != 0U);
-            sync_smeter_mode();
-            s_wb.st_dirty = true;
+            s->smeter_user_req = (en != 0U);
+            sync_smeter_mode(s);
+            s->st_dirty = true;
         }
     } else if (strcmp(typ, "aud") == 0) {
         uint32_t en = 0;
@@ -1463,11 +1488,11 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
             bool new_en = (en != 0U);
             uint8_t new_mode = (strcmp(mode, "opus") == 0) ? WB_AUD_OPUS
                              : ((strcmp(mode, "pcm16") == 0) ? WB_AUD_PCM16 : WB_AUD_ADPCM);
-            if (new_en != s_wb.want_audio || (new_en && new_mode != s_wb.want_aud_mode)) {
-                s_wb.want_audio = new_en;
-                s_wb.want_aud_mode = new_mode;
-                s_wb.audio_busy = false;
-                rl_reconnect_now(now_ms);
+            if (new_en != s->want_audio || (new_en && new_mode != s->want_aud_mode)) {
+                s->want_audio = new_en;
+                s->want_aud_mode = new_mode;
+                s->audio_busy = false;
+                rl_reconnect_now(s, now_ms);
             }
         }
     } else if (strcmp(typ, "polls") == 0) {
@@ -1476,27 +1501,27 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
         (void)json_get_u32(txt, "tx", &is_tx);
         (void)json_get_str(txt, "p", csv, sizeof(csv));
         if (is_tx) {
-            parse_poll_list(csv, s_wb.tx_polls, &s_wb.tx_poll_cnt);
-            s_wb.tx_poll_cur = 0U;
+            parse_poll_list(csv, s->tx_polls, &s->tx_poll_cnt);
+            s->tx_poll_cur = 0U;
         } else {
-            parse_poll_list(csv, s_wb.rx_polls, &s_wb.rx_poll_cnt);
-            s_wb.rx_poll_cur = 0U;
+            parse_poll_list(csv, s->rx_polls, &s->rx_poll_cnt);
+            s->rx_poll_cur = 0U;
         }
     } else if (strcmp(typ, "reload_cfg") == 0) {
-        send_cfg_to_ws(now_ms);
+        send_cfg_to_ws(s, now_ms);
     }
 }
 
-static void ws_handle_binary(const uint8_t *pl, size_t plen)
+static void ws_handle_binary(wb_sess_t *s, const uint8_t *pl, size_t plen)
 {
-    if (!s_wb.rl_connected || !s_wb.want_audio || s_wb.rl_codec == RL_CODEC_NONE || plen < 2U) {
+    if (!s->rl_connected || !s->want_audio || s->rl_codec == RL_CODEC_NONE || plen < 2U) {
         return;
     }
-    if (wb_other_owns_tx()) {
+    if (wb_other_owns_tx(s)) {
         return;
     }
-    bool tx_allowed = s_wb.ws_mic_keyed || s_wb.rig.vox_on ||
-                      (s_wb.rig.is_tx && !s_wb.rig.dvs_in_tx);
+    bool tx_allowed = s->ws_mic_keyed || s->rig.vox_on ||
+                      (s->rig.is_tx && !s->rig.dvs_in_tx);
     if (!tx_allowed) {
         return;
     }
@@ -1505,96 +1530,98 @@ static void ws_handle_binary(const uint8_t *pl, size_t plen)
     size_t dlen = plen - 1U;
 
     if (tag == 0x01U && dlen >= 4U && dlen <= RL_MAX_UDP_PAYLOAD) {
-        if (s_wb.rl_codec == RL_CODEC_ADPCM) {
-            rl_send_udp(RL_UDP_AUDIO_ADPCM, data, (uint16_t)dlen);
+        if (s->rl_codec == RL_CODEC_ADPCM) {
+            rl_send_udp(s, RL_UDP_AUDIO_ADPCM, data, (uint16_t)dlen);
         }
     } else if (tag == 0x02U && dlen >= 4U && (dlen & 1U) == 0U && dlen <= 640U) {
-        if (s_wb.rl_codec == RL_CODEC_PCM16) {
-            rl_send_udp(RL_UDP_AUDIO_PCM16, data, (uint16_t)dlen);
+        if (s->rl_codec == RL_CODEC_PCM16) {
+            rl_send_udp(s, RL_UDP_AUDIO_PCM16, data, (uint16_t)dlen);
         }
     } else if (tag == 0x03U && dlen >= 1U && dlen <= RL_MAX_UDP_PAYLOAD) {
-        if (s_wb.rl_codec == RL_CODEC_OPUS) {
-            rl_send_udp(RL_UDP_AUDIO_OPUS, data, (uint16_t)dlen);
+        if (s->rl_codec == RL_CODEC_OPUS) {
+            rl_send_udp(s, RL_UDP_AUDIO_OPUS, data, (uint16_t)dlen);
         }
     }
 }
 
-static void ws_consume_rx(uint32_t now_ms)
+static void ws_consume_rx(wb_sess_t *s, uint32_t now_ms)
 {
-    while (s_wb.ws_fd >= 0 && s_wb.ws_rx_len >= 2U) {
-        uint8_t b0 = s_wb.ws_rx[0];
-        uint8_t b1 = s_wb.ws_rx[1];
+    while (s->ws_fd >= 0 && s->ws_rx_len >= 2U) {
+        uint8_t b0 = s->ws_rx[0];
+        uint8_t b1 = s->ws_rx[1];
         uint8_t op = b0 & 0x0FU;
         bool masked = (b1 & 0x80U) != 0U;
         size_t plen = (size_t)(b1 & 0x7FU);
         size_t hdr = 2U;
         if (plen == 126U) {
-            if (s_wb.ws_rx_len < 4U) break;
-            plen = ((size_t)s_wb.ws_rx[2] << 8) | (size_t)s_wb.ws_rx[3];
+            if (s->ws_rx_len < 4U) break;
+            plen = ((size_t)s->ws_rx[2] << 8) | (size_t)s->ws_rx[3];
             hdr = 4U;
         } else if (plen == 127U) {
-            ws_drop_session(now_ms, true);
+            ws_drop_session(s, now_ms, true);
             return;
         }
         if (masked) hdr += 4U;
-        if (hdr + plen >= sizeof(s_wb.ws_rx)) {
-            ws_drop_session(now_ms, true);
+        if (hdr + plen >= sizeof(s->ws_rx)) {
+            ws_drop_session(s, now_ms, true);
             return;
         }
-        if (s_wb.ws_rx_len < hdr + plen) break;
+        if (s->ws_rx_len < hdr + plen) break;
 
-        uint8_t *pl = s_wb.ws_rx + hdr;
+        uint8_t *pl = s->ws_rx + hdr;
         if (masked) {
-            const uint8_t *mk = s_wb.ws_rx + hdr - 4U;
+            const uint8_t *mk = s->ws_rx + hdr - 4U;
             for (size_t i = 0; i < plen; i++) pl[i] ^= mk[i & 3U];
         }
 
         if (op == 0x01U) {
             uint8_t saved = pl[plen];
             pl[plen] = '\0';
-            ws_handle_text((const char *)pl, now_ms);
+            ws_handle_text(s, (const char *)pl, now_ms);
+            if (s->ws_fd < 0) return;
             pl[plen] = saved;
         } else if (op == 0x02U) {
-            ws_handle_binary(pl, plen);
+            ws_handle_binary(s, pl, plen);
         } else if (op == 0x08U) {
-            ws_drop_session(now_ms, true);
+            ws_drop_session(s, now_ms, true);
             return;
         } else if (op == 0x09U) {
-            (void)ws_queue_frame(0x0AU, pl, (plen <= 125U) ? plen : 0U, now_ms);
+            (void)ws_queue_frame(s, 0x0AU, pl, (plen <= 125U) ? plen : 0U, now_ms);
+            if (s->ws_fd < 0) return;
         } else if (op == 0x0AU) {
             /* Pong received (ws_last_rx_ms refreshed on recv) */
         }
 
         size_t tot = hdr + plen;
-        if (tot < s_wb.ws_rx_len) {
-            memmove(s_wb.ws_rx, s_wb.ws_rx + tot, s_wb.ws_rx_len - tot);
+        if (tot < s->ws_rx_len) {
+            memmove(s->ws_rx, s->ws_rx + tot, s->ws_rx_len - tot);
         }
-        s_wb.ws_rx_len -= tot;
+        s->ws_rx_len -= tot;
     }
 }
 
-static void ws_poll_rx(uint32_t now_ms)
+static void ws_poll_rx(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return;
-    if (s_wb.ws_rx_len >= 2U) {
-        ws_consume_rx(now_ms);
+    if (s->ws_fd < 0) return;
+    if (s->ws_rx_len >= 2U) {
+        ws_consume_rx(s, now_ms);
     }
-    for (int iter = 0; iter < 16 && s_wb.ws_fd >= 0; iter++) {
-        size_t sp = sizeof(s_wb.ws_rx) - s_wb.ws_rx_len;
-        if (sp == 0U) { ws_drop_session(now_ms, true); return; }
-        ssize_t n = recv(s_wb.ws_fd, s_wb.ws_rx + s_wb.ws_rx_len, sp, 0);
+    for (int iter = 0; iter < 16 && s->ws_fd >= 0; iter++) {
+        size_t sp = sizeof(s->ws_rx) - s->ws_rx_len;
+        if (sp == 0U) { ws_drop_session(s, now_ms, true); return; }
+        ssize_t n = recv(s->ws_fd, s->ws_rx + s->ws_rx_len, sp, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-            ws_drop_session(now_ms, true);
+            ws_drop_session(s, now_ms, true);
             return;
         }
         if (n == 0) {
-            ws_drop_session(now_ms, true);
+            ws_drop_session(s, now_ms, true);
             return;
         }
-        s_wb.ws_rx_len += (size_t)n;
-        s_wb.ws_last_rx_ms = now_ms;
-        ws_consume_rx(now_ms);
+        s->ws_rx_len += (size_t)n;
+        s->ws_last_rx_ms = now_ms;
+        ws_consume_rx(s, now_ms);
     }
 }
 
@@ -1750,20 +1777,20 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
         "Sec-WebSocket-Accept: %s\r\n\r\n",
         accept_b64);
 
-    if (s_wb.ws_fd >= 0 && wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
+    int slot = -1;
+    for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+        if (s_wb.sess[i].ws_fd < 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
         http_send_all(hc->fd, resp, (size_t)rlen);
-        ws_send_close_immediate(hc->fd, 4002U, "TX active on another session");
+        ws_send_close_immediate(hc->fd, 4003U, "All mobile sessions in use");
         close(hc->fd); hc->fd = -1; hc->rx_len = 0U;
-        printf("[WEB] Rejected second browser (4002: TX active)\n");
+        printf("[WEB] Rejected browser (4003: all %d mobile sessions in use)\n", MAX_WS_SESSIONS);
         fflush(stdout);
         return;
-    }
-
-    if (s_wb.ws_fd >= 0) {
-        ws_send_close_immediate(s_wb.ws_fd, 4001U, "Session moved to another tab");
-        ws_drop_session(now_ms, false);
-        printf("[WEB] Evicted idle browser session (4001)\n");
-        fflush(stdout);
     }
 
     int fd = hc->fd;
@@ -1771,30 +1798,34 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     set_tcp_opts(fd);
     http_send_all(fd, resp, (size_t)rlen);
 
-    s_wb.ws_fd = fd;
-    s_wb.ws_rx_len = 0U;
-    s_wb.ws_tx_len = 0U;
-    s_wb.ws_last_rx_ms = now_ms;
-    s_wb.ws_last_ping_ms = now_ms;
-    s_wb.ws_tx_keyed = false;
-    s_wb.ws_mic_keyed = false;
-    s_wb.want_audio = false;
-    s_wb.want_aud_mode = WB_AUD_ADPCM;
-    s_wb.audio_busy = false;
-    s_wb.smeter_user_req = true;
-    if (extra > 0U && extra < sizeof(s_wb.ws_rx)) {
-        memcpy(s_wb.ws_rx, hc->rx + hdr_len, extra);
-        s_wb.ws_rx_len = extra;
+    wb_sess_t *s = &s_wb.sess[slot];
+    memset(s, 0, sizeof(*s));
+    s->id = slot + 1;
+    s->ws_fd = fd;
+    s->rl_tcp_fd = -1;
+    s->rl_udp_fd = -1;
+    s->ws_last_rx_ms = now_ms;
+    s->ws_last_ping_ms = now_ms;
+    s->want_aud_mode = WB_AUD_ADPCM;
+    s->smeter_user_req = true;
+    snprintf(s->rig.mode_str, sizeof(s->rig.mode_str), "---");
+    snprintf(s->rig.op_mode_str, sizeof(s->rig.op_mode_str), "VFO");
+    s->amp.swr_x100 = 100U;
+    if (extra > 0U && extra < sizeof(s->ws_rx)) {
+        memcpy(s->ws_rx, hc->rx + hdr_len, extra);
+        s->ws_rx_len = extra;
     }
 
     hc->fd = -1;
     hc->rx_len = 0U;
 
-    printf("[WEB] Browser WS connected -> opening :9911 (NO AUDIO)\n");
+    printf("[WEB] Session #%d WS connected -> opening :9911 (NO AUDIO) [%d/%d active]\n",
+           s->id, wb_active_sessions(), MAX_WS_SESSIONS);
     fflush(stdout);
-    send_cfg_to_ws(now_ms);
-    rl_start_connect(now_ms);
-    push_state_json(now_ms);
+    send_cfg_to_ws(s, now_ms);
+    if (s->ws_fd < 0) return;
+    rl_start_connect(s, now_ms);
+    push_state_json(s, now_ms);
 }
 
 static void poll_http_clients(uint32_t now_ms)
@@ -1861,133 +1892,136 @@ static void poll_http_clients(uint32_t now_ms)
 }
 
 /* --- Multi-state deck polling (mirrors cat_engine.c remote_client_mode) --- */
-static void tick_deck_polls(uint32_t now_ms)
+static void tick_deck_polls(wb_sess_t *s, uint32_t now_ms)
 {
-    if (!s_wb.rl_connected || !s_wb.rig.online) return;
+    if (!s->rl_connected || !s->rig.online) return;
 
-    if (s_wb.rig.trx_state == 3U) {
-        if (s_wb.tx_poll_cnt <= 0 || (now_ms - s_wb.last_btn_poll_ms) < 250U) return;
-        for (int off = 0; off < s_wb.tx_poll_cnt; off++) {
-            int idx = (s_wb.tx_poll_cur + off) % s_wb.tx_poll_cnt;
-            poll_item_t *it = &s_wb.tx_polls[idx];
+    if (s->rig.trx_state == 3U) {
+        if (s->tx_poll_cnt <= 0 || (now_ms - s->last_btn_poll_ms) < 250U) return;
+        for (int off = 0; off < s->tx_poll_cnt; off++) {
+            int idx = (s->tx_poll_cur + off) % s->tx_poll_cnt;
+            poll_item_t *it = &s->tx_polls[idx];
             if (it->last_ms == 0U || (now_ms - it->last_ms) >= (uint32_t)it->sec * 1000U) {
                 it->last_ms = (now_ms == 0U) ? 1U : now_ms;
-                s_wb.tx_poll_cur = (uint8_t)((idx + 1) % s_wb.tx_poll_cnt);
-                s_wb.last_btn_poll_ms = now_ms;
-                rl_send_cat(it->cmd);
+                s->tx_poll_cur = (uint8_t)((idx + 1) % s->tx_poll_cnt);
+                s->last_btn_poll_ms = now_ms;
+                rl_send_cat(s, it->cmd);
                 return;
             }
         }
         return;
     }
 
-    if (s_wb.rx_poll_cnt <= 0) return;
+    if (s->rx_poll_cnt <= 0) return;
     uint32_t prio_ms = 80U;
-    uint32_t per_ms  = s_wb.smeter_sent_on ? 750U : 350U;
-    if ((now_ms - s_wb.last_btn_poll_ms) >= prio_ms) {
-        for (int i = 0; i < s_wb.rx_poll_cnt; i++) {
-            if (s_wb.rx_polls[i].last_ms == 0U) {
-                s_wb.rx_polls[i].last_ms = (now_ms == 0U) ? 1U : now_ms;
-                s_wb.last_btn_poll_ms = now_ms;
-                rl_send_cat(s_wb.rx_polls[i].cmd);
+    uint32_t per_ms  = s->smeter_sent_on ? 750U : 350U;
+    if ((now_ms - s->last_btn_poll_ms) >= prio_ms) {
+        for (int i = 0; i < s->rx_poll_cnt; i++) {
+            if (s->rx_polls[i].last_ms == 0U) {
+                s->rx_polls[i].last_ms = (now_ms == 0U) ? 1U : now_ms;
+                s->last_btn_poll_ms = now_ms;
+                rl_send_cat(s, s->rx_polls[i].cmd);
                 return;
             }
         }
     }
-    if ((now_ms - s_wb.last_btn_poll_ms) >= per_ms) {
-        for (int off = 0; off < s_wb.rx_poll_cnt; off++) {
-            int idx = (s_wb.rx_poll_cur + off) % s_wb.rx_poll_cnt;
-            poll_item_t *it = &s_wb.rx_polls[idx];
+    if ((now_ms - s->last_btn_poll_ms) >= per_ms) {
+        for (int off = 0; off < s->rx_poll_cnt; off++) {
+            int idx = (s->rx_poll_cur + off) % s->rx_poll_cnt;
+            poll_item_t *it = &s->rx_polls[idx];
             if ((now_ms - it->last_ms) >= (uint32_t)it->sec * 1000U) {
                 it->last_ms = (now_ms == 0U) ? 1U : now_ms;
-                s_wb.rx_poll_cur = (uint8_t)((idx + 1) % s_wb.rx_poll_cnt);
-                s_wb.last_btn_poll_ms = now_ms;
-                rl_send_cat(it->cmd);
+                s->rx_poll_cur = (uint8_t)((idx + 1) % s->rx_poll_cnt);
+                s->last_btn_poll_ms = now_ms;
+                rl_send_cat(s, it->cmd);
                 return;
             }
         }
     }
 }
 
-static void bridge_tick(uint32_t now_ms)
+static void bridge_tick(wb_sess_t *s, uint32_t now_ms)
 {
-    if (s_wb.ws_fd < 0) return;
+    if (s->ws_fd < 0) return;
 
-    bool tx_active = wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed);
+    bool tx_active = wb_browser_owns_tx(s) && (s->rig.is_tx || s->rig.dvs_active || s->ws_tx_keyed);
     uint32_t ws_tmo = tx_active ? WS_TX_HB_TIMEOUT_MS : WS_RX_HB_TIMEOUT_MS;
-    if ((now_ms - s_wb.ws_last_rx_ms) >= ws_tmo) {
-        printf("[WEB] Browser heartbeat timeout (>%ums, %s) -> closing session\n",
-               (unsigned)ws_tmo, tx_active ? "TX" : "RX");
+    if ((now_ms - s->ws_last_rx_ms) >= ws_tmo) {
+        printf("[WEB] Session #%d heartbeat timeout (>%ums, %s) -> closing session\n",
+               s->id, (unsigned)ws_tmo, tx_active ? "TX" : "RX");
         fflush(stdout);
-        ws_drop_session(now_ms, true);
+        ws_drop_session(s, now_ms, true);
         return;
     }
-    if ((now_ms - s_wb.ws_last_ping_ms) >= WS_PING_INTERVAL_MS &&
-        (now_ms - s_wb.ws_last_rx_ms) >= WS_PING_INTERVAL_MS) {
+    if ((now_ms - s->ws_last_ping_ms) >= WS_PING_INTERVAL_MS &&
+        (now_ms - s->ws_last_rx_ms) >= WS_PING_INTERVAL_MS) {
         static const uint8_t k_ping[4] = { 'F', '9', 'K', 'A' };
-        s_wb.ws_last_ping_ms = now_ms;
-        (void)ws_queue_frame(0x09U, k_ping, sizeof(k_ping), now_ms);
+        s->ws_last_ping_ms = now_ms;
+        (void)ws_queue_frame(s, 0x09U, k_ping, sizeof(k_ping), now_ms);
+        if (s->ws_fd < 0) return;
     }
 
-    if (s_wb.rl_tcp_fd < 0) {
-        if ((int32_t)(now_ms - s_wb.rl_next_reconn_ms) >= 0) {
-            rl_start_connect(now_ms);
+    if (s->rl_tcp_fd < 0) {
+        if ((int32_t)(now_ms - s->rl_next_reconn_ms) >= 0) {
+            rl_start_connect(s, now_ms);
         }
-    } else if ((now_ms - s_wb.rl_last_rx_ms) > RL_SESSION_TMO_MS) {
-        printf("[WEB] :9911 server timeout -> reconnecting\n");
+    } else if ((now_ms - s->rl_last_rx_ms) > RL_SESSION_TMO_MS) {
+        printf("[WEB] Session #%d :9911 server timeout -> reconnecting\n", s->id);
         fflush(stdout);
-        rl_close_sockets(false);
-        s_wb.rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
+        rl_close_sockets(s, false);
+        s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
     }
 
-    if (s_wb.rl_connected) {
-        uint32_t hb = (s_wb.rl_profile == 0U) ? 200U : 500U;
-        if (s_wb.rl_last_hb_ms == 0U || (now_ms - s_wb.rl_last_hb_ms) >= hb) {
-            s_wb.rl_last_hb_ms = now_ms;
+    if (s->rl_connected) {
+        uint32_t hb = (s->rl_profile == 0U) ? 200U : 500U;
+        if (s->rl_last_hb_ms == 0U || (now_ms - s->rl_last_hb_ms) >= hb) {
+            s->rl_last_hb_ms = now_ms;
             uint8_t ping[8];
             wire_wr_u32(ping, now_ms);
             wire_wr_u16(ping + 4, 0U);
             wire_wr_u16(ping + 6, 0U);
-            rl_send_udp(RL_UDP_HB_PING, ping, sizeof(ping));
+            rl_send_udp(s, RL_UDP_HB_PING, ping, sizeof(ping));
         }
     }
 
-    if (s_wb.rig.tx_hold && (int32_t)(now_ms - s_wb.rig.tx_hold_until_ms) >= 0) {
-        s_wb.rig.tx_hold = false;
-        s_wb.st_dirty = true;
-        sync_smeter_mode();
+    if (s->rig.tx_hold && (int32_t)(now_ms - s->rig.tx_hold_until_ms) >= 0) {
+        s->rig.tx_hold = false;
+        s->st_dirty = true;
+        sync_smeter_mode(s);
     }
-    rig_update_trx_sm(now_ms);
+    rig_update_trx_sm(s, now_ms);
 
-    bool has_amp_rf = (s_wb.amp.in_fwd_x10 || s_wb.amp.out_fwd_x10 ||
-                       s_wb.amp.out_rev_x10 || s_wb.amp.out_fwd_peak_x10);
+    bool has_amp_rf = (s->amp.in_fwd_x10 || s->amp.out_fwd_x10 ||
+                       s->amp.out_rev_x10 || s->amp.out_fwd_peak_x10);
     if (has_amp_rf) {
-        uint32_t fresh_ms = s_wb.amp.fast_link ? 250U : 350U;
-        uint32_t stale_ms = s_wb.amp.fast_link ? 800U : 3000U;
-        bool tcp_zero_due = s_wb.amp_tcp_zero_pending &&
-                            (s_wb.amp_fast_udp_ms == 0U || (now_ms - s_wb.amp_fast_udp_ms) >= fresh_ms);
-        bool rf_stale = ((now_ms - s_wb.amp_last_rf_ms) >= stale_ms);
+        uint32_t fresh_ms = s->amp.fast_link ? 250U : 350U;
+        uint32_t stale_ms = s->amp.fast_link ? 800U : 3000U;
+        bool tcp_zero_due = s->amp_tcp_zero_pending &&
+                            (s->amp_fast_udp_ms == 0U || (now_ms - s->amp_fast_udp_ms) >= fresh_ms);
+        bool rf_stale = ((now_ms - s->amp_last_rf_ms) >= stale_ms);
         if (tcp_zero_due || rf_stale) {
-            s_wb.amp_tcp_zero_pending = false;
-            s_wb.amp.in_fwd_x10 = 0U; s_wb.amp.out_fwd_x10 = 0U;
-            s_wb.amp.out_rev_x10 = 0U; s_wb.amp.out_fwd_peak_x10 = 0U;
-            s_wb.amp.swr_x100 = 100U;
-            s_wb.mtr_dirty = true;
+            s->amp_tcp_zero_pending = false;
+            s->amp.in_fwd_x10 = 0U; s->amp.out_fwd_x10 = 0U;
+            s->amp.out_rev_x10 = 0U; s->amp.out_fwd_peak_x10 = 0U;
+            s->amp.swr_x100 = 100U;
+            s->mtr_dirty = true;
         }
     } else {
-        s_wb.amp_tcp_zero_pending = false;
+        s->amp_tcp_zero_pending = false;
     }
 
-    tick_deck_polls(now_ms);
+    tick_deck_polls(s, now_ms);
 
-    if (s_wb.st_dirty || (now_ms - s_wb.last_st_push_ms) >= 1000U) {
-        push_state_json(now_ms);
+    if (s->st_dirty || (now_ms - s->last_st_push_ms) >= 1000U) {
+        push_state_json(s, now_ms);
+        if (s->ws_fd < 0) return;
     }
-    if (s_wb.mtr_dirty && (s_wb.rig.is_tx || s_wb.rig.tx_hold || s_wb.smeter_sent_on) &&
-        (now_ms - s_wb.last_mtr_push_ms) >= MTR_PUSH_MS) {
-        push_meter_json(now_ms);
+    if (s->mtr_dirty && (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on) &&
+        (now_ms - s->last_mtr_push_ms) >= MTR_PUSH_MS) {
+        push_meter_json(s, now_ms);
+        if (s->ws_fd < 0) return;
     }
-    ws_tx_flush(now_ms);
+    ws_tx_flush(s, now_ms);
 }
 
 static bool parse_host_port(const char *arg, char *host, size_t host_sz, uint16_t *port)
@@ -2051,10 +2085,13 @@ int main(int argc, char **argv)
     snprintf(s_wb.cfg_file_path, sizeof(s_wb.cfg_file_path), "buttons.json");
     snprintf(s_wb.mox_off_cmd, sizeof(s_wb.mox_off_cmd), "EX0450;EX0740;EX1060;MX0;");
     s_wb.listen_fd = -1;
-    s_wb.ws_fd = -1;
-    s_wb.rl_tcp_fd = -1;
-    s_wb.rl_udp_fd = -1;
     for (int i = 0; i < MAX_HTTP_CLIENTS; i++) s_wb.http[i].fd = -1;
+    for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+        s_wb.sess[i].id = i + 1;
+        s_wb.sess[i].ws_fd = -1;
+        s_wb.sess[i].rl_tcp_fd = -1;
+        s_wb.sess[i].rl_udp_fd = -1;
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-?") == 0) {
@@ -2099,32 +2136,37 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("[WEB] ft991a_web listening on http://%s:%u (server=%s:%u, cfg=http://%s:%u -> %s)\n",
+    printf("[WEB] ft991a_web listening on http://%s:%u (server=%s:%u, max_sessions=%d, cfg=http://%s:%u -> %s)\n",
            s_wb.listen_ip, (unsigned)s_wb.listen_port,
-           s_wb.srv_host, (unsigned)s_wb.srv_port,
+           s_wb.srv_host, (unsigned)s_wb.srv_port, MAX_WS_SESSIONS,
            s_wb.cfg_http_host, (unsigned)s_wb.cfg_http_port, s_wb.cfg_file_path);
     fflush(stdout);
 
     while (!s_quit) {
-        struct pollfd pfds[MAX_HTTP_CLIENTS + 4];
+        struct pollfd pfds[MAX_HTTP_CLIENTS + 1 + MAX_WS_SESSIONS * 3];
         int nfds = 0;
+        bool any_ws = false;
         pfds[nfds++] = (struct pollfd){ s_wb.listen_fd, POLLIN, 0 };
         for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
             if (s_wb.http[i].fd >= 0) pfds[nfds++] = (struct pollfd){ s_wb.http[i].fd, POLLIN, 0 };
         }
-        if (s_wb.ws_fd >= 0) {
-            short ev = (short)(POLLIN | (s_wb.ws_tx_len > 0U ? POLLOUT : 0));
-            pfds[nfds++] = (struct pollfd){ s_wb.ws_fd, ev, 0 };
-        }
-        if (s_wb.rl_tcp_fd >= 0) {
-            short ev = s_wb.rl_connecting ? POLLOUT : POLLIN;
-            pfds[nfds++] = (struct pollfd){ s_wb.rl_tcp_fd, ev, 0 };
-        }
-        if (s_wb.rl_udp_fd >= 0) {
-            pfds[nfds++] = (struct pollfd){ s_wb.rl_udp_fd, POLLIN, 0 };
+        for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+            wb_sess_t *s = &s_wb.sess[i];
+            if (s->ws_fd >= 0) {
+                any_ws = true;
+                short ev = (short)(POLLIN | (s->ws_tx_len > 0U ? POLLOUT : 0));
+                pfds[nfds++] = (struct pollfd){ s->ws_fd, ev, 0 };
+            }
+            if (s->rl_tcp_fd >= 0) {
+                short ev = s->rl_connecting ? POLLOUT : POLLIN;
+                pfds[nfds++] = (struct pollfd){ s->rl_tcp_fd, ev, 0 };
+            }
+            if (s->rl_udp_fd >= 0) {
+                pfds[nfds++] = (struct pollfd){ s->rl_udp_fd, POLLIN, 0 };
+            }
         }
 
-        int tmo_ms = (s_wb.ws_fd >= 0) ? 20 : 500;
+        int tmo_ms = any_ws ? 20 : 500;
         (void)poll(pfds, (nfds_t)nfds, tmo_ms);
         uint32_t now_ms = now_ms_mono();
 
@@ -2147,19 +2189,28 @@ int main(int argc, char **argv)
         }
 
         poll_http_clients(now_ms);
-        ws_poll_rx(now_ms);
-        rl_poll_tcp(now_ms);
-        rl_poll_udp(now_ms);
-        bridge_tick(now_ms);
+        for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+            wb_sess_t *s = &s_wb.sess[i];
+            if (s->ws_fd < 0) continue;
+            ws_poll_rx(s, now_ms);
+            if (s->ws_fd < 0) continue;
+            rl_poll_tcp(s, now_ms);
+            if (s->ws_fd < 0) continue;
+            rl_poll_udp(s, now_ms);
+            if (s->ws_fd < 0) continue;
+            bridge_tick(s, now_ms);
+        }
     }
 
     printf("\n[WEB] Shutting down...\n");
     fflush(stdout);
-    ws_drop_session(now_ms_mono(), true);
+    uint32_t shut_ms = now_ms_mono();
+    for (int i = 0; i < MAX_WS_SESSIONS; i++) {
+        ws_drop_session(&s_wb.sess[i], shut_ms, true);
+    }
     for (int i = 0; i < MAX_HTTP_CLIENTS; i++) {
         if (s_wb.http[i].fd >= 0) close(s_wb.http[i].fd);
     }
     if (s_wb.listen_fd >= 0) close(s_wb.listen_fd);
-    free(s_wb.ws_tx);
     return 0;
 }
