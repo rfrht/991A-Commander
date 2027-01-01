@@ -57,6 +57,7 @@ static bool s_last_sdr_present = false;
 static uint32_t s_last_sdr_probe_ms = 0;
 static uint32_t s_last_audio_retry_ms = 0;
 static bool s_audio_inited = false;
+static bool s_log_cat = false;
 
 static void on_sig_quit(int sig)
 {
@@ -250,13 +251,17 @@ static int serial_transport_tx(const char *data, size_t len, void *user_ctx)
 static void on_ui_btn_cat_tx(const char *cat_cmd)
 {
     if (btn_store_get_cfg()->remote.role == REMOTE_ROLE_CLIENT) {
-        printf("[REMOTE CAT TX] %s\n", cat_cmd);
-        fflush(stdout);
+        if (s_log_cat) {
+            printf("[REMOTE CAT TX] %s\n", cat_cmd);
+            fflush(stdout);
+        }
         remote_link_send_cat(cat_cmd, strlen(cat_cmd));
         return;
     }
-    printf("[CAT TX 38400] %s\n", cat_cmd);
-    fflush(stdout);
+    if (s_log_cat) {
+        printf("[CAT TX 38400] %s\n", cat_cmd);
+        fflush(stdout);
+    }
     cat_engine_send_cmd(cat_cmd);
 }
 #endif
@@ -366,13 +371,17 @@ static void on_sc60_phone_toggle(void)
             snprintf(full_cmd, sizeof(full_cmd), "%s;TX;", cmd);
         }
         if (cfg->remote.role == REMOTE_ROLE_CLIENT) {
-            printf("[SC60 REMOTE MOX CAT TX] %s\n", full_cmd);
-            fflush(stdout);
+            if (s_log_cat) {
+                printf("[SC60 REMOTE MOX CAT TX] %s\n", full_cmd);
+                fflush(stdout);
+            }
             remote_link_send_cat(full_cmd, strlen(full_cmd));
             return;
         }
-        printf("[SC60 MOX CAT TX] %s\n", full_cmd);
-        fflush(stdout);
+        if (s_log_cat) {
+            printf("[SC60 MOX CAT TX] %s\n", full_cmd);
+            fflush(stdout);
+        }
         cat_engine_send_cmd(full_cmd);
     }
 }
@@ -413,8 +422,10 @@ static void on_sim_remote_scope_hw(bool active, uint32_t if_hz, uint32_t sample_
 static void on_sim_remote_cat_rx(const char *cat_cmd, void *user_ctx)
 {
     (void)user_ctx;
-    printf("[REMOTE CAT RX] %s\n", cat_cmd);
-    fflush(stdout);
+    if (s_log_cat) {
+        printf("[REMOTE CAT RX] %s\n", cat_cmd);
+        fflush(stdout);
+    }
     cat_engine_send_cmd(cat_cmd);
 }
 
@@ -531,6 +542,7 @@ static void print_cli_usage(const char *prog)
         "  --server              Run headless CLI shack server (no SDL/LVGL GUI, role=SERVER)\n"
         "  --amp-serial <DEV>    Use SmartLinear amp via USB serial @ 115200 8N1 (e.g. /dev/ttyAMP0)\n"
         "  --amp-ws <IP>         Use SmartLinear amp via WebSocket (ws://<IP>/ws, safe timings)\n"
+        "  --log-cat             Enable verbose CAT command logging (default: off)\n"
         "  -h, --help, -?        Show this help message and exit\n"
         "\n"
         "Notes:\n"
@@ -565,6 +577,8 @@ int main(int argc, char **argv)
             return 0;
         } else if (strcmp(argv[i], "--server") == 0) {
             s_headless = true;
+        } else if (strcmp(argv[i], "--log-cat") == 0) {
+            s_log_cat = true;
         } else if (strcmp(argv[i], "--amp-serial") == 0) {
             if ((i + 1) >= argc || argv[i + 1][0] == '\0') {
                 fprintf(stderr, "Error: --amp-serial requires a device path (try --help)\n");
@@ -619,12 +633,13 @@ int main(int argc, char **argv)
     if (s_headless) {
         panel_cfg_t *cfg = btn_store_get_cfg();
         cfg->remote.role = REMOTE_ROLE_SERVER;
-        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, port=%u, amp=%s:%s)\n",
+        printf("[SERVER] Headless CLI mode active (no GUI, role=SERVER, port=%u, amp=%s:%s%s)\n",
                (unsigned)(cfg->remote.port ? cfg->remote.port : REMOTE_DEFAULT_PORT),
                !cfg->amp.enabled ? "off" :
                (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? "serial" : "ws"),
                !cfg->amp.enabled ? "-" :
-               (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? cfg->amp.serial_dev : cfg->amp.ip));
+               (cfg->amp.transport == AMP_TRANSPORT_SERIAL ? cfg->amp.serial_dev : cfg->amp.ip),
+               s_log_cat ? ", cat_log=on" : "");
         fflush(stdout);
     }
 #ifndef HEADLESS_ONLY
