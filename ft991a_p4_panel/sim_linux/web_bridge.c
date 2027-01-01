@@ -344,6 +344,7 @@ typedef struct {
     uint32_t elapsed_sec;
     bool     tx_hold;
     uint32_t tx_hold_until_ms;
+    uint32_t tx_owner_sid;
 } rig_mir_t;
 
 typedef struct {
@@ -912,6 +913,7 @@ static void rl_handle_tcp_frame(uint8_t type, const uint8_t *pl, uint16_t plen, 
         memcpy(s_wb.rig.op_mode_str, pl + 48, 11); s_wb.rig.op_mode_str[11] = '\0';
         memcpy(s_wb.rig.mem_name, pl + 60, 15);    s_wb.rig.mem_name[15] = '\0';
         s_wb.rig.vox_on = (pl[78] & 1U) != 0U;
+        s_wb.rig.tx_owner_sid = new_on ? wire_rd_u32(pl + 80) : 0U;
 
         rig_update_trx_sm(now_ms);
         s_wb.st_dirty = true;
@@ -1225,6 +1227,18 @@ static void send_cfg_to_ws(uint32_t now_ms)
 }
 
 /* --- Push JSON snapshots to browser --- */
+static bool wb_other_owns_tx(void)
+{
+    return (s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid != s_wb.rl_sid);
+}
+
+static bool wb_browser_owns_tx(void)
+{
+    if (wb_other_owns_tx()) return false;
+    return s_wb.ws_tx_keyed ||
+           (s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid == s_wb.rl_sid);
+}
+
 static void push_state_json(uint32_t now_ms)
 {
     if (s_wb.ws_fd < 0) return;
@@ -1235,12 +1249,14 @@ static void push_state_json(uint32_t now_ms)
 
     bool amp_stby_ok = s_wb.amp.ws_conn && (s_wb.amp.fault_type == 0U) &&
                        (s_wb.amp.state == RL_AMP_STANDBY || s_wb.amp.state == RL_AMP_QUIESCENT);
+    uint8_t tx_own = wb_other_owns_tx() ? 2U
+                   : ((s_wb.rig.tx_owner_sid != 0U && s_wb.rig.tx_owner_sid == s_wb.rl_sid) ? 1U : 0U);
 
     char msg[768];
     int n = snprintf(msg, sizeof(msg),
         "{\"t\":\"st\",\"rl\":%u,\"on\":%u,\"hz\":%lu,\"md\":\"%s\",\"op\":\"%s\","
         "\"mm\":%u,\"mc\":%u,\"mn\":\"%s\",\"sh\":%u,\"rv\":%u,\"cl\":%u,\"co\":%d,"
-        "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"vx\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
+        "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"vx\":%u,\"to\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
         "\"da\":%u,\"db\":%d,\"di\":%d,\"dc\":%u,\"dt\":%u,\"dr\":%u,"
         "\"sw\":%u,\"sv\":%u,\"au\":%u,\"ab\":%u,\"am\":\"%s\",\"rtt\":%u,\"sm\":%u,"
         "\"a\":{\"s\":%u,\"w\":%u,\"fl\":%u,\"df\":%u,\"p\":%u,\"t\":%d,\"f\":%u,"
@@ -1251,7 +1267,7 @@ static void push_state_json(uint32_t now_ms)
         s_wb.rig.is_mem_mode ? 1U : 0U, (unsigned)s_wb.rig.mem_ch, mn_esc,
         (unsigned)s_wb.rig.rpt_shift, s_wb.rig.rev_active ? 1U : 0U,
         s_wb.rig.clar_rx_on ? 1U : 0U, (int)s_wb.rig.clar_offset_hz,
-        s_wb.rig.is_tx ? 1U : 0U, s_wb.rig.is_busy ? 1U : 0U, s_wb.rig.macro_busy ? 1U : 0U, s_wb.rig.vox_on ? 1U : 0U,
+        s_wb.rig.is_tx ? 1U : 0U, s_wb.rig.is_busy ? 1U : 0U, s_wb.rig.macro_busy ? 1U : 0U, s_wb.rig.vox_on ? 1U : 0U, (unsigned)tx_own,
         (unsigned)s_wb.rig.trx_state, (unsigned long)s_wb.rig.elapsed_sec,
         s_wb.rig.tx_hold ? 1U : 0U,
         s_wb.rig.dvs_active ? 1U : 0U, (int)s_wb.rig.dvs_bank, (int)s_wb.rig.dvs_btn,
@@ -1317,7 +1333,7 @@ static void emergency_stop_tx(void)
 static void ws_drop_session(uint32_t now_ms, bool disarm)
 {
     (void)now_ms;
-    if (disarm && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
+    if (disarm && wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
         printf("[WEB] Browser dropped during TX -> disarming rig\n");
         fflush(stdout);
         emergency_stop_tx();
@@ -1462,6 +1478,9 @@ static void ws_handle_text(const char *txt, uint32_t now_ms)
 static void ws_handle_binary(const uint8_t *pl, size_t plen)
 {
     if (!s_wb.rl_connected || !s_wb.want_audio || s_wb.rl_codec == RL_CODEC_NONE || plen < 2U) {
+        return;
+    }
+    if (wb_other_owns_tx()) {
         return;
     }
     bool tx_allowed = s_wb.ws_mic_keyed || s_wb.rig.vox_on ||
@@ -1719,7 +1738,7 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
         "Sec-WebSocket-Accept: %s\r\n\r\n",
         accept_b64);
 
-    if (s_wb.ws_fd >= 0 && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
+    if (s_wb.ws_fd >= 0 && wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed)) {
         http_send_all(hc->fd, resp, (size_t)rlen);
         ws_send_close_immediate(hc->fd, 4002U, "TX active on another session");
         close(hc->fd); hc->fd = -1; hc->rx_len = 0U;
@@ -1882,7 +1901,7 @@ static void bridge_tick(uint32_t now_ms)
 {
     if (s_wb.ws_fd < 0) return;
 
-    bool tx_active = (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed);
+    bool tx_active = wb_browser_owns_tx() && (s_wb.rig.is_tx || s_wb.rig.dvs_active || s_wb.ws_tx_keyed);
     uint32_t ws_tmo = tx_active ? WS_TX_HB_TIMEOUT_MS : WS_RX_HB_TIMEOUT_MS;
     if ((now_ms - s_wb.ws_last_rx_ms) >= ws_tmo) {
         printf("[WEB] Browser heartbeat timeout (>%ums, %s) -> closing session\n",
