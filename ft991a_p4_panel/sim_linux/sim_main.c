@@ -6,7 +6,9 @@
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <termios.h>
 #include <ifaddrs.h>
@@ -34,10 +36,15 @@
 #include "amp_client.h"
 #include "remote_link.h"
 
-#define SIM_JSON_PATH "buttons.json"
-#define SIM_HTTP_PORT 8080
+#define SIM_JSON_PATH       "buttons.json"
+#define SIM_HTTP_PORT       8080
+#define SIM_SERIAL_RETRY_MS 2000U
 
 static int s_serial_fd = -1;
+static const char *s_serial_dev = NULL;
+static uint32_t s_serial_last_try_ms = 0;
+static bool s_serial_err_logged = false;
+static bool s_serial_tx_fault = false;
 #ifdef HEADLESS_ONLY
 static bool s_headless = true;
 #else
@@ -96,18 +103,18 @@ static void get_lan_ipv4_url(char *out, size_t out_sz, uint16_t port)
     }
 }
 
-static int open_serial_38400(const char *dev)
+static int open_serial_38400(const char *dev, bool log_err)
 {
     int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
-        perror("open serial");
+        if (log_err) perror("open serial");
         return -1;
     }
 
     struct termios tty;
     memset(&tty, 0, sizeof(tty));
     if (tcgetattr(fd, &tty) != 0) {
-        perror("tcgetattr");
+        if (log_err) perror("tcgetattr");
         close(fd);
         return -1;
     }
@@ -115,16 +122,17 @@ static int open_serial_38400(const char *dev)
     cfsetospeed(&tty, B38400);
     cfsetispeed(&tty, B38400);
 
-    tty.c_cflag = (tty.c_cflag & ~CSIZE) | CS8 | CLOCAL | CREAD;
-    tty.c_cflag &= ~(PARENB | PARODD | CSTOPB | CRTSCTS);
+    tty.c_cflag = (tty.c_cflag & ~(CSIZE | PARENB | PARODD | CSTOPB | CRTSCTS | HUPCL))
+                  | CS8 | CLOCAL | CREAD;
     tty.c_iflag = 0;
     tty.c_lflag = 0;
     tty.c_oflag = 0;
-    tty.c_cc[VMIN]  = 0;
+    /* VMIN=1 with O_NONBLOCK ensures empty-buffer read() returns EAGAIN, not 0 */
+    tty.c_cc[VMIN]  = 1;
     tty.c_cc[VTIME] = 0;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) {
-        perror("tcsetattr");
+        if (log_err) perror("tcsetattr");
         close(fd);
         return -1;
     }
@@ -133,11 +141,108 @@ static int open_serial_38400(const char *dev)
     return fd;
 }
 
+static void close_radio_serial(uint32_t now_ms, const char *reason)
+{
+    if (s_serial_fd >= 0) {
+        close(s_serial_fd);
+        s_serial_fd = -1;
+    }
+    s_serial_last_try_ms = now_ms;
+    s_serial_err_logged = false;
+    s_serial_tx_fault = false;
+    cat_engine_set_polling(false, 125);
+    if (s_serial_dev && reason) {
+        printf("[CAT SER] Disconnected from %s (%s) - retrying every 2s\n",
+               s_serial_dev, reason);
+        fflush(stdout);
+    }
+}
+
+static void try_open_radio_serial(uint32_t now_ms)
+{
+    if (!s_serial_dev || s_serial_fd >= 0) return;
+    s_serial_last_try_ms = now_ms;
+    int fd = open_serial_38400(s_serial_dev, !s_serial_err_logged);
+    if (fd < 0) {
+        if (!s_serial_err_logged) {
+            s_serial_err_logged = true;
+            printf("[CAT SER] Waiting for %s (retrying every 2s)...\n", s_serial_dev);
+            fflush(stdout);
+        }
+        return;
+    }
+    s_serial_fd = fd;
+    s_serial_err_logged = false;
+    s_serial_tx_fault = false;
+    cat_engine_set_polling(true, 125);
+    printf("Connected to serial port %s @ 38400 8N1\n", s_serial_dev);
+    fflush(stdout);
+}
+
+static void poll_radio_serial(uint32_t now_ms)
+{
+    if (!s_serial_dev) return;
+    if (s_serial_fd < 0) {
+        if ((now_ms - s_serial_last_try_ms) >= SIM_SERIAL_RETRY_MS) {
+            try_open_radio_serial(now_ms);
+        }
+        return;
+    }
+    if (s_serial_tx_fault) {
+        close_radio_serial(now_ms, "write error");
+        return;
+    }
+
+    struct pollfd pfd;
+    pfd.fd = s_serial_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr < 0) {
+        if (errno == EINTR) return;
+        close_radio_serial(now_ms, "poll error");
+        return;
+    }
+    if (pr == 0) return;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+        close_radio_serial(now_ms, "port hangup");
+        return;
+    }
+    if (!(pfd.revents & POLLIN)) return;
+
+    uint8_t rx_buf[128];
+    for (int iter = 0; iter < 8 && s_serial_fd >= 0; iter++) {
+        ssize_t n = read(s_serial_fd, rx_buf, sizeof(rx_buf));
+        if (n > 0) {
+            cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
+        } else if (n == 0) {
+            pfd.fd = s_serial_fd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                close_radio_serial(now_ms, "port hangup");
+                return;
+            }
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            close_radio_serial(now_ms, "read error");
+            return;
+        }
+    }
+}
+
 static int serial_transport_tx(const char *data, size_t len, void *user_ctx)
 {
     int fd = *(int *)user_ctx;
     if (fd < 0) return 0;
     ssize_t n = write(fd, data, len);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        s_serial_tx_fault = true;
+    }
     return (n == (ssize_t)len) ? 0 : -1;
 }
 
@@ -483,12 +588,7 @@ int main(int argc, char **argv)
     signal(SIGINT,  on_sig_quit);
     signal(SIGTERM, on_sig_quit);
 
-    if (serial_dev) {
-        s_serial_fd = open_serial_38400(serial_dev);
-        if (s_serial_fd >= 0) {
-            printf("Connected to serial port %s @ 38400 8N1\n", serial_dev);
-        }
-    }
+    s_serial_dev = serial_dev;
 
     btn_store_init_defaults();
     if (!panel_json_load_file(SIM_JSON_PATH)) {
@@ -553,7 +653,10 @@ int main(int argc, char **argv)
     cat_engine_set_remote_ctrl_cb(on_sim_cat_remote_ctrl, NULL);
     cat_engine_set_remote_cat_tx_cb(on_sim_cat_remote_tx, NULL);
     cat_engine_set_rx_frame_cb(on_sim_cat_rx_frame, NULL);
-    cat_engine_set_polling(s_serial_fd >= 0, 125);
+    cat_engine_set_polling(false, 125);
+    if (s_serial_dev) {
+        try_open_radio_serial(sim_now_ms());
+    }
     sim_amp_ws_init();
     sim_amp_serial_init();
     amp_client_init(sim_amp_ws_send_bin, NULL, on_amp_cat_tx, NULL);
@@ -608,13 +711,7 @@ int main(int argc, char **argv)
 
         uint32_t now_ms = sim_now_ms();
 
-        if (s_serial_fd >= 0) {
-            uint8_t rx_buf[128];
-            ssize_t n = read(s_serial_fd, rx_buf, sizeof(rx_buf));
-            if (n > 0) {
-                cat_engine_rx_bytes(rx_buf, (size_t)n, now_ms);
-            }
-        }
+        poll_radio_serial(now_ms);
 
         sim_amp_ws_poll(now_ms);
         sim_amp_serial_poll(now_ms);
