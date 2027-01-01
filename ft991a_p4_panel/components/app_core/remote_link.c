@@ -308,6 +308,8 @@ static struct {
     uint32_t           tx_audio_last_udp_ms;
     bool               tx_audio_owner_by_cat;
     int                last_opus_dec_slot;
+    volatile bool      srv_tx_bridge_on;
+    int                srv_tx_bridge_owner;
     bool               srv_prev_tx;
     uint32_t           next_session_seed;
     uint16_t           srv_wan_stage_pos;
@@ -382,6 +384,7 @@ static RL_EXT_BSS scope_spectrum_t     s_srv_scope_snap;
 static RL_EXT_BSS remote_scope_frame_t s_cli_scope_frame;
 static RL_EXT_BSS int16_t              s_aud_ring[RL_AUDIO_RING_SMPS];
 static RL_EXT_BSS int16_t              s_audio_out48_tmp[RL_WAN_FRAME_SMPS * 3U * 2U];
+static RL_EXT_BSS uint8_t              s_bridge_pcm_tmp[RL_WAN_FRAME_SMPS * 2U];
 static RL_EXT_BSS uint8_t              s_scope_levels_tmp[SCOPE_DISP_W];
 static RL_EXT_BSS uint8_t              s_scope_valid_tmp[SCOPE_DISP_W];
 static RL_EXT_BSS uint8_t              s_scope_pl_tmp[12U + SCOPE_DISP_W];
@@ -491,6 +494,8 @@ static void update_rig_online(bool online)
         s_rl.cli_tx_gate_open = false;
         s_rl.tx_audio_owner_slot = -1;
         s_rl.tx_audio_owner_by_cat = false;
+        s_rl.srv_tx_bridge_on = false;
+        s_rl.srv_tx_bridge_owner = -1;
     }
     audio_ring_reset();
     audio_bridge_reset();
@@ -667,6 +672,7 @@ static void drop_client_session(void);
 static void drop_server_client(int slot, bool allow_disarm);
 static void srv_broadcast_amp_state_tcp(const amp_status_t *st, uint32_t now_ms);
 static void srv_broadcast_rig_state_now(uint32_t now_ms);
+static void srv_update_tx_bridge_state(const cat_rig_state_t *rig);
 
 static bool tcp_send_raw(int fd, uint16_t *seq, uint8_t type, const uint8_t *pl, uint16_t plen)
 {
@@ -852,6 +858,8 @@ static void srv_init_slots(void)
     s_rl.tx_audio_last_udp_ms  = 0;
     s_rl.tx_audio_owner_by_cat = false;
     s_rl.last_opus_dec_slot    = -1;
+    s_rl.srv_tx_bridge_on      = false;
+    s_rl.srv_tx_bridge_owner   = -1;
     s_rl.srv_prev_tx           = false;
     s_rl.srv_wan_stage_pos     = 0U;
     s_rl.srv_am_active         = false;
@@ -1029,6 +1037,7 @@ static void drop_server_client(int slot, bool allow_disarm)
 
     srv_sync_shared_modes();
     srv_refresh_status();
+    srv_update_tx_bridge_state(cat_engine_get_state());
     if (s_rl.srv_audio_cnt == 0) {
         audio_ring_reset();
         s_rl.last_audio_rx_ms = 0;
@@ -1074,6 +1083,8 @@ static void drop_all_server_clients(bool allow_disarm)
     s_rl.tx_audio_last_udp_ms  = 0;
     s_rl.tx_audio_owner_by_cat = false;
     s_rl.last_opus_dec_slot    = -1;
+    s_rl.srv_tx_bridge_on      = false;
+    s_rl.srv_tx_bridge_owner   = -1;
     s_rl.srv_prev_tx           = false;
     s_rl.last_audio_rx_ms      = 0;
     audio_ring_reset();
@@ -1486,7 +1497,7 @@ void remote_link_audio_in_48k_stereo(const int16_t *pcm, size_t frames)
     if (!s_rl.inited || !s_rl.rig_online || s_rl.cfg.no_audio || !pcm || frames == 0U) return;
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
-        if (s_rl.srv_audio_cnt <= 0) return;
+        if (s_rl.srv_audio_cnt <= 0 || s_rl.srv_tx_bridge_on) return;
     } else if (s_rl.cfg.role == REMOTE_ROLE_CLIENT) {
         if (!s_rl.st.connected || s_rl.st.codec == REMOTE_CODEC_NONE || !s_rl.cli_tx_gate_open) return;
     } else {
@@ -1540,9 +1551,203 @@ static void push_decoded_16k_mono_to_bridge(const int16_t *mono, size_t n_smps)
     }
 }
 
+static bool srv_has_other_audio_listener(int owner_slot)
+{
+    if (owner_slot < 0 || owner_slot >= RL_MAX_SRV_CLIENTS) return false;
+    for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+        if (i == owner_slot) continue;
+        const rl_srv_client_t *c = &s_rl.srv[i];
+        if (c->tcp_fd >= 0 && c->welcomed && c->has_audio && c->peer_udp_valid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool srv_compute_tx_bridge_active(const cat_rig_state_t *rig)
+{
+    if (s_rl.cfg.role != REMOTE_ROLE_SERVER || !s_rl.rig_online || s_rl.cfg.no_audio) {
+        return false;
+    }
+    if (!rig || !rig->is_tx || rig->dvs_in_tx) {
+        return false;
+    }
+    int owner = s_rl.tx_audio_owner_slot;
+    if (owner < 0 || owner >= RL_MAX_SRV_CLIENTS) {
+        return false;
+    }
+    const rl_srv_client_t *oc = &s_rl.srv[owner];
+    if (oc->tcp_fd < 0 || !oc->welcomed || !oc->has_audio) {
+        return false;
+    }
+    return srv_has_other_audio_listener(owner);
+}
+
+static void srv_drain_aud_ring(void)
+{
+    RL_LOCK(s_rl.aud_lock);
+    s_rl.aud_rd    = s_rl.aud_wr;
+    s_rl.decim_acc = 0;
+    s_rl.decim_cnt = 0;
+    RL_UNLOCK(s_rl.aud_lock);
+}
+
+static void srv_reset_tx_bridge_encoders(void)
+{
+    s_rl.srv_wan_stage_pos = 0U;
+    s_rl.ima_enc.pred      = 0;
+    s_rl.ima_enc.idx       = 0;
+#if defined(HAVE_OPUS)
+    if (s_rl.opus_enc) {
+        (void)opus_encoder_ctl(s_rl.opus_enc, OPUS_RESET_STATE);
+    }
+#endif
+}
+
+static void srv_update_tx_bridge_state(const cat_rig_state_t *rig)
+{
+    bool active = srv_compute_tx_bridge_active(rig);
+    int  owner  = active ? s_rl.tx_audio_owner_slot : -1;
+    if (active != s_rl.srv_tx_bridge_on || owner != s_rl.srv_tx_bridge_owner) {
+        s_rl.srv_tx_bridge_on    = active;
+        s_rl.srv_tx_bridge_owner = owner;
+        srv_drain_aud_ring();
+        srv_reset_tx_bridge_encoders();
+    }
+}
+
+static void srv_fanout_raw_excl(int exclude_slot, remote_codec_t target_codec,
+                                uint8_t udp_type, const uint8_t *pl, uint16_t plen)
+{
+    if (!pl || plen == 0U) return;
+    for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+        if (i == exclude_slot) continue;
+        rl_srv_client_t *c = &s_rl.srv[i];
+        if (c->tcp_fd >= 0 && c->welcomed && c->has_audio && c->peer_udp_valid &&
+            c->codec == target_codec) {
+            udp_send_slot(c, udp_type, pl, plen);
+        }
+    }
+}
+
+static void srv_encode_and_fanout_wan_excl(int exclude_slot, const int16_t *pcm320,
+                                           bool want_opus, bool want_adpcm)
+{
+#if defined(HAVE_OPUS)
+    if (want_opus && s_rl.opus_enc) {
+        uint8_t enc_buf[256];
+        int n = opus_encode(s_rl.opus_enc, pcm320, (int)RL_WAN_FRAME_SMPS,
+                            enc_buf, (opus_int32)sizeof(enc_buf));
+        if (n > 0 && n <= (int)sizeof(enc_buf)) {
+            srv_fanout_raw_excl(exclude_slot, REMOTE_CODEC_OPUS,
+                                RL_UDP_AUDIO_OPUS, enc_buf, (uint16_t)n);
+        }
+    }
+#else
+    (void)want_opus;
+#endif
+    if (want_adpcm) {
+        uint8_t adpcm_buf[4U + RL_WAN_FRAME_SMPS / 2U];
+        size_t n = ima_encode_block(&s_rl.ima_enc, pcm320, RL_WAN_FRAME_SMPS, adpcm_buf);
+        srv_fanout_raw_excl(exclude_slot, REMOTE_CODEC_ADPCM,
+                            RL_UDP_AUDIO_ADPCM, adpcm_buf, (uint16_t)n);
+    }
+}
+
+static void srv_stage_and_fanout_wan_excl(int exclude_slot, const int16_t *pcm,
+                                          size_t n_smps, bool want_opus, bool want_adpcm)
+{
+    if (!pcm || n_smps == 0U || (!want_opus && !want_adpcm)) return;
+    if (n_smps == RL_WAN_FRAME_SMPS && s_rl.srv_wan_stage_pos == 0U) {
+        srv_encode_and_fanout_wan_excl(exclude_slot, pcm, want_opus, want_adpcm);
+        return;
+    }
+    size_t off = 0U;
+    while (off < n_smps) {
+        size_t space = RL_WAN_FRAME_SMPS - s_rl.srv_wan_stage_pos;
+        size_t take  = ((n_smps - off) < space) ? (n_smps - off) : space;
+        memcpy(s_rl.srv_wan_stage + s_rl.srv_wan_stage_pos, pcm + off, take * sizeof(int16_t));
+        s_rl.srv_wan_stage_pos = (uint16_t)(s_rl.srv_wan_stage_pos + take);
+        off += take;
+        if (s_rl.srv_wan_stage_pos >= RL_WAN_FRAME_SMPS) {
+            s_rl.srv_wan_stage_pos = 0U;
+            srv_encode_and_fanout_wan_excl(exclude_slot, s_rl.srv_wan_stage,
+                                           want_opus, want_adpcm);
+        }
+    }
+}
+
+static void srv_bridge_tx_audio_to_listeners(int owner_slot, uint8_t in_type,
+                                             const uint8_t *raw_pl, uint16_t raw_plen,
+                                             const int16_t *dec_mono, size_t n_dec)
+{
+    bool want_pcm   = false;
+    bool want_opus  = false;
+    bool want_adpcm = false;
+    for (int i = 0; i < RL_MAX_SRV_CLIENTS; i++) {
+        if (i == owner_slot) continue;
+        const rl_srv_client_t *c = &s_rl.srv[i];
+        if (c->tcp_fd < 0 || !c->welcomed || !c->has_audio || !c->peer_udp_valid) continue;
+        if (c->codec == REMOTE_CODEC_PCM16)      want_pcm   = true;
+        else if (c->codec == REMOTE_CODEC_OPUS)  want_opus  = true;
+        else if (c->codec == REMOTE_CODEC_ADPCM) want_adpcm = true;
+    }
+    if (!want_pcm && !want_opus && !want_adpcm) return;
+
+    if (in_type == RL_UDP_AUDIO_PCM16) {
+        if (want_pcm) {
+            srv_fanout_raw_excl(owner_slot, REMOTE_CODEC_PCM16,
+                                RL_UDP_AUDIO_PCM16, raw_pl, raw_plen);
+        }
+        if ((want_opus || want_adpcm) && n_dec > 0U && n_dec <= RL_WAN_FRAME_SMPS) {
+            srv_stage_and_fanout_wan_excl(owner_slot, dec_mono, n_dec, want_opus, want_adpcm);
+        }
+    } else if (in_type == RL_UDP_AUDIO_OPUS) {
+        if (want_opus) {
+            srv_fanout_raw_excl(owner_slot, REMOTE_CODEC_OPUS,
+                                RL_UDP_AUDIO_OPUS, raw_pl, raw_plen);
+        }
+        if (n_dec > 0U && n_dec <= RL_WAN_FRAME_SMPS) {
+            if (want_pcm) {
+                for (size_t i = 0; i < n_dec; i++) {
+                    wire_wr_u16(s_bridge_pcm_tmp + i * 2U, (uint16_t)dec_mono[i]);
+                }
+                srv_fanout_raw_excl(owner_slot, REMOTE_CODEC_PCM16,
+                                    RL_UDP_AUDIO_PCM16, s_bridge_pcm_tmp,
+                                    (uint16_t)(n_dec * 2U));
+            }
+            if (want_adpcm) {
+                srv_stage_and_fanout_wan_excl(owner_slot, dec_mono, n_dec, false, true);
+            }
+        }
+    } else if (in_type == RL_UDP_AUDIO_ADPCM) {
+        if (want_adpcm) {
+            srv_fanout_raw_excl(owner_slot, REMOTE_CODEC_ADPCM,
+                                RL_UDP_AUDIO_ADPCM, raw_pl, raw_plen);
+        }
+        if (n_dec > 0U && n_dec <= RL_WAN_FRAME_SMPS) {
+            if (want_pcm) {
+                for (size_t i = 0; i < n_dec; i++) {
+                    wire_wr_u16(s_bridge_pcm_tmp + i * 2U, (uint16_t)dec_mono[i]);
+                }
+                srv_fanout_raw_excl(owner_slot, REMOTE_CODEC_PCM16,
+                                    RL_UDP_AUDIO_PCM16, s_bridge_pcm_tmp,
+                                    (uint16_t)(n_dec * 2U));
+            }
+            if (want_opus) {
+                srv_stage_and_fanout_wan_excl(owner_slot, dec_mono, n_dec, true, false);
+            }
+        }
+    }
+}
+
 static void pump_server_outgoing_audio(void)
 {
     if (s_rl.srv_audio_cnt <= 0) return;
+    if (s_rl.srv_tx_bridge_on) {
+        srv_drain_aud_ring();
+        return;
+    }
 
     bool want_pcm   = false;
     bool want_opus  = false;
@@ -2207,8 +2412,8 @@ static void rl_update_audio_jitter(float expected_ms, uint32_t now_ms)
     s_rl.last_audio_rx_ms = now_ms;
 }
 
-static void handle_audio_udp_rx(uint8_t type, const uint8_t *pl, uint16_t plen,
-                                uint16_t missed, uint32_t now_ms)
+static size_t handle_audio_udp_rx(uint8_t type, const uint8_t *pl, uint16_t plen,
+                                  uint16_t missed, uint32_t now_ms)
 {
     (void)missed;
     int16_t *mono = s_rl.audio_mono_tmp;
@@ -2243,6 +2448,7 @@ static void handle_audio_udp_rx(uint8_t type, const uint8_t *pl, uint16_t plen,
         rl_update_audio_jitter(expected_ms, now_ms);
         push_decoded_16k_mono_to_bridge(mono, n_dec);
     }
+    return n_dec;
 }
 
 static void poll_udp_rx(uint32_t now_ms)
@@ -2301,6 +2507,7 @@ static void poll_udp_rx(uint32_t now_ms)
                     s_rl.tx_audio_last_udp_ms  = now_ms;
                     s_rl.tx_audio_owner_by_cat = false;
                     srv_broadcast_rig_state_now(now_ms);
+                    if (c->tcp_fd < 0) continue;
                 } else if (s_rl.tx_audio_owner_slot != slot) {
                     continue;
                 } else {
@@ -2312,7 +2519,12 @@ static void poll_udp_rx(uint32_t now_ms)
                     s_rl.last_opus_dec_slot = slot;
                 }
 #endif
-                handle_audio_udp_rx(type, pl, plen, missed, now_ms);
+                size_t n_dec = handle_audio_udp_rx(type, pl, plen, missed, now_ms);
+                srv_update_tx_bridge_state(rig_now);
+                if (s_rl.srv_tx_bridge_on && s_rl.tx_audio_owner_slot == slot) {
+                    srv_bridge_tx_audio_to_listeners(slot, type, pl, plen,
+                                                     s_rl.audio_mono_tmp, n_dec);
+                }
             }
             continue;
         }
@@ -2336,7 +2548,7 @@ static void poll_udp_rx(uint32_t now_ms)
             recompute_quality();
         } else if (type == RL_UDP_AUDIO_PCM16 || type == RL_UDP_AUDIO_OPUS || type == RL_UDP_AUDIO_ADPCM) {
             if (!s_rl.rig_online || s_rl.cfg.no_audio || s_rl.st.codec == REMOTE_CODEC_NONE) continue;
-            handle_audio_udp_rx(type, pl, plen, missed, now_ms);
+            (void)handle_audio_udp_rx(type, pl, plen, missed, now_ms);
         } else if (type == RL_UDP_FAST_METER && plen >= 8U) {
             uint8_t flags = pl[7];
             uint8_t mmask = (flags & 0x80U)
@@ -2685,6 +2897,7 @@ void remote_link_tick_ex(uint32_t now_ms, const int *ready_fds, int ready_cnt)
         if (aud_owner_cleared) {
             srv_broadcast_rig_state_now(now_ms);
         }
+        srv_update_tx_bridge_state(rig_now);
     }
 
     if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
@@ -2729,6 +2942,9 @@ void remote_link_tick_ex(uint32_t now_ms, const int *ready_fds, int ready_cnt)
         }
     }
 
+    if (s_rl.cfg.role == REMOTE_ROLE_SERVER) {
+        srv_update_tx_bridge_state(cat_engine_get_state());
+    }
     update_cli_tx_gate(now_ms);
     pump_outgoing_audio();
     pump_server_scope(now_ms);
@@ -2837,7 +3053,7 @@ uint32_t remote_link_next_timeout_ms(uint32_t now_ms)
         return 10U;
     }
 
-    if (s_rl.srv_audio_cnt > 0 && s_rl.rig_online && !s_rl.cfg.no_audio) {
+    if (s_rl.srv_audio_cnt > 0 && s_rl.rig_online && !s_rl.cfg.no_audio && !s_rl.srv_tx_bridge_on) {
         RL_LOCK(s_rl.aud_lock);
         uint32_t avail = s_rl.aud_wr - s_rl.aud_rd;
         RL_UNLOCK(s_rl.aud_lock);
@@ -2947,6 +3163,7 @@ void remote_link_on_local_rig_state(const cat_rig_state_t *st, uint32_t now_ms)
             s_rl.tx_audio_owner_by_cat = false;
         }
         s_rl.srv_prev_tx = now_tx;
+        srv_update_tx_bridge_state(st);
     }
 
     if (st->is_tx || st->analog_meter_mode || st->scope_mode) {
