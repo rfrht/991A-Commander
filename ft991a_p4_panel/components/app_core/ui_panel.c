@@ -4491,6 +4491,39 @@ static void scope_spec_ensure_bg(const uint8_t *valid)
     s_scope_spec_bg_valid  = true;
 }
 
+static int32_t scope_mode_if_offset_hz(const char *mode_str);
+
+static uint32_t scope_pick_sample_rate(uint32_t max_dist_hz, uint32_t cur_rate, bool reset_hyst)
+{
+    static const uint32_t k_rates[4] = { 300000U, 1024000U, 1536000U, 2400000U };
+    static const uint32_t k_up[3]    = { 142000U,  490000U,  730000U };
+    static const uint32_t k_dn[3]    = { 128000U,  440000U,  660000U };
+
+    int tier = -1;
+    if (!reset_hyst) {
+        for (int i = 0; i < 4; i++) {
+            if (cur_rate == k_rates[i]) {
+                tier = i;
+                break;
+            }
+        }
+    }
+    if (tier < 0) {
+        tier = 0;
+        while (tier < 3 && max_dist_hz > k_up[tier]) {
+            tier++;
+        }
+        return k_rates[tier];
+    }
+    while (tier < 3 && max_dist_hz > k_up[tier]) {
+        tier++;
+    }
+    while (tier > 0 && max_dist_hz < k_dn[tier - 1]) {
+        tier--;
+    }
+    return k_rates[tier];
+}
+
 static void scope_update_window_and_rate(bool force_notify)
 {
     const panel_scope_cfg_t *sc = &btn_store_get_cfg()->scope;
@@ -4499,20 +4532,26 @@ static void scope_update_window_and_rate(bool force_notify)
 
     int bidx = scope_find_band_for_hz(vfo_hz);
     uint32_t new_min = 0, new_max = 0, new_rate = 250000U;
+    bool win_changed = false;
 
     if (bidx >= 0) {
         new_min = sc->bands[bidx].min_khz * 1000U;
         new_max = sc->bands[bidx].max_khz * 1000U;
-        uint32_t bw_hz = (new_max > new_min) ? (new_max - new_min) : 250000U;
-        new_rate = (bw_hz <= 155000U) ? 300000U : 1024000U;
+        win_changed = (new_min != s_scope_disp_min_hz) || (new_max != s_scope_disp_max_hz);
+        int64_t vfo_eff = (int64_t)vfo_hz + (int64_t)scope_mode_if_offset_hz(st ? st->mode_str : NULL);
+        int64_t d_lo = vfo_eff - (int64_t)new_min;
+        int64_t d_hi = (int64_t)new_max - vfo_eff;
+        if (d_lo < 0) d_lo = -d_lo;
+        if (d_hi < 0) d_hi = -d_hi;
+        uint32_t max_dist = (uint32_t)((d_lo > d_hi) ? d_lo : d_hi);
+        new_rate = scope_pick_sample_rate(max_dist, s_scope_active_rate, win_changed || force_notify);
     } else {
         /* Center Mode fallback (+/- 125 kHz) */
         new_rate = 250000U;
         new_min = (vfo_hz > 125000U) ? (vfo_hz - 125000U) : 0U;
         new_max = vfo_hz + 125000U;
+        win_changed = (new_min != s_scope_disp_min_hz) || (new_max != s_scope_disp_max_hz);
     }
-
-    bool win_changed = (new_min != s_scope_disp_min_hz) || (new_max != s_scope_disp_max_hz);
     bool rate_changed = (new_rate != s_scope_active_rate);
     s_scope_disp_min_hz = new_min;
     s_scope_disp_max_hz = new_max;

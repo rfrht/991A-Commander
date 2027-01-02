@@ -7,10 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef HAVE_LIBRTLSDR
 #include <rtl-sdr.h>
+#define RTLSDR_FFT_MIN_MS 30U /* ~33 Hz max FFT rate to bound CPU at 2.4 Msps */
 #endif
 
 #ifndef M_PI
@@ -42,11 +44,19 @@ static struct {
     volatile bool   hw_busy;
     volatile bool   cancel_req;
     uint32_t        stream_rate_hz;
+    uint32_t        last_fft_ms;
     rtlsdr_dev_t   *active_dev;
 #endif
 } s_sdr;
 
 #ifdef HAVE_LIBRTLSDR
+static uint32_t rtlsdr_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L));
+}
+
 static void rtlsdr_rx_cb(unsigned char *buf, uint32_t len, void *ctx)
 {
     if (s_sdr.cancel_req || !s_sdr.active) {
@@ -56,6 +66,11 @@ static void rtlsdr_rx_cb(unsigned char *buf, uint32_t len, void *ctx)
         return;
     }
     if (!buf || len < SCOPE_FFT_SIZE * 2U) return;
+    uint32_t now_ms = rtlsdr_now_ms();
+    if (s_sdr.last_fft_ms != 0U && (now_ms - s_sdr.last_fft_ms) < RTLSDR_FFT_MIN_MS) {
+        return;
+    }
+    s_sdr.last_fft_ms = (now_ms == 0U) ? 1U : now_ms;
     scope_dsp_process_iq(buf, len, s_sdr.stream_rate_hz, true);
 }
 
@@ -101,15 +116,8 @@ static void *rtlsdr_worker_fn(void *arg)
             continue;
         }
 
-        bool need_open = (dev == NULL) || (cur_rate != w_rt);
+        bool need_open = (dev == NULL);
         if (need_open) {
-            if (dev) {
-                rtlsdr_close(dev);
-                dev = NULL;
-                pthread_mutex_lock(&s_sdr.lock);
-                s_sdr.live_hw = false;
-                pthread_mutex_unlock(&s_sdr.lock);
-            }
             scope_dsp_reset_avg();
             if (rtlsdr_get_device_count() == 0) {
                 printf("[RTL-SDR] No dongle found - using synthetic RF test generator\n");
@@ -154,6 +162,14 @@ static void *rtlsdr_worker_fn(void *arg)
                    cur_gain / 10, abs(cur_gain % 10), cur_ppm);
             fflush(stdout);
         } else {
+            if (cur_rate != w_rt) {
+                rtlsdr_set_sample_rate(dev, w_rt);
+                rtlsdr_reset_buffer(dev);
+                scope_dsp_reset_avg();
+                cur_rate = w_rt;
+                printf("[RTL-SDR] Rate -> %lu Hz\n", (unsigned long)cur_rate);
+                fflush(stdout);
+            }
             if (cur_if != w_if) {
                 rtlsdr_set_center_freq(dev, w_if);
                 cur_if = w_if;
@@ -181,6 +197,7 @@ static void *rtlsdr_worker_fn(void *arg)
         s_sdr.hw_open_failed = false;
         s_sdr.live_hw        = true;
         s_sdr.stream_rate_hz = cur_rate;
+        s_sdr.last_fft_ms    = 0U;
         s_sdr.active_dev     = dev;
         pthread_mutex_unlock(&s_sdr.lock);
 
@@ -255,6 +272,7 @@ void sim_rtlsdr_configure(bool active, uint32_t if_hz, uint32_t sample_rate_hz,
                           int16_t gain_db10, int16_t ppm)
 {
     if (sample_rate_hz < 225000U) sample_rate_hz = 250000U;
+    if (sample_rate_hz > 2560000U) sample_rate_hz = 2400000U;
     if (if_hz < 1000000U) if_hz = 69450000U;
 
     s_sdr.active         = active;
