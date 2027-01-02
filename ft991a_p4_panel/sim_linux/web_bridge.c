@@ -3,6 +3,7 @@
 
 #include "wire_le.h"
 #include "web_mobile_html.h"
+#include "web_tv_html.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -37,6 +38,7 @@
 #define RL_MAX_UDP_PAYLOAD     1024U
 #define RL_RIG_WIRE_SZ         104U
 #define RL_AMP_WIRE_SZ         28U
+#define RL_SCOPE_CFG_WIRE_SZ   32U
 
 #define RL_TCP_HELLO           1U
 #define RL_TCP_WELCOME         2U
@@ -46,6 +48,7 @@
 #define RL_TCP_DISCONNECT      6U
 #define RL_TCP_CAT_RX          7U
 #define RL_TCP_AMP_STATE       8U
+#define RL_TCP_SCOPE_CFG       9U
 
 #define RL_UDP_HB_PING         10U
 #define RL_UDP_HB_PONG         11U
@@ -54,6 +57,7 @@
 #define RL_UDP_AUDIO_ADPCM     14U
 #define RL_UDP_FAST_METER      15U
 #define RL_UDP_AMP_RF          16U
+#define RL_UDP_SCOPE_ROW       17U
 
 #define RL_CAP_PCM16           (1U << 0)
 #define RL_CAP_OPUS            (1U << 1)
@@ -89,12 +93,14 @@
 #define WS_TX_INIT_CAP         32768U
 #define WS_TX_MAX_CAP          393216U
 #define WS_TX_FLUSH_HWM        8192U
+#define WS_TX_SCOPE_DROP_HWM   16384U
 #define CFG_JSON_MAX           262144U
 #define WS_TX_HB_TIMEOUT_MS    3000U
 #define WS_RX_HB_TIMEOUT_MS    10000U
 #define WS_PING_INTERVAL_MS    2000U
 #define TX_HOLD_MS             2000U
 #define MTR_PUSH_MS            80U
+#define MTR_PUSH_TV_MS         40U
 #define RL_RECONNECT_MS        1000U
 #define RL_SESSION_TMO_MS      5000U
 #define MAX_POLL_CMDS          16
@@ -381,6 +387,9 @@ typedef struct {
     bool       audio_busy;
     bool       smeter_user_req;
     bool       smeter_sent_on;
+    bool       is_tv;
+    bool       rl_sdr_present;
+    bool       scope_active;
 
     /* :9911 Remote-Link client */
     int                rl_tcp_fd;
@@ -482,6 +491,19 @@ static bool json_get_u32(const char *json, const char *key, uint32_t *out)
     while (*p == ' ' || *p == '\t' || *p == ':') p++;
     if (!isdigit((unsigned char)*p) && *p != '-') return false;
     *out = (uint32_t)strtoul(p, NULL, 10);
+    return true;
+}
+
+static bool json_get_i32(const char *json, const char *key, int32_t *out)
+{
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (!isdigit((unsigned char)*p) && *p != '-' && *p != '+') return false;
+    *out = (int32_t)strtol(p, NULL, 10);
     return true;
 }
 
@@ -707,6 +729,8 @@ static void rl_close_sockets(wb_sess_t *s, bool polite_disc)
     s->rl_codec = RL_CODEC_NONE;
     s->rl_rtt_ms = 0U;
     s->smeter_sent_on = false;
+    s->rl_sdr_present = false;
+    s->scope_active = false;
     s->rig_fast_udp_ms = 0U;
     s->amp_fast_udp_ms = 0U;
     s->amp_tcp_zero_pending = false;
@@ -728,7 +752,10 @@ static const char *wb_aud_mode_str(uint8_t mode)
 static void rl_send_hello(wb_sess_t *s, uint32_t now_ms)
 {
     uint8_t hello[8];
-    if (!s->want_audio) {
+    if (s->is_tv) {
+        hello[0] = 0U;
+        hello[1] = 0U;
+    } else if (!s->want_audio) {
         hello[0] = 1U;
         hello[1] = 0U;
     } else if (s->want_aud_mode == WB_AUD_OPUS) {
@@ -866,9 +893,10 @@ static void rl_handle_tcp_frame(wb_sess_t *s, uint8_t type, const uint8_t *pl, u
             s->rl_next_reconn_ms = now_ms + RL_RECONNECT_MS;
             return;
         }
-        s->rl_profile = pl[1];
-        s->rl_codec   = pl[2];
-        s->rl_sid     = wire_rd_u32(pl + 6);
+        s->rl_profile     = pl[1];
+        s->rl_codec       = pl[2];
+        s->rl_sdr_present = (pl[3] != 0U);
+        s->rl_sid         = wire_rd_u32(pl + 6);
         s->rl_connected = true;
         s->rl_last_hb_ms = 0U;
         if (s->want_audio && s->rl_codec == RL_CODEC_NONE) {
@@ -1125,6 +1153,13 @@ static void rl_poll_udp(wb_sess_t *s, uint32_t now_ms)
             out[0] = 0x02U;
             memcpy(out + 1, pl, plen);
             (void)ws_queue_frame(s, 0x02U, out, 1U + (size_t)plen, now_ms);
+        } else if (type == RL_UDP_SCOPE_ROW && plen >= 12U && s->scope_active && s->ws_fd >= 0) {
+            if (s->ws_tx_len <= WS_TX_SCOPE_DROP_HWM) {
+                uint8_t out[1 + RL_MAX_UDP_PAYLOAD];
+                out[0] = 0x04U;
+                memcpy(out + 1, pl, plen);
+                (void)ws_queue_frame(s, 0x02U, out, 1U + (size_t)plen, now_ms);
+            }
         }
     }
 }
@@ -1278,7 +1313,7 @@ static void push_state_json(wb_sess_t *s, uint32_t now_ms)
         "\"mm\":%u,\"mc\":%u,\"mn\":\"%s\",\"sh\":%u,\"rv\":%u,\"cl\":%u,\"co\":%d,"
         "\"tx\":%u,\"bz\":%u,\"mb\":%u,\"vx\":%u,\"to\":%u,\"ts\":%u,\"te\":%lu,\"th\":%u,"
         "\"da\":%u,\"db\":%d,\"di\":%d,\"dc\":%u,\"dt\":%u,\"dr\":%u,"
-        "\"sw\":%u,\"sv\":%u,\"au\":%u,\"ab\":%u,\"am\":\"%s\",\"rtt\":%u,\"sm\":%u,"
+        "\"sw\":%u,\"sv\":%u,\"au\":%u,\"ab\":%u,\"am\":\"%s\",\"rtt\":%u,\"sm\":%u,\"sdr\":%u,"
         "\"a\":{\"s\":%u,\"w\":%u,\"fl\":%u,\"df\":%u,\"p\":%u,\"t\":%d,\"f\":%u,"
         "\"v\":%u,\"i\":%u,\"ft\":%u,\"br\":%u,\"fv\":%u,\"sa\":%u}}",
         (unsigned)WEB_MOBILE_UI_VER,
@@ -1296,7 +1331,7 @@ static void push_state_json(wb_sess_t *s, uint32_t now_ms)
         s->rig.swr_tripped ? 1U : 0U, (unsigned)s->rig.swr_trip_x10,
         (unsigned)s->rl_codec, s->audio_busy ? 1U : 0U,
         wb_aud_mode_str(s->want_aud_mode), (unsigned)s->rl_rtt_ms,
-        s->smeter_user_req ? 1U : 0U,
+        s->smeter_user_req ? 1U : 0U, s->rl_sdr_present ? 1U : 0U,
         (unsigned)s->amp.state, s->amp.ws_conn ? 1U : 0U, s->amp.fast_link ? 1U : 0U,
         s->amp.disc_flash ? 1U : 0U, (unsigned)s->amp.pwr_lvl,
         (int)s->amp.temp_c_x10, (unsigned)s->amp.fan_pct,
@@ -1356,7 +1391,7 @@ static void ws_drop_session(wb_sess_t *s, uint32_t now_ms, bool disarm)
     (void)now_ms;
     if (!s) return;
     bool was_open = (s->ws_fd >= 0);
-    if (disarm && wb_browser_owns_tx(s) &&
+    if (!s->is_tv && disarm && wb_browser_owns_tx(s) &&
         (s->rig.is_tx || s->rig.dvs_active || s->ws_tx_keyed)) {
         printf("[WEB] Session #%d dropped during TX -> disarming rig\n", s->id);
         fflush(stdout);
@@ -1377,6 +1412,9 @@ static void ws_drop_session(wb_sess_t *s, uint32_t now_ms, bool disarm)
     s->want_aud_mode = WB_AUD_ADPCM;
     s->audio_busy = false;
     s->smeter_user_req = false;
+    s->is_tv = false;
+    s->rl_sdr_present = false;
+    s->scope_active = false;
     s->rx_poll_cnt = 0;
     s->tx_poll_cnt = 0;
     rl_close_sockets(s, true);
@@ -1432,6 +1470,47 @@ static void ws_handle_text(wb_sess_t *s, const char *txt, uint32_t now_ms)
             const char *pong = "{\"t\":\"pong\"}";
             ws_send_text(s, pong, strlen(pong), now_ms);
         }
+    } else if (strcmp(typ, "scope") == 0) {
+        uint32_t act = 0, hr = 1, inv = 0, sp = 60, if_hz = 69450000U;
+        uint32_t sr = 1024000U, mn = 14000000U, mx = 14350000U;
+        int32_t fl = -105, mo = 0, gn = 280, ppm = 0;
+        (void)json_get_u32(txt, "act", &act);
+        (void)json_get_u32(txt, "hr",  &hr);
+        (void)json_get_u32(txt, "inv", &inv);
+        (void)json_get_i32(txt, "fl",  &fl);
+        (void)json_get_u32(txt, "sp",  &sp);
+        (void)json_get_u32(txt, "if",  &if_hz);
+        (void)json_get_u32(txt, "sr",  &sr);
+        (void)json_get_u32(txt, "mn",  &mn);
+        (void)json_get_u32(txt, "mx",  &mx);
+        (void)json_get_i32(txt, "mo",  &mo);
+        (void)json_get_i32(txt, "gn",  &gn);
+        (void)json_get_i32(txt, "ppm", &ppm);
+        if (fl < -125) fl = -125; else if (fl > -40) fl = -40;
+        if (sp < 30U) sp = 30U; else if (sp > 90U) sp = 90U;
+        if (gn < 0) gn = 0; else if (gn > 496) gn = 496;
+        if (ppm < -200) ppm = -200; else if (ppm > 200) ppm = 200;
+        s->scope_active = (act != 0U);
+        if (s->rl_connected) {
+            uint8_t pl[RL_SCOPE_CFG_WIRE_SZ];
+            memset(pl, 0, sizeof(pl));
+            pl[0] = (uint8_t)((act ? 1U : 0U) | (hr ? 2U : 0U) | (inv ? 4U : 0U));
+            pl[1] = (uint8_t)(int8_t)fl;
+            pl[2] = (uint8_t)sp;
+            wire_wr_u32(pl + 4,  if_hz);
+            wire_wr_u32(pl + 8,  sr);
+            wire_wr_u32(pl + 12, mn);
+            wire_wr_u32(pl + 16, mx);
+            wire_wr_u32(pl + 20, (uint32_t)mo);
+            wire_wr_u16(pl + 24, (uint16_t)(int16_t)gn);
+            wire_wr_u16(pl + 26, (uint16_t)(int16_t)ppm);
+            (void)rl_send_tcp(s, RL_TCP_SCOPE_CFG, pl, sizeof(pl));
+        }
+    } else if (strcmp(typ, "reload_cfg") == 0) {
+        send_cfg_to_ws(s, now_ms);
+    } else if (s->is_tv) {
+        /* Strict read-only enforcement for TV panadapter sessions */
+        return;
     } else if (strcmp(typ, "cat") == 0) {
         char cmd[128];
         if (json_get_str(txt, "c", cmd, sizeof(cmd)) && cmd[0]) {
@@ -1509,14 +1588,12 @@ static void ws_handle_text(wb_sess_t *s, const char *txt, uint32_t now_ms)
             parse_poll_list(csv, s->rx_polls, &s->rx_poll_cnt);
             s->rx_poll_cur = 0U;
         }
-    } else if (strcmp(typ, "reload_cfg") == 0) {
-        send_cfg_to_ws(s, now_ms);
     }
 }
 
 static void ws_handle_binary(wb_sess_t *s, const uint8_t *pl, size_t plen)
 {
-    if (!s->rl_connected || !s->want_audio || s->rl_codec == RL_CODEC_NONE || plen < 2U) {
+    if (s->is_tv || !s->rl_connected || !s->want_audio || s->rl_codec == RL_CODEC_NONE || plen < 2U) {
         return;
     }
     if (wb_other_owns_tx(s)) {
@@ -1795,6 +1872,24 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
         return;
     }
 
+    bool is_tv = false;
+    if (hdr_len > 12U && hc->rx[7] == '?') {
+        const char *q = (const char *)hc->rx + 8;
+        const char *qend = memchr(q, ' ', hdr_len - 8U);
+        if (qend) {
+            while (q < qend) {
+                const char *amp = memchr(q, '&', (size_t)(qend - q));
+                const char *tend = amp ? amp : qend;
+                if ((size_t)(tend - q) == 4U && memcmp(q, "tv=1", 4U) == 0) {
+                    is_tv = true;
+                    break;
+                }
+                if (!amp) break;
+                q = amp + 1;
+            }
+        }
+    }
+
     int fd = hc->fd;
     size_t extra = hc->rx_len - hdr_len;
     set_tcp_opts(fd);
@@ -1809,7 +1904,8 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     s->ws_last_rx_ms = now_ms;
     s->ws_last_ping_ms = now_ms;
     s->want_aud_mode = WB_AUD_ADPCM;
-    s->smeter_user_req = true;
+    s->is_tv = is_tv;
+    s->smeter_user_req = !is_tv;
     snprintf(s->rig.mode_str, sizeof(s->rig.mode_str), "---");
     snprintf(s->rig.op_mode_str, sizeof(s->rig.op_mode_str), "VFO");
     s->amp.swr_x100 = 100U;
@@ -1821,8 +1917,8 @@ static void handle_ws_upgrade(http_cli_t *hc, size_t hdr_len, uint32_t now_ms)
     hc->fd = -1;
     hc->rx_len = 0U;
 
-    printf("[WEB] Session #%d WS connected -> opening :9911 (NO AUDIO) [%d/%d active]\n",
-           s->id, wb_active_sessions(), MAX_WS_SESSIONS);
+    printf("[WEB] Session #%d %sWS connected -> opening :9911 (NO AUDIO) [%d/%d active]\n",
+           s->id, is_tv ? "TV (read-only) " : "", wb_active_sessions(), MAX_WS_SESSIONS);
     fflush(stdout);
     send_cfg_to_ws(s, now_ms);
     if (s->ws_fd < 0) return;
@@ -1879,6 +1975,19 @@ static void poll_http_clients(const struct pollfd *pfds,
             http_send_resp(hc->fd, "200 OK", "application/manifest+json",
                            "Cache-Control: no-cache\r\n",
                            k_web_mobile_manifest, strlen(k_web_mobile_manifest));
+        } else if (strncmp((char *)hc->rx, "GET /tv ", 8) == 0 ||
+                   strncmp((char *)hc->rx, "GET /tv?", 8) == 0 ||
+                   strncmp((char *)hc->rx, "GET /tv/ ", 9) == 0 ||
+                   strncmp((char *)hc->rx, "GET /tv/?", 9) == 0) {
+            bool is_https = http_is_https_proxied((const char *)hc->rx, hdr_len);
+            char extra[192];
+            snprintf(extra, sizeof(extra),
+                     "Cache-Control: no-store\r\n"
+                     "Set-Cookie: ft991a_ws=%s; Path=/; HttpOnly; SameSite=Strict%s\r\n",
+                     s_wb.ws_token, is_https ? "; Secure" : "");
+            http_send_resp(hc->fd, "200 OK", "text/html; charset=utf-8",
+                           extra,
+                           k_web_tv_html, strlen(k_web_tv_html));
         } else if (strncmp((char *)hc->rx, "GET / ", 6) == 0 ||
                    strncmp((char *)hc->rx, "GET /index.html ", 16) == 0 ||
                    strncmp((char *)hc->rx, "GET /?", 6) == 0) {
@@ -1903,7 +2012,7 @@ static void poll_http_clients(const struct pollfd *pfds,
 /* --- Multi-state deck polling (mirrors cat_engine.c remote_client_mode) --- */
 static void tick_deck_polls(wb_sess_t *s, uint32_t now_ms)
 {
-    if (!s->rl_connected || !s->rig.online) return;
+    if (s->is_tv || !s->rl_connected || !s->rig.online) return;
 
     if (s->rig.trx_state == 3U) {
         if (s->tx_poll_cnt <= 0 || (now_ms - s->last_btn_poll_ms) < 250U) return;
@@ -2025,8 +2134,9 @@ static void bridge_tick(wb_sess_t *s, uint32_t now_ms)
         push_state_json(s, now_ms);
         if (s->ws_fd < 0) return;
     }
-    if (s->mtr_dirty && (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on) &&
-        (now_ms - s->last_mtr_push_ms) >= MTR_PUSH_MS) {
+    uint32_t mtr_ms = s->is_tv ? MTR_PUSH_TV_MS : MTR_PUSH_MS;
+    if (s->mtr_dirty && (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on || s->scope_active || s->is_tv) &&
+        (now_ms - s->last_mtr_push_ms) >= mtr_ms) {
         push_meter_json(s, now_ms);
         if (s->ws_fd < 0) return;
     }
@@ -2175,7 +2285,7 @@ int main(int argc, char **argv)
             wb_sess_t *s = &s_wb.sess[i];
             if (s->ws_fd >= 0) {
                 any_ws = true;
-                if (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on ||
+                if (s->rig.is_tx || s->rig.tx_hold || s->smeter_sent_on || s->scope_active ||
                     s->mtr_dirty || s->st_dirty || s->ws_tx_len > 0U) {
                     need_fast = true;
                 }

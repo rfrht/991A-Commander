@@ -1,6 +1,6 @@
 #pragma once
 
-#define WEB_MOBILE_UI_VER 95U
+#define WEB_MOBILE_UI_VER 96U
 
 static const char k_web_mobile_manifest[] =
 "{\"name\":\"FT-991A Remote\",\"short_name\":\"FT-991A\",\"start_url\":\"/\",\"display\":\"standalone\",\"orientation\":\"portrait\",\"background_color\":\"#0f131a\",\"theme_color\":\"#141a24\"}";
@@ -533,7 +533,7 @@ static const char k_web_mobile_html[] =
 "</div></div>\n"
 "\n"
 "<script>\n"
-"const $=id=>document.getElementById(id),UI_VER=95;\n"
+"const $=id=>document.getElementById(id),UI_VER=96;\n"
 "const MODES=[\n"
 "  {l:'LSB',a:'LSB',c:'MD01;'},{l:'USB',a:'USB',c:'MD02;'},{l:'AM',a:'AM',c:'MD05;'},\n"
 "  {l:'CW-LSB',a:'CW-L',c:'MD07;'},{l:'CW-USB',a:'CW-U',c:'MD03;'},{l:'FM',a:'FM',c:'MD04;'},\n"
