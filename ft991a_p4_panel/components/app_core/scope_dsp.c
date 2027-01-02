@@ -29,13 +29,19 @@ static SemaphoreHandle_t s_lock = NULL;
 #define SCOPE_EXT_BSS
 #endif
 
-static SCOPE_EXT_BSS float s_hann[SCOPE_FFT_SIZE];
-static SCOPE_EXT_BSS float s_fft_re[SCOPE_FFT_SIZE];
-static SCOPE_EXT_BSS float s_fft_im[SCOPE_FFT_SIZE];
-static SCOPE_EXT_BSS float s_avg_db[SCOPE_FFT_SIZE];
+static SCOPE_EXT_BSS float s_hann_4k[SCOPE_FFT_MIN_SIZE];
+#if SCOPE_FFT_MAX_SIZE > SCOPE_FFT_MIN_SIZE
+static SCOPE_EXT_BSS float s_hann_max[SCOPE_FFT_MAX_SIZE];
+#endif
+static SCOPE_EXT_BSS float s_tw_re[SCOPE_FFT_MAX_SIZE / 2U];
+static SCOPE_EXT_BSS float s_tw_im[SCOPE_FFT_MAX_SIZE / 2U];
+static SCOPE_EXT_BSS float s_fft_re[SCOPE_FFT_MAX_SIZE];
+static SCOPE_EXT_BSS float s_fft_im[SCOPE_FFT_MAX_SIZE];
+static SCOPE_EXT_BSS float s_avg_db[SCOPE_FFT_MAX_SIZE];
 static uint16_t s_lut565[256];
 static bool     s_inited = false;
 static bool     s_avg_valid = false;
+static uint32_t s_avg_fft_size = 0U;
 #define SCOPE_AVG_ALPHA_MED 0.42f
 
 static SCOPE_EXT_BSS scope_spectrum_t s_latest;
@@ -82,13 +88,26 @@ void scope_dsp_init(void)
         s_lock = xSemaphoreCreateMutexStatic(&s_lock_buf);
     }
 #endif
-    for (uint32_t i = 0; i < SCOPE_FFT_SIZE; i++) {
-        s_hann[i] = 0.5f * (1.0f - cosf((2.0f * (float)M_PI * (float)i) / (float)(SCOPE_FFT_SIZE - 1U)));
+    for (uint32_t i = 0; i < SCOPE_FFT_MIN_SIZE; i++) {
+        s_hann_4k[i] = 0.5f * (1.0f - cosf((2.0f * (float)M_PI * (float)i) / (float)(SCOPE_FFT_MIN_SIZE - 1U)));
+    }
+#if SCOPE_FFT_MAX_SIZE > SCOPE_FFT_MIN_SIZE
+    for (uint32_t i = 0; i < SCOPE_FFT_MAX_SIZE; i++) {
+        s_hann_max[i] = 0.5f * (1.0f - cosf((2.0f * (float)M_PI * (float)i) / (float)(SCOPE_FFT_MAX_SIZE - 1U)));
+    }
+#endif
+    for (uint32_t i = 0; i < SCOPE_FFT_MAX_SIZE / 2U; i++) {
+        double ang = -2.0 * M_PI * (double)i / (double)SCOPE_FFT_MAX_SIZE;
+        s_tw_re[i] = (float)cos(ang);
+        s_tw_im[i] = (float)sin(ang);
+    }
+    for (uint32_t i = 0; i < SCOPE_FFT_MAX_SIZE; i++) {
         s_avg_db[i] = -120.0f;
     }
     build_waterfall_lut();
     memset(&s_latest, 0, sizeof(s_latest));
     s_avg_valid = false;
+    s_avg_fft_size = 0U;
     s_inited = true;
 }
 
@@ -99,7 +118,7 @@ void scope_dsp_reset_avg(void)
     SCOPE_UNLOCK();
 }
 
-/* Portable in-place radix-2 Cooley-Tukey FFT (4096-pt) */
+/* Portable in-place radix-2 Cooley-Tukey FFT (4096-pt or 16384-pt via precomputed LUT) */
 static void fft_radix2(float *re, float *im, uint32_t n)
 {
     uint32_t j = 0;
@@ -116,25 +135,21 @@ static void fft_radix2(float *re, float *im, uint32_t n)
     }
 
     for (uint32_t len = 2; len <= n; len <<= 1) {
-        float ang = -2.0f * (float)M_PI / (float)len;
-        float wlen_r = cosf(ang);
-        float wlen_i = sinf(ang);
         uint32_t half = len >> 1;
+        uint32_t step = SCOPE_FFT_MAX_SIZE / len;
         for (uint32_t i = 0; i < n; i += len) {
-            float wr = 1.0f;
-            float wi = 0.0f;
             for (uint32_t k = 0; k < half; k++) {
                 uint32_t u = i + k;
                 uint32_t v = u + half;
+                uint32_t tw = k * step;
+                float wr = s_tw_re[tw];
+                float wi = s_tw_im[tw];
                 float vr = re[v] * wr - im[v] * wi;
                 float vi = re[v] * wi + im[v] * wr;
                 re[v] = re[u] - vr;
                 im[v] = im[u] - vi;
                 re[u] += vr;
                 im[u] += vi;
-                float nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
             }
         }
     }
@@ -143,39 +158,53 @@ static void fft_radix2(float *re, float *im, uint32_t n)
 void scope_dsp_process_iq(const uint8_t *iq_u8, size_t byte_len,
                           uint32_t sample_rate_hz, bool live_hw)
 {
-    if (!iq_u8 || byte_len < (size_t)(SCOPE_FFT_SIZE * 2U)) return;
+    if (!iq_u8 || byte_len < (size_t)(SCOPE_FFT_MIN_SIZE * 2U)) return;
     if (!s_inited) scope_dsp_init();
+
+    uint32_t n_fft = SCOPE_FFT_MIN_SIZE;
+    const float *hann = s_hann_4k;
+#if SCOPE_FFT_MAX_SIZE > SCOPE_FFT_MIN_SIZE
+    if (sample_rate_hz >= 1024000U && byte_len >= (size_t)(SCOPE_FFT_MAX_SIZE * 2U)) {
+        n_fft = SCOPE_FFT_MAX_SIZE;
+        hann  = s_hann_max;
+    }
+#endif
 
     /* Remove DC offset & apply Hann window */
     float mean_i = 0.0f;
     float mean_q = 0.0f;
-    for (uint32_t k = 0; k < SCOPE_FFT_SIZE; k++) {
+    for (uint32_t k = 0; k < n_fft; k++) {
         mean_i += (float)iq_u8[2U * k] - 127.5f;
         mean_q += (float)iq_u8[2U * k + 1U] - 127.5f;
     }
-    mean_i /= (float)SCOPE_FFT_SIZE;
-    mean_q /= (float)SCOPE_FFT_SIZE;
+    mean_i /= (float)n_fft;
+    mean_q /= (float)n_fft;
 
     const float scale = 1.0f / 127.5f;
-    for (uint32_t k = 0; k < SCOPE_FFT_SIZE; k++) {
+    for (uint32_t k = 0; k < n_fft; k++) {
         float i_s = ((float)iq_u8[2U * k] - 127.5f - mean_i) * scale;
         float q_s = ((float)iq_u8[2U * k + 1U] - 127.5f - mean_q) * scale;
-        float w = s_hann[k];
+        float w = hann[k];
         s_fft_re[k] = i_s * w;
         s_fft_im[k] = q_s * w;
     }
 
-    fft_radix2(s_fft_re, s_fft_im, SCOPE_FFT_SIZE);
+    fft_radix2(s_fft_re, s_fft_im, n_fft);
 
-    /* Magnitude -> dBFS with FFT-shift (DC at SCOPE_FFT_SIZE / 2) */
-    const float norm = 1.0f / ((float)SCOPE_FFT_SIZE * 0.5f);
+    /* Magnitude -> dBFS with FFT-shift (DC at n_fft / 2) */
+    const float norm = 1.0f / ((float)n_fft * 0.5f);
     const float norm2 = norm * norm;
-    const uint32_t half = SCOPE_FFT_SIZE / 2U;
+    const uint32_t half = n_fft / 2U;
+    const uint32_t mask = n_fft - 1U;
 
     SCOPE_LOCK();
+    if (s_avg_fft_size != n_fft || s_latest.sample_rate_hz != sample_rate_hz) {
+        s_avg_valid = false;
+        s_avg_fft_size = n_fft;
+    }
     const float alpha = SCOPE_AVG_ALPHA_MED;
-    for (uint32_t k = 0; k < SCOPE_FFT_SIZE; k++) {
-        uint32_t src = (k + half) & (SCOPE_FFT_SIZE - 1U);
+    for (uint32_t k = 0; k < n_fft; k++) {
+        uint32_t src = (k + half) & mask;
         float p = (s_fft_re[src] * s_fft_re[src] + s_fft_im[src] * s_fft_im[src]) * norm2;
         float db = 10.0f * log10f(p + 1e-12f);
         if (!s_avg_valid) {
@@ -189,6 +218,7 @@ void scope_dsp_process_iq(const uint8_t *iq_u8, size_t byte_len,
     s_latest.bins_db[half] = 0.5f * (s_latest.bins_db[half - 1U] + s_latest.bins_db[half + 1U]);
 
     s_avg_valid = true;
+    s_latest.fft_size = n_fft;
     s_latest.sample_rate_hz = sample_rate_hz;
     s_latest.live_hw = live_hw;
     s_latest.seq++;
@@ -200,8 +230,13 @@ bool scope_dsp_get_snapshot(scope_spectrum_t *out, uint32_t *last_seq)
     if (!out || !last_seq) return false;
     bool updated = false;
     SCOPE_LOCK();
-    if (s_latest.seq != *last_seq && s_latest.sample_rate_hz > 0U) {
-        memcpy(out, &s_latest, sizeof(*out));
+    if (s_latest.seq != *last_seq && s_latest.sample_rate_hz > 0U && s_latest.fft_size > 0U) {
+        uint32_t n = (s_latest.fft_size <= SCOPE_FFT_MAX_SIZE) ? s_latest.fft_size : SCOPE_FFT_MAX_SIZE;
+        memcpy(out->bins_db, s_latest.bins_db, (size_t)n * sizeof(float));
+        out->fft_size       = n;
+        out->sample_rate_hz = s_latest.sample_rate_hz;
+        out->seq            = s_latest.seq;
+        out->live_hw        = s_latest.live_hw;
         *last_seq = s_latest.seq;
         updated = true;
     }
@@ -226,6 +261,10 @@ void scope_dsp_map_to_display(const scope_spectrum_t *spec,
         return;
     }
 
+    uint32_t n_fft = spec->fft_size;
+    if (n_fft < SCOPE_FFT_MIN_SIZE) n_fft = SCOPE_FFT_MIN_SIZE;
+    if (n_fft > SCOPE_FFT_MAX_SIZE) n_fft = SCOPE_FFT_MAX_SIZE;
+
     if (span_db < 20.0f) span_db = 20.0f;
     double fs = (double)spec->sample_rate_hz;
     double half_fs = fs * 0.5;
@@ -249,8 +288,8 @@ void scope_dsp_map_to_display(const scope_spectrum_t *spec,
         double df0 = (invert_spectrum ? -(f_hi - vfo_eff) : (f_lo - vfo_eff));
         double df1 = (invert_spectrum ? -(f_lo - vfo_eff) : (f_hi - vfo_eff));
 
-        double bf0 = ((df0 + half_fs) / fs) * (double)SCOPE_FFT_SIZE;
-        double bf1 = ((df1 + half_fs) / fs) * (double)SCOPE_FFT_SIZE;
+        double bf0 = ((df0 + half_fs) / fs) * (double)n_fft;
+        double bf1 = ((df1 + half_fs) / fs) * (double)n_fft;
         if (bf0 > bf1) { double t = bf0; bf0 = bf1; bf1 = t; }
 
         float peak_db;
@@ -258,9 +297,9 @@ void scope_dsp_map_to_display(const scope_spectrum_t *spec,
             /* Zoomed in (< 1 FFT bin per pixel): smooth linear interpolation */
             double bf_mid = 0.5 * (bf0 + bf1) - 0.5;
             if (bf_mid < 0.0) bf_mid = 0.0;
-            if (bf_mid > (double)(SCOPE_FFT_SIZE - 1U)) bf_mid = (double)(SCOPE_FFT_SIZE - 1U);
+            if (bf_mid > (double)(n_fft - 1U)) bf_mid = (double)(n_fft - 1U);
             int i0 = (int)floor(bf_mid);
-            int i1 = (i0 + 1 < (int)SCOPE_FFT_SIZE) ? (i0 + 1) : i0;
+            int i1 = (i0 + 1 < (int)n_fft) ? (i0 + 1) : i0;
             float frac = (float)(bf_mid - (double)i0);
             peak_db = spec->bins_db[i0] + frac * (spec->bins_db[i1] - spec->bins_db[i0]);
         } else {
@@ -268,7 +307,7 @@ void scope_dsp_map_to_display(const scope_spectrum_t *spec,
             int b0 = (int)floor(bf0);
             int b1 = (int)floor(bf1);
             if (b0 < 0) b0 = 0;
-            if (b1 >= (int)SCOPE_FFT_SIZE) b1 = (int)SCOPE_FFT_SIZE - 1;
+            if (b1 >= (int)n_fft) b1 = (int)n_fft - 1;
             peak_db = spec->bins_db[b0];
             for (int b = b0 + 1; b <= b1; b++) {
                 if (spec->bins_db[b] > peak_db) peak_db = spec->bins_db[b];

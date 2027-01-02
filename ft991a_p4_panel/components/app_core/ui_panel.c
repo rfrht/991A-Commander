@@ -4831,9 +4831,10 @@ static void scope_render_tick(void)
                                   s_scope_rem_frame.hi_res ? "HI" : "ECO",
                                   (unsigned)(src_rate_hz / 1000U));
         } else {
-            lv_label_set_text_fmt(s_scope_lbl_src, "%s  |  %u ksps  |  4096-pt",
+            lv_label_set_text_fmt(s_scope_lbl_src, "%s  |  %u ksps  |  %u-pt",
                                   src_live_hw ? "RTL-SDR LIVE" : "SIM RF",
-                                  (unsigned)(src_rate_hz / 1000U));
+                                  (unsigned)(src_rate_hz / 1000U),
+                                  (unsigned)(s_scope_snap.fft_size ? s_scope_snap.fft_size : SCOPE_FFT_MIN_SIZE));
         }
         lv_obj_set_style_text_color(s_scope_lbl_src,
             lv_color_hex(src_live_hw ? 0x00E676 : 0xFFB300), 0);

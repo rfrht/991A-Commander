@@ -8,20 +8,28 @@
 extern "C" {
 #endif
 
-#define SCOPE_FFT_SIZE      4096U
+#define SCOPE_FFT_MIN_SIZE  4096U
+#if defined(ESP_PLATFORM) || (defined(__arm__) && !defined(__ARM_NEON))
+#define SCOPE_FFT_MAX_SIZE  4096U
+#else
+#define SCOPE_FFT_MAX_SIZE  16384U
+#endif
+#define SCOPE_FFT_SIZE      SCOPE_FFT_MAX_SIZE
 #define SCOPE_DISP_W        960U
 
 typedef struct {
-    float    bins_db[SCOPE_FFT_SIZE]; /* FFT-shifted power spectrum in dBFS (0 = -Fs/2, N-1 = +Fs/2) */
+    float    bins_db[SCOPE_FFT_MAX_SIZE]; /* FFT-shifted power spectrum in dBFS (0 = -Fs/2, fft_size-1 = +Fs/2) */
+    uint32_t fft_size;                    /* Active FFT bin count (4096 or 16384) */
     uint32_t sample_rate_hz;
     uint32_t seq;
-    bool     live_hw;                 /* true = real RTL-SDR, false = synthetic test RF */
+    bool     live_hw;                     /* true = real RTL-SDR, false = synthetic test RF */
 } scope_spectrum_t;
 
 void scope_dsp_init(void);
 void scope_dsp_reset_avg(void);
 
-/* Process one block of interleaved uint8_t I/Q samples (at least 2 * SCOPE_FFT_SIZE bytes).
+/* Process one block of interleaved uint8_t I/Q samples (at least 2 * SCOPE_FFT_MIN_SIZE bytes;
+ * automatically upgrades to SCOPE_FFT_MAX_SIZE when sample_rate_hz >= 1.024 Msps and enough bytes are supplied).
  * Thread-safe: may be called from an RTL-SDR background thread while UI reads snapshots. */
 void scope_dsp_process_iq(const uint8_t *iq_u8, size_t byte_len,
                           uint32_t sample_rate_hz, bool live_hw);

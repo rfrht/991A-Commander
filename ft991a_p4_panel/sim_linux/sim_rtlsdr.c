@@ -65,7 +65,7 @@ static void rtlsdr_rx_cb(unsigned char *buf, uint32_t len, void *ctx)
         }
         return;
     }
-    if (!buf || len < SCOPE_FFT_SIZE * 2U) return;
+    if (!buf || len < SCOPE_FFT_MIN_SIZE * 2U) return;
     uint32_t now_ms = rtlsdr_now_ms();
     if (s_sdr.last_fft_ms != 0U && (now_ms - s_sdr.last_fft_ms) < RTLSDR_FFT_MIN_MS) {
         return;
@@ -201,8 +201,11 @@ static void *rtlsdr_worker_fn(void *arg)
         s_sdr.active_dev     = dev;
         pthread_mutex_unlock(&s_sdr.lock);
 
-        /* 16384 bytes = 8192 I/Q samples (~8ms at 1.024 Msps, ~27ms at 300 ksps) */
-        int rc = rtlsdr_read_async(dev, rtlsdr_rx_cb, dev, 4, 16384);
+        /* 32768 B (16384 I/Q) @ >=1.024 Msps for 16K FFT; 16384 B (8192 I/Q) @ 300 ksps */
+        uint32_t async_buf_len = (cur_rate >= 1024000U)
+                                     ? (uint32_t)(SCOPE_FFT_MAX_SIZE * 2U)
+                                     : (uint32_t)(SCOPE_FFT_MIN_SIZE * 4U);
+        int rc = rtlsdr_read_async(dev, rtlsdr_rx_cb, dev, 4, async_buf_len);
 
         pthread_mutex_lock(&s_sdr.lock);
         s_sdr.active_dev = NULL;
@@ -323,8 +326,9 @@ void sim_rtlsdr_poll(uint32_t now_ms, uint32_t vfo_hz)
     if ((now_ms - s_sdr.last_sim_ms) < 20U) return; /* 50 FPS synthetic RF */
     s_sdr.last_sim_ms = now_ms;
 
-    static uint8_t iq[SCOPE_FFT_SIZE * 2U];
+    static uint8_t iq[SCOPE_FFT_MAX_SIZE * 2U];
     static uint32_t rng = 0x12345678U;
+    uint32_t n_pts = (s_sdr.sample_rate_hz >= 1024000U) ? SCOPE_FFT_MAX_SIZE : SCOPE_FFT_MIN_SIZE;
     double fs = (double)s_sdr.sample_rate_hz;
 
     /* Fixed-RF synthetic beacons so spinning the VFO glides them across the IF properly */
@@ -340,7 +344,7 @@ void sim_rtlsdr_poll(uint32_t now_ms, uint32_t vfo_hz)
     const int n_b = (int)(sizeof(beacons) / sizeof(beacons[0]));
     float t_sec = (float)now_ms * 0.001f;
 
-    for (uint32_t k = 0; k < SCOPE_FFT_SIZE; k++) {
+    for (uint32_t k = 0; k < n_pts; k++) {
         rng = rng * 1664525U + 1013904223U;
         float ni = ((float)((int32_t)(rng >> 16) & 0xFF) - 127.5f) * 0.03f;
         rng = rng * 1664525U + 1013904223U;
@@ -365,7 +369,7 @@ void sim_rtlsdr_poll(uint32_t now_ms, uint32_t vfo_hz)
         iq[2U * k + 1U] = (uint8_t)vq;
     }
     s_sdr.sim_phase += 0.37f;
-    scope_dsp_process_iq(iq, sizeof(iq), s_sdr.sample_rate_hz, false);
+    scope_dsp_process_iq(iq, (size_t)n_pts * 2U, s_sdr.sample_rate_hz, false);
 }
 
 bool sim_rtlsdr_is_live_hw(void)
